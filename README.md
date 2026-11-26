@@ -241,6 +241,27 @@ aux_joint_vel` 回传它们的位置和速度，`ControlCmd.aux_target_pos` 下�
 RL 状态下的目标来自策略适配器：规划器发布的隐变量段带附属关节目标时，跟踪策略按行
 取出并下发，规划器停止后附属关节回到 `default_pos`；其余状态不下发附属关节目标。
 
+场景可以在自己的 XML 里声明一个按关节开度判定的任务，MuJoCo 后端在仿真过程中
+观察它并记录结果，不参与控制：
+
+```xml
+<custom>
+  <text name="scene_task" data="open the fridge door in front of you"/>  <!-- 任务描述 -->
+  <text name="scene_task_joint" data="fridge_door_joint"/>               <!-- 被观察的关节 -->
+  <text name="scene_task_condition" data="at_least"/>     <!-- at_least（默认）或 at_most -->
+  <numeric name="scene_task_success" data="0 1.5708 0.5 1"/>
+</custom>
+```
+
+`scene_task_success` 的四个数依次是关节完全关闭和完全打开时的位置、判定用的开度
+和需要保持的时间 (s)。开度为 `(关节位置 − 关闭位置) / (打开位置 − 关闭位置)`，
+限制在 0 到 1 之间；`at_least` 表示开度不低于判定值，`at_most` 表示不高于判定值，
+条件连续保持到规定时间即判定完成，之后不再撤销，仿真重置后重新开始判定。启动时
+`events.log` 记录一行任务说明，完成时再记录一行；`sim_scene_task.csv` 每 0.1 s 仿真
+时间记录一行关节位置、开度、已保持的时间和是否完成。场景没有声明任务时不产生
+这些记录；声明不完整或关节不存在时记录一条错误并停止观察。在仿真窗口里切换场景后按
+新场景的声明重新判定。与仿真相机流一样只在 x86_64 的 MuJoCo 后端提供。
+
 每个 backend 在 `RobotData.environment` 中上报所处的运行环境：MuJoCo 为仿真，
 `whole_body` 为实机。control 把它随 `ControlStatus` 回传给操作服务，并据此执行
 策略、动作和规划器的 `enabled_in` 限制，见

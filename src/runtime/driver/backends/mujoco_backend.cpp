@@ -33,6 +33,7 @@
 #include "depth/mujoco_depth_publisher.h"
 #include "rgb/mujoco_camera_publisher.h"
 #include "depth/depth_profile_loader.h"
+#include "mujoco_scene_task.h"
 #endif
 #include "mujoco_sim.h"
 
@@ -44,8 +45,8 @@ namespace driver_runtime {
 namespace {
 
 #ifdef HAS_SIM_DEPTH
-// A publisher and its private rendering model belong to one scene. Rebind
-// their endpoints and warm the CPU buffers on a background thread; the driver
+// The publishers, their private rendering models and the scene's task belong to one
+// scene. Rebind the endpoints and warm the CPU buffers on a background thread; the driver
 // keeps sending state even if the new camera workers start.
 class SceneSensors {
 public:
@@ -123,11 +124,13 @@ public:
         }
         for (const auto &depth : depths_) depth->Observe(state.time, frame.data);
         for (const auto &color : colors_) color->Observe(state.time, frame.model, frame.data);
+        task_.Observe(state.time, frame.model, frame.data);
     }
 private:
     std::vector<std::unique_ptr<perception::MujocoDepthPublisher>> depths_;
     bool prepare_depth_ = false;
     std::vector<std::unique_ptr<perception::MujocoCameraPublisher>> colors_;
+    perception::MujocoSceneTask task_;  // Idle unless the scene model declares a task.
 };
 
 class SceneInputs {

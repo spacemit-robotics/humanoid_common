@@ -23,6 +23,7 @@
 - HMI 常驻服务与独立终端客户端；实机支持网页、Android 和本机手柄接入
 - 策略、动作和规划器可按运行环境（仿真 / 实机）分别启用
 - 跟踪类策略（SONIC、SuperMimic）的参考动作规划器框架：机型 YAML 登记，操作端启动和停止
+- 可选的大脑进程 `vla_runtime`：订阅相机流和机器人状态，运行视觉-语言-动作模型，经规划器框架驱动跟踪策略
 - 可选离线音频播报，以及运行日志和故障前后数据采集
 - x86_64 与 riscv64（K3 板卡）双平台编译
 
@@ -180,6 +181,9 @@ PR 档含 `humanoid-common-functional`（前三个公共模块跑通离线流程
                             └───────────────┘                 │ whole_body)  │
                                                               └──────────────┘
 ```
+
+可选的大脑进程 `vla_runtime` 不在这条链路上：它订阅 driver 的相机流和 control 侧规划器
+发布的机器人状态，把模型输出的动作段发回规划器，见[大脑进程](#大脑进程vla_runtime)。
 
 ### Driver backend
 
@@ -558,6 +562,86 @@ rl_policy:
 
 类别、登记字段、运行阶段、新增规划器类型和让新的跟踪策略接入规划器的方法见
 [`src/behavior_manager/motion_planner/README.md`](src/behavior_manager/motion_planner/README.md)。
+
+### 大脑进程（vla_runtime）
+
+视觉-语言-动作模型在独立进程 `vla_runtime` 里运行，输出跟踪策略解码器的输入（隐变量）
+和附属关节目标。它不直接下发关节指令：动作段经 control 侧的规划器类型 `latent_stream`
+进入规划器框架，由跟踪策略按 RL 时间逐行执行，启动、停止、失败后的回退都沿用规划器的
+规则。
+
+```text
+driver_runtime ── 相机流 ──────────────────────────────┐
+     │  ▲                                              ▼
+ 机器人状态  控制指令（含附属关节目标）              vla_runtime
+     ▼  │                                           │  ▲
+control_runtime ─ StateRL ─ 跟踪策略 ◄─ 隐变量段 ─ latent_stream 规划器
+                                         动作段 ◄───┘  └──► 机器人状态、任务指令
+```
+
+三条数据流都是单向的发布/订阅通道，消息为 JSON 头加二进制负载，任何一端可以单独重启：
+
+| 数据流 | 发布端 | 内容 | 格式 |
+| --- | --- | --- | --- |
+| 相机流 | driver 的 MuJoCo 后端（`simulation.mujoco.cameras`） | RGB 帧和采集时刻 | `src/perception/rgb/camera_stream.h` |
+| 机器人状态 | `latent_stream` 规划器，运行期间每个 RL 步一条 | 关节、附属关节、基座姿态、状态时间、任务指令、是否在等待动作段 | `src/brain_link/brain_link.h` |
+| 动作段 | `vla_runtime` | 隐变量和附属关节目标各若干行、观测采集时刻、推理耗时 | `src/brain_link/brain_link.h` |
+
+相机帧和机器人状态带同一个时钟域的时间（仿真为仿真时间）。`vla_runtime` 取最新一帧，
+在收到的状态里找时间最近的一条配对，相差超过 `pair_tolerance` 的帧不用；动作段的第 0 行
+对应这一帧的采集时刻。同一时刻只有一次推理，上一次结束后隔 `request_gap` 再开始下一次。
+规划器未运行、正在交还参考，或超过 `state_timeout` 没有新状态时不推理。
+
+```yaml
+vla_runtime:
+  camera:
+    endpoint: "tcp://127.0.0.1:5565"       # 相机流地址（连接）
+    model_input: ego_view                  # 该相机在模型输入里的名字
+  state_endpoint: "tcp://127.0.0.1:5572"   # 规划器发布机器人状态的地址（连接）
+  action_endpoint: "tcp://*:5573"          # 动作段发布地址（绑定）
+  request_gap: 0.2        # 上一次推理结束到下一次开始的间隔 (s)，默认 0.2
+  pair_tolerance: 0.05    # 相机帧与配对状态的最大时间差 (s)，默认 0.05
+  state_timeout: 1.0      # 多久没有新状态就停止推理 (s)，默认 1.0
+  model:                  # 交给 VLA 推理库的参数；相对路径按 robot_base.robot_dir 解析
+    backend: gr00t_n17
+    assets: policy/vla/model
+    auxiliary: policy/vla/auxiliary
+  state:                  # 模型的各组状态输入取自机器人状态的哪一部分
+    - {name: left_arm, source: joint_pos, indices: [15, 16, 17, 18, 19, 20, 21]}
+    - {name: left_hand, source: aux_joint_pos, indices: [0, 1, 2, 3, 4, 5, 6]}
+    - {name: projected_gravity, source: projected_gravity}
+  action:
+    fps: 50               # 动作段的行频 (Hz)，默认 50
+    latent: {field: motion_token, space: sonic_v1_1}   # 作为隐变量的输出字段和隐变量空间标识
+    auxiliary:            # 可选：输出字段的各通道对应哪些附属关节，须把全部附属关节各覆盖一次
+      - {field: left_hand_joints, joints: [0, 1, 2, 3, 4, 5, 6]}
+      - {field: right_hand_joints, joints: [7, 8, 9, 10, 11, 12, 13]}
+```
+
+`state` 的 `source` 取 `joint_pos`（身体关节位置，`indices` 为 `RobotData::joint_pos` 的
+序号）、`aux_joint_pos`（附属关节位置，序号同 `robot_base.auxiliary_joints.names`）或
+`projected_gravity`（基座坐标系下的重力方向，3 维）。模型的分组名、输出字段名和关节
+对应关系都在机型 YAML 里，common 不含任何机型或模型的常数。
+
+control 侧在 `motion_planners` 登记一个 `latent_stream` 规划器，并写入跟踪策略的
+`policy_adapter.planners`；跟踪策略须声明相同的隐变量空间（SONIC 为 `encoder.latent_space`）。
+字段和收段规则见
+[`motion_planner/README.md`](src/behavior_manager/motion_planner/README.md#隐变量流规划器-latent_stream)。
+
+```bash
+vla_runtime <config.yaml>                                    # 加载模型推理
+vla_runtime <config.yaml> --replay chunks.npz --replay-latency 400   # 回放记录的动作段
+```
+
+- VLA 推理库来自 `components/model_zoo/vla`：先在该目录 `mm`，再编译本包。构建时没有
+  找到它，`vla_runtime` 只支持 `--replay`。
+- `--replay` 不加载模型：按顺序发布 NPZ 文件里的动作段，每个数组是一个输出字段，形状
+  `[段数, 步数, 通道数]`、float32；`--replay-latency` 给出每段的耗时 (ms)。用完后进程退出。
+  用于在没有推理硬件的机器上走通 相机流 → 配对 → 动作段 → 规划器 → 跟踪策略。
+- `vla_runtime` 与三个核心进程只通过上述地址连接，可以运行在另一台机器上；跨机时把
+  三个地址改成对端的 IP。主线程的调度和绑核取 `robot_base.threads.vla_main`（可选）。
+- 每发布一段在 `vla_chunks.csv` 记录帧时间、配对的状态时间、推理耗时和步数；推理失败
+  记录警告并等待 `request_gap` 后继续。
 
 ### 策略链调度（prerequisite chain）
 

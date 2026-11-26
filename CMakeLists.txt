@@ -309,6 +309,9 @@ if(BUILD_RL)
             src/behavior_manager/policy_adapter/instinctmj_policy_adapter.cpp)
         target_link_libraries(behavior_manager PRIVATE perception_input OpenSSL::Crypto)
         target_compile_definitions(behavior_manager PRIVATE HAS_PERCEPTIVE_POLICY)
+        # 规划器类型 latent_stream：与大脑进程交换机器人状态和动作段
+        target_sources(behavior_manager PRIVATE src/behavior_manager/motion_planner/latent_stream_planner.cpp)
+        target_link_libraries(behavior_manager PRIVATE humanoid_brain_link)
     endif()
     target_include_directories(behavior_manager
         PUBLIC
@@ -511,6 +514,30 @@ else()
     message(STATUS "No driver backend found, skipping driver_runtime")
 endif()
 
+# vla_runtime（大脑进程：相机流 + 机器人状态 → 动作模型 → 动作段）
+# VLA 推理库（components/model_zoo/vla）可选；未找到时只支持回放动作段。
+if(HUMANOID_ENABLE_PERCEPTION)
+    find_package(Cnpy REQUIRED)
+    add_library(vla_bridge STATIC
+        src/runtime/vla/vla_bridge.cpp
+        src/runtime/vla/action_models.cpp)
+    target_include_directories(vla_bridge PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/vla)
+    target_link_libraries(vla_bridge PUBLIC robot_base humanoid_brain_link humanoid_depth PRIVATE cnpy)
+    find_library(VLA_LIB NAMES vla PATHS ${CMAKE_INSTALL_PREFIX}/lib NO_DEFAULT_PATH)
+    find_path(VLA_INCLUDE_DIR NAMES vla_service.h PATHS ${CMAKE_INSTALL_PREFIX}/include NO_DEFAULT_PATH)
+    if(VLA_LIB AND VLA_INCLUDE_DIR)
+        message(STATUS "vla: ${VLA_LIB}")
+        target_include_directories(vla_bridge PRIVATE ${VLA_INCLUDE_DIR})
+        target_link_libraries(vla_bridge PRIVATE ${VLA_LIB})
+        target_compile_definitions(vla_bridge PRIVATE HAS_LIBVLA)
+    else()
+        message(STATUS "vla not found in ${CMAKE_INSTALL_PREFIX}, vla_runtime only replays action chunks")
+    endif()
+    add_executable(vla_runtime src/runtime/vla/vla_runtime.cpp)
+    target_link_libraries(vla_runtime PRIVATE vla_bridge)
+    install(TARGETS vla_runtime RUNTIME DESTINATION bin)
+endif()
+
 # ============================================================================
 # 示例 / 单模块测试
 # ============================================================================
@@ -664,6 +691,10 @@ if(BUILD_TESTS)
         target_link_libraries(test_brain_link PRIVATE humanoid_brain_link humanoid_depth)
         target_compile_options(test_brain_link PRIVATE -UNDEBUG)
         add_test(NAME brain_link COMMAND test_brain_link)
+        add_executable(test_vla_bridge example/runtime/test_vla_bridge.cpp)
+        target_link_libraries(test_vla_bridge PRIVATE vla_bridge cnpy)
+        add_test(NAME vla_bridge COMMAND test_vla_bridge)
+        set_tests_properties(vla_bridge PROPERTIES TIMEOUT 120)
         if(BUILD_MUJOCO_BACKEND AND _x86)
             add_executable(test_sim_camera example/runtime/test_sim_camera.cpp
                 src/perception/rgb/mujoco_camera_publisher.cpp)
@@ -835,6 +866,16 @@ if(BUILD_RL)
         target_link_libraries(test_motion_planner PRIVATE behavior_manager robot_base Threads::Threads)
         add_test(NAME motion_planner COMMAND test_motion_planner)
         set_tests_properties(motion_planner PROPERTIES TIMEOUT 60)
+        if(HUMANOID_ENABLE_PERCEPTION)
+            add_executable(test_latent_stream example/behavior_manager/test_latent_stream.cpp)
+            target_include_directories(test_latent_stream PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/include
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/behavior_manager)
+            target_link_libraries(test_latent_stream PRIVATE
+                behavior_manager robot_base humanoid_brain_link Threads::Threads)
+            add_test(NAME latent_stream COMMAND test_latent_stream)
+            set_tests_properties(latent_stream PROPERTIES TIMEOUT 120)
+        endif()
         add_executable(test_supermimic example/behavior_manager/test_supermimic.cpp)
         target_include_directories(test_supermimic PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/include

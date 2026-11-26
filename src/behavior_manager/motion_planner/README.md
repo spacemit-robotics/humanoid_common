@@ -16,6 +16,7 @@
 | `planner_host.h/.cpp` | `PlannerHost`：读取机型登记，在后台线程加载、启动、生成、停止规划器，上报阶段、进度和统计 |
 | `planner_binding.h/.cpp` | `PlannerBinding`、`ReferenceSink`：把规划器的发布转换成跟踪策略的参考切换 |
 | `../policy_adapter/sonic_motion_planner.cpp` | 已注册的类型 `sonic_planner` |
+| `latent_stream_planner.cpp` | 已注册的类型 `latent_stream`：把另一进程发布的动作段作为隐变量段交给跟踪策略 |
 | `../../runtime/common/planner_catalog.h` | control 与操作服务共用的登记读取 |
 
 ```text
@@ -193,6 +194,49 @@ flowchart TD
 宿主在策略每个推理步调用规划器。连续步态分支在运动时约每 100 ms 发布未来 60 个 50 Hz 采样点，首末点相隔 1.18 s。关节过渡只在更换参考时计时，常规关节 0.24 s、配置的手臂关节 0.78 s。松杆经过遥控端减速，周期动作继续寻找接下来 0.28 s 内两脚最接近等高的参考帧，腿和根速度用 0.48 s 收住。这里使用的是参考动作的落脚时机；当前规划器没有实际触地检测、失步补步或跌倒恢复分支。模型跟踪与整机故障状态分别由策略和宿主处理。
 
 普通动作 NPZ 每项为至少 60 帧的 50 Hz 动作，二维 C 连续 float32 数组，列依次为机身坐标的前进、侧移、转向速度，世界根位置 xyz、根四元数 wxyz 和 SDK 顺序的关节角。可选的 `cycle_library` 对每帧追加左右踝的高度差绝对值（米），每项保存完整周期及后续 60 帧，跨周期延续根位置和航向。`arm_joints` 使用机型的 SDK 关节索引。
+
+## 隐变量流规划器 latent_stream
+
+Common 内置的 `latent_stream` 是 `realtime` 规划器：它不自己规划，而是把机器人状态和任务
+指令发布给另一个进程（如 [`vla_runtime`](../../../README.md#大脑进程vla_runtime)），接收它
+推理出的动作段并作为[隐变量段](#隐变量段)发布。两个方向各用一条发布/订阅通道，对端
+没有启动或中途重启时规划器不阻塞。只在启用感知功能（`HUMANOID_ENABLE_PERCEPTION`）的
+构建里注册。
+
+```yaml
+motion_planners:
+  vla:
+    display_name: 视觉语言动作模型
+    type: latent_stream
+    category: realtime
+    state_endpoint: "tcp://*:5572"            # 发布机器人状态和任务指令（绑定）
+    action_endpoint: "tcp://127.0.0.1:5573"   # 接收动作段（连接对端）
+    max_latency: 1.0           # 动作段到达时距离观测采集的上限 (s)，默认 1.0
+    first_chunk_timeout: 10    # 启动后等待第一段的上限 (s)，默认 10
+    hold_timeout: 0.5          # 最后一段播完后保持末行的上限 (s)，默认 0.5
+    command:
+      presets:                 # 可选：操作端可选的任务
+        - {key: open_door, display_name: 开门, instruction: "open the door in front of you"}
+    # instruction: "..."       # 可选：没有预设且启动请求不带参数时使用的任务指令
+```
+
+- 任务指令：配置了 `command.presets` 时，启动请求的参数是预设的 `key`，规划器换成对应的
+  `instruction`；未配置时参数本身就是指令（最长 255 字节）。运行中再次发送启动请求只
+  更换指令，换指令之前推理出的动作段被丢弃。未配置 `command.limits`，不接受速度指令。
+- 状态发布：运行期间每个推理步发布一条机器人状态，时间取 `RobotData::time`，时钟域按
+  运行环境为 `sim` 或 `robot`。每次启动是一轮新的会话；规划器停止或正在交还参考时
+  状态里标明不再等待动作段，对端据此停止推理。
+- 收段：动作段的第 0 行对应观测采集时刻。规划器把它换算到 RL 时间轴
+  （`start_time_s = 观测时刻 + 当前 RL 时间 − 当前状态时间`），跟踪策略据此跳过推理期间
+  已过期的行。以下动作段被丢弃：不属于本轮会话或当前指令的；时钟域不同的；观测时刻
+  不晚于已采用的一段的；到达时距观测超过 `max_latency` 或已超出自身行数的。
+- 失败：启动后 `first_chunk_timeout` 内没有收到可用的动作段，或最后一段播完后超过
+  `hold_timeout` 没有新的一段，规划器进入 `FAILED`，参考回到待命。
+- 停止：不等待对端，立即交还参考。
+- 统计：`plan_count` 为已采用的动作段数，`last_plan_ms` 为对端上报的推理耗时。每采用一段
+  在 `control_latent_stream.csv` 记录观测时刻、到达时的延迟、推理耗时和行数。
+
+收发在规划器自己的工作线程进行，线程配置取 `motion_planners.<名字>.thread`。
 
 ## 运行过程
 
@@ -387,3 +431,5 @@ ctest -R 'motion_planner|policy_adapter|supermimic|policy_switch' --output-on-fa
 - `test_policy_adapter`、`test_supermimic`：SONIC、SuperMimic adapter 跟随三类规划器；
   SONIC 另覆盖隐变量段的取行、附属关节目标和交还，以及 `v1_1` 的 encoder 输入排布。
 - `test_policy_switch`：未配置规划器的策略对启停请求的处理。
+- `test_latent_stream`（`ctest -R latent_stream`）：`latent_stream` 规划器对脚本化对端的
+  状态发布、收段规则、换指令、超时和重启。

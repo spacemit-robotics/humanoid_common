@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * @file fake_planners.h
- * @brief Scripted planner types for tests: realtime trajectory, realtime action choice and offline generation
+ * @brief Scripted planner types for tests: realtime trajectory, action choice and latent, and offline generation
  */
 
 #ifndef FAKE_PLANNERS_H
@@ -56,6 +56,10 @@ struct Script {
     std::atomic<bool> saw_cancel{false};  // An offline generation observed its cancel flag.
     std::atomic<float> generate_progress{0.0F};  // Reported by an offline generation when not zero.
     std::atomic<float> last_vx{0.0F};
+    std::atomic<int> latent_dim{4};       // Shape and space of the latent planner's segments.
+    std::atomic<int> latent_rows{10};
+    std::atomic<int> latent_aux_dim{2};
+    std::atomic<bool> latent_other_space{false};
     std::atomic<uint64_t> argument_sequence{0};
     std::mutex mutex;
     std::string argument;     // Guarded by mutex.
@@ -70,6 +74,10 @@ struct Script {
         saw_cancel = false;
         generate_progress = 0.0F;
         last_vx = 0.0F;
+        latent_dim = 4;
+        latent_rows = 10;
+        latent_aux_dim = 2;
+        latent_other_space = false;
         argument_sequence = 0;
         std::lock_guard<std::mutex> lock(mutex);
         argument.clear();
@@ -98,6 +106,26 @@ inline PlannerOutput ConstantTrajectory(int num_dof, int frames, float value, do
     trajectory.root_quat.assign(static_cast<std::size_t>(frames) * 4, 0.0F);
     for (int frame = 0; frame < frames; ++frame) trajectory.root_quat[frame * 4] = 1.0F;
     if (GetScript().invalid_output) trajectory.joint_pos[0] = std::numeric_limits<float>::quiet_NaN();
+    return output;
+}
+
+// `rows` rows of `dim` values at 50 fps in latent space "space_a"; value i of row r holds
+// value + 0.001 * i + 0.01 * r. Each row carries `aux_dim` auxiliary targets equal to -value.
+inline PlannerOutput ConstantLatent(int dim, int rows, float value, double start_time_s, int aux_dim) {
+    PlannerOutput output;
+    auto &latent = output.latent;
+    latent.space = GetScript().latent_other_space ? "space_b" : "space_a";
+    latent.dim = dim;
+    latent.fps = 50.0;
+    latent.start_time_s = start_time_s;
+    latent.values.resize(static_cast<std::size_t>(rows) * dim);
+    for (std::size_t index = 0; index < latent.values.size(); ++index) {
+        latent.values[index] = value + 0.001F * static_cast<float>(index % dim) +
+            0.01F * static_cast<float>(index / dim);
+    }
+    latent.aux_dim = aux_dim;
+    latent.aux_target_pos.assign(static_cast<std::size_t>(rows) * aux_dim, -value);
+    if (GetScript().invalid_output) latent.values[0] = std::numeric_limits<float>::quiet_NaN();
     return output;
 }
 
@@ -210,8 +238,44 @@ private:
     std::shared_ptr<const PlannerOutput> output_;
 };
 
-// Offline planner: the argument "action:<name>" selects a catalog action, anything
-// else produces a 26-frame (0.5 s) trajectory holding 0.7.
+// Latent realtime planner: by default 10 rows of 4 values starting at 0.5 + vx, with 2
+// auxiliary targets per row, republished whenever the speed command changes.
+class LatentPlanner final : public RealtimePlanner {
+public:
+    explicit LatentPlanner(const PlannerContext &context) : loaded_(context) {}
+
+    void Start(const robot_base::RobotData &, double time_s) override {
+        ++GetScript().started;
+        vx_ = 0.0F;
+        Publish(time_s);
+    }
+
+    void Update(const PlannerInput &input) override {
+        if (input.command.vx == vx_) return;
+        vx_ = input.command.vx;
+        Publish(input.time_s);
+    }
+
+    std::shared_ptr<const PlannerOutput> Output() override { return output_; }
+    void Stop() override {
+        ++GetScript().stopped;
+        output_.reset();
+    }
+
+private:
+    void Publish(double time_s) {
+        const Script &script = GetScript();
+        output_ = std::make_shared<PlannerOutput>(ConstantLatent(script.latent_dim, script.latent_rows,
+            0.5F + vx_, time_s, script.latent_aux_dim));
+    }
+
+    Loaded loaded_;
+    float vx_ = 0.0F;
+    std::shared_ptr<const PlannerOutput> output_;
+};
+
+// Offline planner: the argument "action:<name>" selects a catalog action, "latent" returns
+// a latent, anything else produces a 26-frame (0.5 s) trajectory holding 0.7.
 class GeneratorPlanner final : public OfflinePlanner {
 public:
     explicit GeneratorPlanner(const PlannerContext &context)
@@ -240,6 +304,7 @@ public:
             output.action = request.argument.substr(7);
             return output;
         }
+        if (request.argument == "latent") return ConstantLatent(4, 10, 0.7F, 0.0, 0);
         return ConstantTrajectory(num_dof_, 26, 0.7F, 0.0);
     }
 
@@ -259,6 +324,10 @@ inline void Register() {
         RegisterPlannerType("fake_choice", {Category::REALTIME, Kind::BEHAVIOR_TREE,
             [](const PlannerContext &context) -> std::unique_ptr<Planner> {
                 return std::make_unique<ChoicePlanner>(context);
+            }});
+        RegisterPlannerType("fake_latent", {Category::REALTIME, Kind::MODEL,
+            [](const PlannerContext &context) -> std::unique_ptr<Planner> {
+                return std::make_unique<LatentPlanner>(context);
             }});
         RegisterPlannerType("fake_generator", {Category::OFFLINE, Kind::MODEL,
             [](const PlannerContext &context) -> std::unique_ptr<Planner> {

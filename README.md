@@ -234,6 +234,8 @@ aux_joint_vel` 回传它们的位置和速度，`ControlCmd.aux_target_pos` 下�
 `ControlCmd.aux_target_pos` 为空表示本帧不给附属关节下发目标，driver backend
 保持已有目标。MuJoCo 后端按 `names` 在场景模型里查找同名执行器；场景里一个都没有时
 （例如不带手的场景）附属关节状态为空、目标被忽略。`whole_body` 后端目前不接附属关节。
+RL 状态下的目标来自策略适配器：规划器发布的隐变量段带附属关节目标时，跟踪策略按行
+取出并下发，规划器停止后附属关节回到 `default_pos`；其余状态不下发附属关节目标。
 
 每个 backend 在 `RobotData.environment` 中上报所处的运行环境：MuJoCo 为仿真，
 `whole_body` 为实机。control 把它随 `ControlStatus` 回传给操作服务，并据此执行
@@ -545,6 +547,9 @@ rl_policy:
           catalog: sonic_actions
           planners: [sonic_planner]
 ```
+
+规划器的一次发布可以是显式轨迹、动作目录里的动作名，或直接给跟踪策略解码器的
+隐变量段（可带同步的附属关节目标）。
 
 规划器加载、预热和离线生成期间机器人保持待命，操作端显示阶段和进度；运行期间显示
 规划耗时和频率，速度指令的范围和档位取该规划器的 `command` 配置。规划器失败时参考

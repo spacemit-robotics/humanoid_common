@@ -76,15 +76,47 @@ struct ReferenceTrajectory {
 };
 
 /**
+ * @brief 规划器输出的隐变量段
+ *
+ * 用于动作解码器直接以隐变量为输入的跟踪策略：跟随期间跟踪策略不再编码参考动作，
+ * 每步把对应行的隐变量交给解码器。各数组按行连续存放，第 0 行对应 start_time_s，
+ * 行间隔为 1 / fps，超出末行后保持末行。
+ */
+struct LatentTrajectory {
+    std::string space;          ///< 隐变量空间标识；跟踪策略只接受与自己声明一致的空间
+    int dim = 0;                ///< 每行隐变量的维度
+    double fps = 50.0;          ///< 行频 (Hz)
+    double start_time_s = 0.0;  ///< 第 0 行对应的 RL 时间
+    std::vector<float> values;  ///< 行数 × dim
+    int aux_dim = 0;            ///< 每行附属关节目标数；0 表示不带附属关节目标
+    /// 与隐变量同步的附属关节目标 (rad)，行数 × aux_dim，顺序同 robot_base.auxiliary_joints.names
+    std::vector<float> aux_target_pos;
+
+    bool Empty() const { return values.empty() && aux_target_pos.empty(); }
+
+    std::size_t RowCount() const {
+        return dim > 0 ? values.size() / static_cast<std::size_t>(dim) : 0;
+    }
+
+    /** @brief 首行到末行的时长 (s)。 */
+    double Duration() const {
+        const std::size_t rows = RowCount();
+        return rows > 1 && fps > 0.0 ? static_cast<double>(rows - 1) / fps : 0.0;
+    }
+};
+
+/**
  * @brief 规划器的一次发布
  *
- * trajectory 与 action 二选一：模型类规划器给出显式轨迹；决策类规划器给出
- * 跟踪策略动作目录中的参考动作名，由跟踪策略负责加载、过渡和播放。每个新的
- * 发布对象都是一次新的指令：给出 action 时跟踪策略从该动作的首帧重新起播。
+ * trajectory、action、latent 三选一：模型类规划器给出显式轨迹；决策类规划器给出
+ * 跟踪策略动作目录中的参考动作名，由跟踪策略负责加载、过渡和播放；输出隐变量的
+ * 规划器给出隐变量段，只有实时规划器可以发布。每个新的发布对象都是一次新的指令：
+ * 给出 action 时跟踪策略从该动作的首帧重新起播。
  */
 struct PlannerOutput {
     ReferenceTrajectory trajectory;
     std::string action;
+    LatentTrajectory latent;
 };
 
 /** @brief 操作端给实时规划器的运动指令，已按该规划器的 command.limits 限幅 */

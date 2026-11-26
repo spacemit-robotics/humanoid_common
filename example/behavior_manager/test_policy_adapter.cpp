@@ -78,6 +78,14 @@ const char kSonicReferenceProbeOnnx[] =
     "ZmVyZW5jZV9vYnMSDwoNCAESCQoCCAEKAwjiDVoVCgNvYnMSDgoMCAESCAoCCAEKAggDYhgK"
     "BmFjdGlvbhIOCgwIARIICgIIAQoCCB1CBAoAEA0";
 
+// 输入为 v1_1 排布的 1751 维 reference_obs；Gather 取关节位置、速度、多帧朝向、
+// 当前帧朝向、其余模式的置零区域和首尾各两个值。
+const char kSonicV11ReferenceProbeOnnx[] =
+    "CAgSADrtAQo1Cg1yZWZlcmVuY2Vfb2JzCgdpbmRpY2VzEgZhY3Rpb24iBkdhdGhlcioLCgRheGlzGAGgAQISGnNv"
+    "bmljX3YxXzFfcmVmZXJlbmNlX3Byb2JlKkUIHRAHOjYEBaYCpwLIBMkEygTLBMwEzQTOBP4EgwWEBYUFhgWHBYgF"
+    "iQWKBfkGjwfeDN8Mmg2bDdYNAANCB2luZGljZXNaIAoNcmVmZXJlbmNlX29icxIPCg0IARIJCgIIAQoDCNcNWhUK"
+    "A29icxIOCgwIARIICgIIAQoCCANiGAoGYWN0aW9uEg4KDAgBEggKAggBCgIIHUIECgAQDQ";
+
 // Official split-model interfaces: reference -> 64 tokens; 64 + 930 -> 29 actions.
 const char kSonicEncoderProbeOnnx[] =
     "CAg62QEKOAoIb2JzX2RpY3QKB2luZGljZXMSDmVuY29kZWRfdG9rZW5zIgZHYXRoZXIqCwoEYXhpcxgBoAECEg1l"
@@ -1536,6 +1544,86 @@ void TestSonicPrepareInputs() {
     }
 }
 
+// v1_1 排布：1751 维，朝向相对机器人航向，当前帧朝向块重复多帧块的第 0 帧。
+void TestSonicV11Layout() {
+    constexpr int kG1JointCount = 29;
+    const TempSonicReference reference(kG1JointCount);
+    const TempSonicOnnx model(kSonicV11ReferenceProbeOnnx);
+
+    Config config;
+    config.type = "sonic";
+    config.reference_file = reference.Path().string();
+    config.future_frames = 10;
+    config.future_step = 5;
+    config.encoder.layout = "v1_1";
+    auto policy_config = MakeSonicProbePolicyConfig(kG1JointCount, model.Path());
+    auto adapter = Create(config, policy_config);
+
+    // Facing 0.5 rad to the left and pitched forward by 0.3 rad.
+    const Eigen::Quaternionf attitude =
+        Eigen::Quaternionf(Eigen::AngleAxisf(0.5F, Eigen::Vector3f::UnitZ())) *
+        Eigen::Quaternionf(Eigen::AngleAxisf(0.3F, Eigen::Vector3f::UnitY()));
+    robot_base::RobotData robot;
+    robot.num_dof = kG1JointCount;
+    robot.base_quat = {attitude.w(), attitude.x(), attitude.y(), attitude.z()};
+    robot.joint_pos.assign(kG1JointCount, 0.0);
+    robot.joint_vel.assign(kG1JointCount, 0.0);
+    adapter->Reset(robot);
+
+    rl_policy::PolicyExecutor policy;
+    policy.Init(policy_config);
+    adapter->PrepareInputs(robot, 0.0, policy);
+    Eigen::VectorXf observation = Eigen::VectorXf::Zero(policy.ObsDim());
+    std::vector<double> action;
+    policy.Infer(observation, action);
+    // The reference keeps the robot's heading and stays upright, so relative to the heading
+    // frame every orientation is the identity; relative to the pitched body it would not be.
+    const std::vector<double> expected = {
+        0.0, 0.01,                       // joint positions of frame 0
+        0.0, 0.02,                       // joint velocities of frame 0
+        1.0, 0.0, 0.0, 1.0, 0.0, 0.0,    // orientation of frame 0
+        1.0,                             // first value of frame 1
+        1.0, 0.0,                        // first and last value of frame 9
+        1.0, 0.0, 0.0, 1.0, 0.0, 0.0,    // current-frame orientation
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // blocks of the other encoder modes
+        0.0, 0.0,                        // encoder mode
+    };
+    Require(action.size() == expected.size(), "SONIC v1_1 layout did not produce the 1751-value input");
+    for (std::size_t index = 0; index < expected.size(); ++index) {
+        Require(std::abs(action[index] - expected[index]) < 1.0e-5,
+            "SONIC v1_1 reference_obs layout is wrong at probe " + std::to_string(index));
+    }
+
+    // The same model rejects the 1762-value release layout.
+    config.encoder.layout = "release";
+    auto release = Create(config, policy_config);
+    release->Reset(robot);
+    bool rejected = false;
+    try {
+        release->PrepareInputs(robot, 0.0, policy);
+        policy.Infer(observation, action);
+    } catch (const std::exception &) {
+        rejected = true;
+    }
+    Require(rejected, "a 1751-value model must not accept the release layout");
+
+    const std::string encoder = "          encoder: {model_path: encoder.onnx, layout: v1_1, "
+        "latent_space: sonic_v1_1}\n";
+    const TempReference yaml("sonic_v11_yaml", SonicPlannerYaml(reference.Path(), "", encoder));
+    const auto loaded = LoadConfig(yaml.Path().string(), "tracker", fs::temp_directory_path().string());
+    Require(loaded.encoder.layout == "v1_1" && loaded.encoder.latent_space == "sonic_v1_1" &&
+        loaded.auxiliary_joints.Empty(), "encoder layout and latent space must come from the policy YAML");
+    const TempReference defaults("sonic_layout_default", SonicPlannerYaml(reference.Path(), "",
+        "          encoder: {model_path: encoder.onnx}\n"));
+    const auto default_config = LoadConfig(defaults.Path().string(), "tracker",
+        fs::temp_directory_path().string());
+    Require(default_config.encoder.layout == "release" && default_config.encoder.latent_space.empty(),
+        "the release layout without a latent space is the default");
+    Require(LoadConfigRejected("sonic_layout_unknown", SonicPlannerYaml(reference.Path(), "",
+        "          encoder: {model_path: encoder.onnx, layout: low_latency}\n")),
+        "an unknown encoder layout must be rejected");
+}
+
 void TestSonicSplitInference() {
     const TempSonicReference reference(29);
     const TempSonicOnnx encoder(kSonicEncoderProbeOnnx);
@@ -1839,6 +1927,206 @@ behavior_manager::motion_planner::HostConfig FakePlannerHost(const std::string &
     add("generator", "fake_generator", Category::OFFLINE);
     host.auto_start = auto_start;
     return host;
+}
+
+// A latent planner bypasses the reference encoder: each step the decoder receives the row
+// of the latent that belongs to the current RL time, and the same row's auxiliary targets
+// leave through AuxiliaryTargets().
+void TestSonicLatentPlanner() {
+    using Phase = robot_base::PlannerStatus::Phase;
+    constexpr int kJoints = 29;
+    auto &script = fake_planners::GetScript();
+    script.Reset();
+    script.latent_dim = 64;
+    const TempSonicReference idle(kJoints);
+    const TempSonicOnnx encoder(kSonicEncoderProbeOnnx);
+    const TempSonicOnnx decoder(kSonicDecoderProbeOnnx);
+
+    Config config;
+    config.type = "sonic";
+    config.reference_file = idle.Path().string();
+    config.future_frames = 10;
+    config.future_step = 5;
+    config.reference_motion_catalog.default_action = "idle";
+    config.reference_motion_catalog.transition_duration = 0.2;
+    behavior_manager::policy_adapter::ReferenceMotionConfig standby;
+    standby.name = "idle";
+    standby.file = idle.Path().string();
+    config.reference_motion_catalog.actions.push_back(standby);
+    config.encoder.model_path = encoder.Path().string();
+    config.encoder.latent_space = "space_a";
+    config.auxiliary_joints.names = {"finger_a", "finger_b"};
+    config.auxiliary_joints.default_pos = {0.1, -0.1};
+    config.auxiliary_joints.kp = {1.0, 1.0};
+    config.auxiliary_joints.kd = {0.1, 0.1};
+    config.auxiliary_joints.lower = {-0.6, -0.6};
+    config.auxiliary_joints.upper = {0.6, 0.6};
+    behavior_manager::motion_planner::PlannerConfig brain;
+    brain.name = "brain";
+    brain.type = "fake_latent";
+    brain.minimum_command = {-1.0F, -1.0F, -1.0F};
+    brain.maximum_command = {1.0F, 1.0F, 1.0F};
+    brain.context.name = "brain";
+    brain.context.num_dof = kJoints;
+    config.planners.planners.push_back(brain);
+
+    auto policy_config = MakeSonicPolicyConfig(kJoints);
+    policy_config.model_path = decoder.Path().string();
+    policy_config.action_scale = {1.0};
+    policy_config.strict_obs_dim_check = true;
+    policy_config.custom_array_dims = {{"sonic_latent", 64}, {"probe_history", 93}};
+    rl_policy::ModelInputBindingConfig input;
+    input.name = "obs_dict";
+    input.source = rl_policy::ModelInputSource::OBSERVATION;
+    policy_config.model_io.inputs.push_back(input);
+    rl_policy::ModelOutputBindingConfig output;
+    output.name = "action";
+    output.target = rl_policy::ModelOutputTarget::ACTION;
+    policy_config.model_io.outputs.push_back(output);
+    policy_config.obs_segments.push_back({{"sonic_latent"}, "", 0, "oldest_first", true});
+    policy_config.obs_segments.push_back({{"probe_history"}, "flat_history", 10, "oldest_first", true});
+    rl_policy::PolicyExecutor policy;
+    policy.Init(policy_config);
+
+    robot_base::RobotData robot = robot_base::RobotData::Create(kJoints);
+    robot.environment = robot_base::RuntimeEnvironment::SIMULATION;
+    robot.joint_pos.assign(kJoints, 0.3);
+
+    // The decoder probe returns values 0, 28, 29 and 63 of its latent input.
+    struct Session {
+        std::unique_ptr<behavior_manager::policy_adapter::PolicyAdapter> adapter;
+        robot_base::PlannerRequest request;
+        std::array<double, 3> command{};
+        std::vector<double> action;
+        double time_s = 0.0;
+    };
+    const auto step = [&](Session &session) {
+        static_cast<void>(session.adapter->SelectExecutor(session.command, policy));
+        session.adapter->HandlePlannerRequest(session.request);
+        session.adapter->PreparePolicySwitch(false, session.time_s);
+        const std::vector<float> history(93, 0.0F);
+        policy.SetCustomArray("probe_history", history.data(), 93);
+        session.adapter->PrepareInputs(robot, session.time_s, policy);
+        const std::array<double, 3> zeros = {};
+        Eigen::VectorXf observation;
+        policy.AssembleObs(zeros, zeros, 0.0, 0.0, 0.0, robot.joint_pos, robot.joint_vel,
+            robot.base_quat, zeros, 0.02F, observation);
+        policy.Infer(observation, session.action);
+        session.time_s += 0.02;
+    };
+    const auto until = [&](Session &session, const std::function<bool()> &done) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (true) {
+            step(session);
+            if (done()) return true;
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    };
+    const auto start = [](Session &session) {
+        ++session.request.sequence;
+        session.request.operation = robot_base::PlannerRequest::Operation::START;
+        session.request.planner = "brain";
+    };
+    const auto stop = [](Session &session) {
+        ++session.request.sequence;
+        session.request.operation = robot_base::PlannerRequest::Operation::STOP;
+    };
+    const auto phase = [](const Session &session) { return session.adapter->PlannerStatus()->phase; };
+    const auto near = [](double value, double expected) { return std::abs(value - expected) < 1.0e-5; };
+    // Standby: the encoder's tokens of the idle clip, joint 24 at 0.24 and frame 2 joint 1 at 0.01.
+    const auto in_standby = [&](const Session &session) {
+        return near(session.action[0], 0.0) && near(session.action[1], 0.24) &&
+            near(session.action[2], 0.25) && near(session.action[3], 0.01);
+    };
+
+    Session session;
+    session.adapter = Create(config, policy_config);
+    session.adapter->Reset(robot);
+    step(session);
+    Require(in_standby(session) && session.adapter->AuxiliaryTargets() == nullptr,
+        "before a planner starts the decoder follows the encoded standby and no auxiliary target is sent");
+
+    start(session);
+    Require(until(session, [&] { return phase(session) == Phase::RUNNING; }), "the latent planner did not run");
+    const std::vector<double> *auxiliary = session.adapter->AuxiliaryTargets();
+    Require(session.action[0] >= 0.5 - 1.0e-5 && session.action[0] <= 0.59 + 1.0e-5 &&
+        near(session.action[1] - session.action[0], 0.028) && near(session.action[3] - session.action[0], 0.063),
+        "the decoder must receive a row of the latent instead of the encoder output");
+    Require(auxiliary && auxiliary->size() == 2 && near((*auxiliary)[0], -0.5) && near((*auxiliary)[1], -0.5),
+        "the row's auxiliary targets must be handed out");
+
+    // A new segment replaces the old one at once; rows advance with RL time and the last is held.
+    session.command[0] = 0.2;
+    for (int index = 0; index < 13; ++index) {
+        step(session);
+        const double row_value = 0.7 + 0.01 * std::min(index, 9);
+        Require(near(session.action[0], row_value) && near(session.action[1], row_value + 0.028),
+            "latent rows must follow the RL time axis: step " + std::to_string(index));
+    }
+    auxiliary = session.adapter->AuxiliaryTargets();
+    Require(auxiliary && near((*auxiliary)[0], -0.6) && near((*auxiliary)[1], -0.6),
+        "auxiliary targets must be limited to the configured range");
+    Require(!session.adapter->ReadyForPolicySwitch(), "a policy cannot leave while a planner holds the reference");
+
+    // Handing back: the body crossfades from the measured pose (0.3) to the standby clip,
+    // auxiliary joints return to their default positions.
+    session.command[0] = 0.0;
+    stop(session);
+    Require(until(session, [&] { return phase(session) != Phase::RUNNING && phase(session) != Phase::STOPPING; }),
+        "the latent planner did not stop");
+    Require(near(session.action[0], 0.0) && std::abs(session.action[1] - 0.3) < 0.01,
+        "the return to standby must start from the measured pose");
+    double previous_joint = session.action[1];
+    double previous_finger = (*session.adapter->AuxiliaryTargets())[0];
+    Require(std::abs(previous_finger + 0.6) < 0.05, "auxiliary joints must start their return where they were");
+    for (int index = 0; index < 15; ++index) {
+        step(session);
+        const double finger = (*session.adapter->AuxiliaryTargets())[0];
+        Require(session.action[1] <= previous_joint + 1.0e-6 && previous_joint - session.action[1] < 0.02 &&
+            finger >= previous_finger - 1.0e-6 && finger - previous_finger < 0.2,
+            "the return to standby must be a crossfade");
+        previous_joint = session.action[1];
+        previous_finger = finger;
+    }
+    auxiliary = session.adapter->AuxiliaryTargets();
+    Require(in_standby(session) && auxiliary && near((*auxiliary)[0], 0.1) && near((*auxiliary)[1], -0.1),
+        "after the crossfade the tracker is in standby with auxiliary joints at their defaults");
+    Require(session.adapter->ReadyForPolicySwitch(), "a released tracker can hand over to another policy");
+
+    // Segments the policy cannot use fail the planner and leave the standby in place.
+    const auto rejected = [&](Session &target, const std::string &reason, const std::string &message) {
+        start(target);
+        Require(until(target, [&] { return phase(target) == Phase::FAILED; }) &&
+            target.adapter->PlannerStatus()->detail.find(reason) != std::string::npos && in_standby(target),
+            message);
+    };
+    script.latent_other_space = true;
+    rejected(session, "differs from the policy's", "a latent of another space must be refused");
+    script.latent_other_space = false;
+    script.latent_aux_dim = 3;
+    rejected(session, "auxiliary", "auxiliary targets for another joint count must be refused");
+    script.latent_aux_dim = 2;
+    script.latent_rows = 1025;
+    rejected(session, "rows", "a latent longer than the tracker's buffer must be refused");
+    script.latent_rows = 10;
+    script.latent_dim = 32;
+    rejected(session, "rows of 32", "a latent of another dimension must be refused");
+    script.latent_dim = 64;
+
+    // Entering RL again clears the auxiliary targets.
+    session.adapter->OnInferenceStopped();
+    session.adapter->Reset(robot);
+    Require(session.adapter->AuxiliaryTargets() == nullptr, "a reset must stop commanding auxiliary joints");
+
+    // Without a declared latent space the policy does not take latents at all.
+    config.encoder.latent_space.clear();
+    Session undeclared;
+    undeclared.adapter = Create(config, policy_config);
+    undeclared.adapter->Reset(robot);
+    step(undeclared);
+    rejected(undeclared, "does not declare a latent space", "a policy without a latent space must refuse latents");
+    script.Reset();
 }
 
 void TestSonicPlannerTrajectory() {
@@ -2654,7 +2942,9 @@ int main(int argc, char **argv) {
         TestSonicPlannerLateBlend();
         TestSonicPlannerTrackerDoesNotBlock();
         TestSonicPrepareInputs();
+        TestSonicV11Layout();
         TestSonicSplitInference();
+        TestSonicLatentPlanner();
         TestSonicMotionCatalogPlayback();
         TestSonicPlannerTrajectory();
         TestSonicPlannerActions();

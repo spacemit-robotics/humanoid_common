@@ -37,6 +37,25 @@ bool AllFinite(const std::vector<float> &values) {
     return true;
 }
 
+std::string ValidateLatent(const LatentTrajectory &latent) {
+    if (latent.space.empty()) return "latent does not name its space";
+    if (latent.dim <= 0 || latent.values.empty() ||
+        latent.values.size() % static_cast<std::size_t>(latent.dim) != 0) {
+        return "latent values do not form rows of the declared dimension";
+    }
+    if (!std::isfinite(latent.fps) || latent.fps <= 0.0 || !std::isfinite(latent.start_time_s)) {
+        return "latent fps or start time is invalid";
+    }
+    if (latent.aux_dim < 0 ||
+        latent.aux_target_pos.size() != latent.RowCount() * static_cast<std::size_t>(latent.aux_dim)) {
+        return "auxiliary targets do not match the latent rows";
+    }
+    if (!AllFinite(latent.values) || !AllFinite(latent.aux_target_pos)) {
+        return "latent contains a non-finite value";
+    }
+    return {};
+}
+
 }  // namespace
 
 const char *CategoryName(Category category) {
@@ -50,9 +69,15 @@ const char *KindName(Kind kind) {
 std::string ValidateOutput(const PlannerOutput &output, int num_dof) {
     const auto &trajectory = output.trajectory;
     const std::size_t frames = trajectory.FrameCount();
+    const bool has_trajectory = !(trajectory.joint_pos.empty() && trajectory.joint_vel.empty() &&
+        trajectory.root_pos.empty() && trajectory.root_quat.empty());
     if (!output.action.empty()) {
-        return trajectory.joint_pos.empty() && trajectory.joint_vel.empty() && trajectory.root_pos.empty() &&
-            trajectory.root_quat.empty() ? "" : "output names an action and also carries a trajectory";
+        return !has_trajectory && output.latent.Empty() ? ""
+            : "output names an action and also carries a trajectory or a latent";
+    }
+    if (!output.latent.Empty()) {
+        return has_trajectory ? "output carries both a trajectory and a latent"
+            : ValidateLatent(output.latent);
     }
     if (trajectory.num_dof != num_dof) {
         return "trajectory has " + std::to_string(trajectory.num_dof) + " joints, robot has " +

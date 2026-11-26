@@ -26,8 +26,8 @@ namespace motion_planner {
  * 都在跟踪策略的推理线程调用。交互动作的状态只描述操作端发起的目录动作，
  * 这里的切换不应改动它。
  *
- * FollowAction / FollowTrajectory 成功时返回空串；跟踪策略无法采用这次发布时
- * 返回原因并保持原有参考不变，规划器随即进入 FAILED，参考回到待命。
+ * FollowAction / FollowTrajectory / FollowLatent 成功时返回空串；跟踪策略无法采用
+ * 这次发布时返回原因并保持原有参考不变，规划器随即进入 FAILED，参考回到待命。
  */
 class ReferenceSink {
 public:
@@ -47,6 +47,20 @@ public:
         bool finite,
         bool replace,
         double time_s) = 0;
+
+    /**
+     * @brief 跟随一段隐变量，按 latent.start_time_s 所在的 RL 时间轴取行
+     *
+     * latent 只在调用期间有效，需要的内容由跟踪策略自行保存。不接受隐变量输入的
+     * 跟踪策略不必实现。
+     * @param replace 正在跟随同一规划器的上一段隐变量：原位替换
+     */
+    virtual std::string FollowLatent(const LatentTrajectory &latent, bool replace, double time_s) {
+        (void)latent;
+        (void)replace;
+        (void)time_s;
+        return "the tracker does not accept latent references";
+    }
 
     /** @brief 从当前参考过渡回待命参考。 */
     virtual void FollowStandby(double time_s) = 0;
@@ -110,7 +124,8 @@ private:
     robot_base::PlannerRequest request_;
     std::shared_ptr<const PlannerOutput> output_;  // Publication handed to the sink.
     bool following_ = false;
-    bool continuous_ = false;  // Following a realtime trajectory on the RL time axis.
+    bool continuous_ = false;  // Following a realtime trajectory or latent on the RL time axis.
+    bool latent_ = false;      // The continuous reference is a latent.
 };
 
 }  // namespace motion_planner

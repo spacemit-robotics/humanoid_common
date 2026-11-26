@@ -237,6 +237,8 @@ public:
         }
         // Sized once, so posting a job from the tracker thread only copies values.
         job_.robot = robot_base::RobotData::Create(num_dof_);
+        job_.robot.aux_joint_pos.reserve(robot_base::kMaxAuxiliaryJoints);
+        job_.robot.aux_joint_vel.reserve(robot_base::kMaxAuxiliaryJoints);
         job_.argument.reserve(robot_base::kPlannerArgumentMaxLength);
         argument_.reserve(robot_base::kPlannerArgumentMaxLength);
         worker_ = std::thread(&Impl::WorkerLoop, this);
@@ -500,7 +502,7 @@ private:
             auto output = planner->Output();
             if (output && output != seen_output_ && job_kind_ == JobKind::NONE) {
                 seen_output_ = output;
-                if (output->action.empty()) {
+                if (output->action.empty() && output->latent.Empty()) {
                     job_.kind = JobKind::PREPARE;
                     job_.publication = std::move(output);
                     Post();
@@ -544,8 +546,10 @@ private:
         }
         if (output_ && output_->action.empty()) {
             const auto &trajectory = output_->trajectory;
-            status_.reference_remaining_s = NonNegative(
-                trajectory.start_time_s + trajectory.Duration() - time_s_);
+            const auto &latent = output_->latent;
+            status_.reference_remaining_s = NonNegative(latent.Empty()
+                ? trajectory.start_time_s + trajectory.Duration() - time_s_
+                : latent.start_time_s + latent.Duration() - time_s_);
             status_.progress = 0.0F;
         } else {
             status_.reference_remaining_s = 0.0F;
@@ -797,6 +801,9 @@ private:
                     break;
                 case JobKind::GENERATE:
                     result.output = Generate(background);
+                    if (result.output && !result.output->latent.Empty()) {
+                        throw std::runtime_error("offline planners cannot publish a latent reference");
+                    }
                     if (result.output && result.output->action.empty() && config_.prepare_trajectory) {
                         result.install = config_.prepare_trajectory(result.output->trajectory);
                     }

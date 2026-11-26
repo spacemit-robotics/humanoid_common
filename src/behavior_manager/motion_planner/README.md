@@ -32,10 +32,16 @@ PlannerStatus → ControlStatus.planner → 操作服务 status.planner → 终�
 | --- | --- | --- | --- | --- |
 | 实时，模型驱动 | `realtime` | `RealtimePlanner`，`Kind::MODEL` | 显式轨迹，沿 RL 时间轴持续更新 | sonic-planner、motion-bricks |
 | 实时，决策 | `realtime` | `RealtimePlanner`，`Kind::BEHAVIOR_TREE` | 跟踪策略动作目录中的动作名，也可以是轨迹 | 行为树在起步、慢走、转向、停步之间选择 |
+| 实时，隐变量 | `realtime` | `RealtimePlanner`，`Kind::MODEL` | 隐变量段，可带同步的附属关节目标 | 视觉-语言-动作模型输出跟踪策略解码器的输入 |
 | 离线 | `offline` | `OfflinePlanner` | 一段有限长度的轨迹或一个动作名，播放一遍 | kimodo、textop 等按任务描述生成 |
 
 实时规划器从启动运行到停止，运行期间速度指令交给它。离线规划器每次请求生成一段
 动作，播放结束后跟踪策略回到待命参考。`Kind` 只写入日志，不影响调度。
+
+一次发布在显式轨迹、动作名和隐变量段中三选一。隐变量段 `LatentTrajectory` 面向
+“参考编码器 + 动作解码器”结构的跟踪策略：跟随期间跟踪策略不再编码参考动作，每步
+把对应行直接交给解码器。只有实时规划器可以发布隐变量段，跟踪策略须声明自己接受的
+隐变量空间，见[隐变量段](#隐变量段)。
 
 ## 机型配置
 
@@ -212,9 +218,10 @@ flowchart TD
 - RL 内切换策略前先请求规划器交还参考，回到待命后再交接。
 - 离开 RL 时规划器被卸载，下次进入 RL 后重新加载；`preload: true` 的规划器随下一次
   策略准备加载。
-- 加载、启动、规划或生成抛出异常，发布内容不合法（关节数、帧数、非有限值、零四元数），
-  或跟踪策略无法采用发布内容时，规划器进入 `FAILED`，参考回到待命，原因写入状态的
-  `detail` 和 `events.log`。不产生故障，RL 继续运行。停止请求清除 `FAILED`。
+- 加载、启动、规划或生成抛出异常，发布内容不合法（关节数、帧数、非有限值、零四元数，
+  隐变量段的维度、行数与数组长度不一致），或跟踪策略无法采用发布内容时，规划器进入
+  `FAILED`，参考回到待命，原因写入状态的 `detail` 和 `events.log`。不产生故障，RL 继续
+  运行。停止请求清除 `FAILED`。
 
 状态中的数值：
 
@@ -224,7 +231,7 @@ flowchart TD
   播放进度，跟随连续轨迹时为 0。
 - `plan_count`、`last_plan_ms`：实时规划器 `Stats()` 给出的规划次数和最近一次耗时。
 - `plan_rate_hz`：按 2 s 窗口统计的规划频率。
-- `reference_remaining_s`：当前轨迹末帧相对 RL 时间的余量。
+- `reference_remaining_s`：当前轨迹末帧或隐变量段末行相对 RL 时间的余量。
 
 ## 新增规划器类型
 
@@ -301,6 +308,10 @@ const motion_planner::PlannerTypeRegistration kGaitSelector("gait_selector", {
   自带坐标系，起播时由跟踪策略把首帧朝向对齐到机器人。
 - 动作名取自跟踪策略的动作目录，过渡时长和插值由跟踪策略按目录配置执行。目录中
   没有该动作时规划器进入 `FAILED`。需要自行拼接动作片段的规划器发布轨迹。
+- 隐变量段的 `space` 是隐变量空间的标识，`dim` 是每行的维度，`start_time_s` 是第 0 行
+  对应的 RL 时间，行间隔 `1 / fps`，超出末行后保持末行。带附属关节目标时 `aux_dim`
+  等于机型声明的附属关节数，`aux_target_pos` 与隐变量逐行对应、顺序同
+  `robot_base.auxiliary_joints.names`。
 - `PlannerInput::playback` 给出跟踪策略对最近一次发布的播放进度和是否播完，决策类
   规划器据此衔接下一个动作。`PlannerInput::command` 已按该规划器的 `command.limits` 限幅。
 - 离线规划器的 `Generate` 收到 `argument`（操作端随启动请求传入的文本，最长 255
@@ -310,7 +321,25 @@ const motion_planner::PlannerTypeRegistration kGaitSelector("gait_selector", {
 
 `sonic_motion_planner.cpp` 是模型驱动实时规划器的实现示例。
 [`example/behavior_manager/fake_planners.h`](../../../example/behavior_manager/fake_planners.h)
-包含三类规划器各一个最小实现。
+包含各类规划器的最小实现。
+
+## 隐变量段
+
+隐变量段让规划器直接驱动跟踪策略的动作解码器，适用于上层模型的输出就是解码器输入的
+情形。跟踪策略和规划器通过 `space` 确认两端使用同一个隐变量空间：同一跟踪模型不同
+版本的隐变量互不通用，标识不同的发布被拒绝。
+
+| 环节 | 行为 |
+| --- | --- |
+| 校验 | `space` 非空、`dim > 0`、数组长度为整行、数值有限；带附属关节目标时行数与隐变量一致。不限制幅值 |
+| 接管 | 跟踪策略采用后立即生效，不做过渡：隐变量没有可插值的运动学参考 |
+| 取行 | 每个推理步取 `floor((t - start_time_s) × fps)` 行，早于第 0 行取第 0 行，超出末行保持末行 |
+| 更新 | 同一规划器的后续发布原位替换上一段，新段的 `start_time_s` 决定从哪一行接续 |
+| 交还 | 停止、失败或切换策略时，以机器人的实测姿态为起点按目录的 `transition_duration` 过渡回待命参考；附属关节在同一时长内回到默认位置 |
+
+规划器的输出滞后于它使用的观测时，`start_time_s` 取观测对应的 RL 时间，跟踪策略据此
+跳过已经过期的行。隐变量来自另一进程的规划器在自己的工作线程收发数据，`Update` /
+`Output` 只交换最新状态和已转换好的发布。
 
 ## 跟踪策略接入规划器
 
@@ -320,11 +349,13 @@ const motion_planner::PlannerTypeRegistration kGaitSelector("gait_selector", {
 | --- | --- |
 | `FollowAction(action, t)` | 从当前参考过渡到目录动作并从首帧起播；目录中没有时返回原因 |
 | `FollowTrajectory(trajectory, install, finite, replace, t)` | `replace` 为 true 时原位替换上一段连续轨迹；否则从当前参考过渡到该轨迹。`finite` 为 true 时从首帧播放一遍，否则按 `start_time_s` 的时间轴取帧 |
+| `FollowLatent(latent, replace, t)` | 可选。把隐变量段复制到自己的缓冲区并交给解码器；`replace` 为 true 时原位替换上一段。默认实现返回“不接受隐变量” |
 | `FollowStandby(t)` | 从当前参考过渡回待命参考 |
 | `Playback(t)` | 目录动作或有限轨迹的播放进度和是否播完 |
 
-`FollowAction` / `FollowTrajectory` 返回非空字符串表示无法采用这次发布，此时须保持原有
-参考不变。整段轨迹在宿主后台校验；需要转换帧格式的策略配置 `prepare_trajectory`，返回一个只交换缓冲区的 `install` 操作。跟踪线程在保留过渡起点后调用它，旧缓冲区由后台回收。
+`FollowAction` / `FollowTrajectory` / `FollowLatent` 返回非空字符串表示无法采用这次发布，
+此时须保持原有参考不变。`FollowLatent` 收到的对象只在调用期间有效，复制在推理线程
+进行，缓冲区须预先分配。整段轨迹在宿主后台校验；需要转换帧格式的策略配置 `prepare_trajectory`，返回一个只交换缓冲区的 `install` 操作。跟踪线程在保留过渡起点后调用它，旧缓冲区由后台回收。
 
 adapter 中的调用点：
 
@@ -339,6 +370,12 @@ adapter 中的调用点：
 SONIC 与 SuperMimic adapter 均按此方式接入。SuperMimic 的目标输入只使用与航向无关的
 量，根部速度由轨迹的根位姿差分得到。
 
+SONIC adapter 在配置了独立 encoder 且声明 `encoder.latent_space` 时接受隐变量段，单段
+最多 1024 行。跟随期间它跳过 encoder 推理，把当前行写入 decoder 的隐变量观测项；
+带附属关节目标时按 `robot_base.auxiliary_joints` 的上下限截幅后经
+`PolicyAdapter::AuxiliaryTargets()` 交给 `StateRL` 下发。SuperMimic adapter 目前不接受
+隐变量段。
+
 ## 测试
 
 ```bash
@@ -346,6 +383,7 @@ ctest -R 'motion_planner|policy_adapter|supermimic|policy_switch' --output-on-fa
 ```
 
 - `test_motion_planner`：类型注册、发布校验、宿主状态机、准备进度，以及
-  `PlannerBinding` 与 `ReferenceSink` 的约定。
-- `test_policy_adapter`、`test_supermimic`：SONIC、SuperMimic adapter 跟随三类规划器。
+  `PlannerBinding` 与 `ReferenceSink` 的约定，含隐变量段的接管、替换和拒绝。
+- `test_policy_adapter`、`test_supermimic`：SONIC、SuperMimic adapter 跟随三类规划器；
+  SONIC 另覆盖隐变量段的取行、附属关节目标和交还，以及 `v1_1` 的 encoder 输入排布。
 - `test_policy_switch`：未配置规划器的策略对启停请求的处理。

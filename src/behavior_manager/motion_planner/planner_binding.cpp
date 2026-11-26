@@ -27,6 +27,7 @@ PlannerBinding::~PlannerBinding() = default;
 void PlannerBinding::Reset() {
     following_ = false;
     continuous_ = false;
+    latent_ = false;
     output_.reset();
     request_.sequence = 0;
     request_.operation = robot_base::PlannerRequest::Operation::NONE;
@@ -67,11 +68,13 @@ void PlannerBinding::Step(const robot_base::RobotData &robot,
     output_ = output;
 
     const bool named = !output->action.empty();
+    const bool latent = !named && !output->latent.Empty();
     const bool finite = host_.OutputFinite();
     // Consecutive plans of a realtime planner replace each other in place; the
     // planner blends them itself.
-    const bool replace = !named && !finite && following_ && continuous_;
+    const bool replace = !named && !finite && following_ && continuous_ && latent == latent_;
     const std::string error = named ? sink_.FollowAction(output->action, time_s)
+        : latent ? sink_.FollowLatent(output->latent, replace, time_s)
         : sink_.FollowTrajectory(output->trajectory, host_.PreparedReference(), finite, replace, time_s);
     if (!error.empty()) {
         host_.Fail("the tracker cannot follow the published reference: " + error);
@@ -81,11 +84,13 @@ void PlannerBinding::Step(const robot_base::RobotData &robot,
     }
     following_ = true;
     continuous_ = !named && !finite;
+    latent_ = latent;
 }
 
 void PlannerBinding::Release(double time_s) {
     following_ = false;
     continuous_ = false;
+    latent_ = false;
     sink_.FollowStandby(time_s);
 }
 

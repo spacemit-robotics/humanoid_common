@@ -322,7 +322,9 @@ logging:
 `control_timing.csv` 记录周期、迟到和跳周期统计；`driver_motor.csv`、
 `driver_joint.csv`、`driver_imu.csv`、`driver_coupling.csv` 分别记录物理电机命令与
 反馈、统一关节反馈、IMU 接收质量和耦合机构数值状态；`control_trace.csv` 和
-`control_joint.csv` 记录控制状态及最终关节目标/反馈。`control_rate_hz` 和
+`control_joint.csv` 记录控制状态及最终关节目标/反馈。driver 的状态带附属关节时，
+`control_aux_joint.csv` 另记录每个附属关节的位置、速度和目标位置；命令不带附属关节
+目标的帧目标列为空。`control_rate_hz` 和
 `hardware_rate_hz` 可分别提高控制与实机硬件诊断采样率，未配置时继承 `rate_hz`。
 driver/control 的固定屏显示只在交互终端启用，由后台最新快照线程刷新；重定向到
 文件时不再写入周期性 ANSI 屏幕内容。`runtime_logging::Log` 的控制台输出和落盘

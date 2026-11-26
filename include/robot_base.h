@@ -169,6 +169,30 @@ struct EnvironmentSet {
     }
 };
 
+/** @brief 状态和命令可携带的附属关节数量上限。 */
+constexpr std::size_t kMaxAuxiliaryJoints = 32;
+
+/**
+ * @brief 附属关节：身体 num_dof 个关节之外、不由全身策略输出的关节（灵巧手、夹爪等）
+ *
+ * 对应 YAML 的 robot_base.auxiliary_joints。names 的顺序即 RobotData::aux_joint_pos 和
+ * ControlCmd::aux_target_pos 的顺序。未配置时各数组为空。
+ */
+struct AuxiliaryJoints {
+    std::vector<std::string> names;
+    std::vector<double> default_pos;  ///< 默认位置 (rad)；未配置时为零
+    std::vector<double> kp;           ///< 位置增益
+    std::vector<double> kd;           ///< 阻尼增益
+    std::vector<double> lower;        ///< 目标下限 (rad)；与 upper 同时配置或同时省略
+    std::vector<double> upper;        ///< 目标上限 (rad)
+
+    bool Empty() const { return names.empty(); }
+    std::size_t Count() const { return names.size(); }
+
+    /** @brief 读取 robot_base.auxiliary_joints；数组大小不一致或取值非法时抛出异常。 */
+    static AuxiliaryJoints FromYaml(const YamlFile &yaml_file);
+};
+
 /**
  * @brief 机器人基础状态
  *
@@ -199,6 +223,11 @@ struct RobotData {
     std::vector<double> joint_torque;       // 关节力矩 (Nm)，大小 = num_dof
     std::vector<double> joint_temperature;  // 电机温度 (C)，大小 = num_dof
     std::vector<uint32_t> joint_error;      // 电机错误标志，大小 = num_dof
+
+    // ==================== 附属关节状态 ====================
+    // 顺序同 robot_base.auxiliary_joints.names；当前后端不提供附属关节时为空。
+    std::vector<double> aux_joint_pos;      // 附属关节位置 (rad)
+    std::vector<double> aux_joint_vel;      // 附属关节速度 (rad/s)
 
     // ==================== 时间戳 ====================
     double time = 0.0;  // 时间戳 (s)
@@ -253,7 +282,7 @@ struct RobotData {
 
     /**
      * @brief 验证状态数据有效性
-     * @return true 如果状态数据有效（向量大小匹配 num_dof）
+     * @return true 如果状态数据有效（向量大小匹配 num_dof，附属关节位置与速度大小一致）
      */
     bool IsValid() const;
 };
@@ -520,6 +549,9 @@ struct ControlCmd {
     std::vector<double> target_torque;  ///< HYBRID: 前馈力矩；TORQUE: 直接目标力矩 (Nm)
     std::vector<double> kp;          ///< 比例增益
     std::vector<double> kd;          ///< 微分增益
+    /// 附属关节目标位置 (rad)，顺序同 robot_base.auxiliary_joints.names；为空表示本条命令不带
+    /// 附属关节目标，执行端保持上一次目标。
+    std::vector<double> aux_target_pos;
 };
 
 // ==================== 线程管理 ====================

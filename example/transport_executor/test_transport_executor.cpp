@@ -360,6 +360,34 @@ bool TestPacketValidation() {
     state.joint_pos[1] = std::numeric_limits<double>::infinity();
     if (transport::ValidRobotStatePacket(state)) return false;
     state.joint_pos[1] = 0.0;
+    // Auxiliary joints: the count is bounded and only the used prefix is checked.
+    state.num_aux = transport::kMaxAux;
+    state.aux_joint_vel[transport::kMaxAux - 1] = -1.5;
+    if (!transport::ValidRobotStatePacket(state)) return false;
+    state.num_aux = transport::kMaxAux + 1;
+    if (transport::ValidRobotStatePacket(state)) return false;
+    state.num_aux = -1;
+    if (transport::ValidRobotStatePacket(state)) return false;
+    state.num_aux = 2;
+    state.aux_joint_pos[1] = std::numeric_limits<double>::quiet_NaN();
+    if (transport::ValidRobotStatePacket(state)) return false;
+    state.num_aux = 1;
+    if (!transport::ValidRobotStatePacket(state)) return false;
+    state.num_aux = 0;
+    state.aux_joint_pos[1] = 0.0;
+    {
+        transport::ControlCmdPacket control{};
+        control.header.type = static_cast<uint16_t>(transport::MsgType::CONTROL_CMD);
+        control.num_dof = 2;
+        if (!transport::ValidControlCmdPacket(control)) return false;
+        control.num_aux = transport::kMaxAux + 1;
+        if (transport::ValidControlCmdPacket(control)) return false;
+        control.num_aux = 3;
+        control.aux_target_pos[2] = std::numeric_limits<double>::infinity();
+        if (transport::ValidControlCmdPacket(control)) return false;
+        control.aux_target_pos[2] = 0.25;
+        if (!transport::ValidControlCmdPacket(control)) return false;
+    }
     state.environment = static_cast<uint8_t>(robot_base::RuntimeEnvironment::REAL);
     if (!transport::ValidRobotStatePacket(state)) return false;
     state.environment = 3;
@@ -514,6 +542,8 @@ int main(int argc, char *argv[]) {
         state.joint_temperature[i] = 30.0 + i;
         state.joint_error[i] = static_cast<uint32_t>(i);
     }
+    state.aux_joint_pos = {0.1, -0.2, 0.3};
+    state.aux_joint_vel = {1.0, 2.0, -3.0};
     robot_base::FaultStatus state_fault;
     state_fault.active = true;
     state_fault.latched = true;
@@ -542,6 +572,8 @@ int main(int argc, char *argv[]) {
                 (recv_state.joint_torque == state.joint_torque) &&
                 (recv_state.joint_temperature == state.joint_temperature) &&
                 (recv_state.joint_error == state.joint_error) &&
+                (recv_state.aux_joint_pos == state.aux_joint_pos) &&
+                (recv_state.aux_joint_vel == state.aux_joint_vel) &&
                 recv_state.environment == state.environment &&
                 recv_state_fault.source == state_fault.source &&
                 recv_state_fault.code == state_fault.code &&
@@ -565,6 +597,19 @@ int main(int argc, char *argv[]) {
         invalid_state_rejected;
     invalid_state = state;
     invalid_state.rpy[0] = std::numeric_limits<double>::quiet_NaN();
+    invalid_state_rejected = !driver->SendStateV2(invalid_state, state_fault) &&
+        invalid_state_rejected;
+    invalid_state = state;
+    invalid_state.aux_joint_vel.pop_back();
+    invalid_state_rejected = !driver->SendStateV2(invalid_state, state_fault) &&
+        invalid_state_rejected;
+    invalid_state = state;
+    invalid_state.aux_joint_pos.assign(transport::kMaxAux + 1, 0.0);
+    invalid_state.aux_joint_vel.assign(transport::kMaxAux + 1, 0.0);
+    invalid_state_rejected = !driver->SendStateV2(invalid_state, state_fault) &&
+        invalid_state_rejected;
+    invalid_state = state;
+    invalid_state.aux_joint_pos[0] = std::numeric_limits<double>::infinity();
     invalid_state_rejected = !driver->SendStateV2(invalid_state, state_fault) &&
         invalid_state_rejected;
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -591,6 +636,18 @@ int main(int argc, char *argv[]) {
     std::cout << "[test] 旧状态接口兼容: "
         << (legacy_state_ok ? "通过" : "失败") << "\n";
 
+    // A backend without auxiliary joints clears the receiver's previous values.
+    state.aux_joint_pos.clear();
+    state.aux_joint_vel.clear();
+    state.time = 2.5;
+    const bool sent_without_auxiliary = driver->SendStateV2(state, {});
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    const bool no_auxiliary_ok = sent_without_auxiliary &&
+        control->RecvStateV2(recv_state, recv_state_fault) && recv_state.time == state.time &&
+        recv_state.aux_joint_pos.empty() && recv_state.aux_joint_vel.empty();
+    all_ok = no_auxiliary_ok && all_ok;
+    std::cout << "[test] 无附属关节状态: " << (no_auxiliary_ok ? "通过" : "失败") << "\n";
+
     // ==================== 测试控制通道 ====================
 
     std::cout << "\n--- 测试控制通道 (Control → Driver) ---\n";
@@ -609,6 +666,7 @@ int main(int argc, char *argv[]) {
     for (int i = 0; i < state.num_dof; ++i) {
         cmd.target_pos[i] = 0.5 * i;
     }
+    cmd.aux_target_pos = {0.5, -0.5};
 
     if (!control->SendControlV2(cmd)) {
         std::cerr << "[test] 合法控制命令发送失败\n";
@@ -626,6 +684,7 @@ int main(int argc, char *argv[]) {
                 && (recv_cmd.target_pos.size() == cmd.target_pos.size())
                 && (recv_cmd.target_vel.size() == cmd.target_vel.size())
                 && (recv_cmd.target_torque == cmd.target_torque)
+                && (recv_cmd.aux_target_pos == cmd.aux_target_pos)
                 && (recv_cmd.kp.size() == cmd.kp.size())
                 && (recv_cmd.kd.size() == cmd.kd.size());
         all_ok = all_ok && ok;
@@ -635,11 +694,14 @@ int main(int argc, char *argv[]) {
         all_ok = false;
     }
 
+    // A command without auxiliary targets arrives with none, not with the previous ones.
     cmd.mode = robot_base::ControlMode::TRAJECTORY;
+    cmd.aux_target_pos.clear();
     if (!control->SendControlV2(cmd)) return 1;
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
     if (!driver->RecvControl(recv_cmd) || recv_cmd.mode != robot_base::ControlMode::TRAJECTORY ||
-        recv_cmd.target_pos != cmd.target_pos || recv_cmd.actuation_mode != cmd.actuation_mode) return 1;
+        recv_cmd.target_pos != cmd.target_pos || recv_cmd.actuation_mode != cmd.actuation_mode ||
+        !recv_cmd.aux_target_pos.empty()) return 1;
 
     robot_base::ControlCmd invalid_cmd = cmd;
     invalid_cmd.target_vel.pop_back();
@@ -650,6 +712,14 @@ int main(int argc, char *argv[]) {
         invalid_control_rejected;
     invalid_cmd = cmd;
     invalid_cmd.kp[0] = -1.0;
+    invalid_control_rejected = !control->SendControlV2(invalid_cmd) &&
+        invalid_control_rejected;
+    invalid_cmd = cmd;
+    invalid_cmd.aux_target_pos.assign(transport::kMaxAux + 1, 0.0);
+    invalid_control_rejected = !control->SendControlV2(invalid_cmd) &&
+        invalid_control_rejected;
+    invalid_cmd = cmd;
+    invalid_cmd.aux_target_pos = {std::numeric_limits<double>::quiet_NaN()};
     invalid_control_rejected = !control->SendControlV2(invalid_cmd) &&
         invalid_control_rejected;
     invalid_cmd = cmd;

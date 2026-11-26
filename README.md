@@ -224,8 +224,15 @@ backend 生命周期；MuJoCo 与整机硬件细节分别封装在私有 adapter
 
 `RobotData` 在原位置/速度基础上携带关节力矩、温度、错误码和 IMU 加速度；
 `ControlCmd` 携带执行器模式及位置、速度、力矩、KP/KD 命令。力矩向量为空时
-按全零处理。SHM/UDP 使用同一版二进制协议，协议版本不匹配会拒绝数据包，
+按全零处理。SHM/UDP/DDS 使用同一版二进制协议，协议版本不匹配会拒绝数据包，
 不会静默按旧布局解析。
+
+身体 `num_dof` 个关节之外的关节（灵巧手、夹爪等）称为附属关节，在机型 YAML 的
+`robot_base.auxiliary_joints` 中按名字声明，最多 32 个。`RobotData.aux_joint_pos /
+aux_joint_vel` 回传它们的位置和速度，`ControlCmd.aux_target_pos` 下发目标位置，
+顺序都与声明一致。未声明时这几个向量为空，状态包和控制包里的附属关节数为 0。
+`ControlCmd.aux_target_pos` 为空表示本帧不给附属关节下发目标，driver backend
+保持已有目标。
 
 每个 backend 在 `RobotData.environment` 中上报所处的运行环境：MuJoCo 为仿真，
 `whole_body` 为实机。control 把它随 `ControlStatus` 回传给操作服务，并据此执行
@@ -254,7 +261,7 @@ POWER_OFF，不转发 HMI 上电命令，也不启动运行期 `driver_state_tim
 ### Runtime 日志
 
 日志落盘实现是 common 内部能力，不额外扩展对外数据接口；上节所述结构化故障由
-`TransportBaseV2` 在 SHM/UDP v8 协议中与原有数据并行传递。
+`TransportBaseV2` 在 SHM/UDP/DDS v9 协议中与原有数据并行传递。
 机型 YAML 可按需启用：
 
 ```yaml
@@ -468,8 +475,8 @@ HMI 只接受匹配当前请求的结果，同名策略重试使用新序号。
 前置策略已准备时可以返回 READY，此时实际运行策略名仍由 `active_policy` 表示，
 不把“已选择目标动作”混同于“目标动作已开始”。
 
-固定布局协议版本为 v8，`Command / ControlStatus` 的 C++ 布局包含策略切换状态、
-运行环境以及规划器的请求和状态。启动方式使用命令 6（悬挂）、7（坐姿），命令 8 单独请求返座。
+固定布局协议版本为 v9，`Command / ControlStatus` 的 C++ 布局包含策略切换状态、
+运行环境以及规划器的请求和状态，`RobotData / ControlCmd` 的布局包含附属关节。启动方式使用命令 6（悬挂）、7（坐姿），命令 8 单独请求返座。
 状态包原有的准备标志字节低三位依次表示 ZERO 就绪、坐姿流程、当前坐姿操作就绪。
 坐姿启动时，`seat_ready` 在掉电阶段表示可进入阻尼，在阻尼阶段表示可坐姿复位，坐稳后表示可起身。ZERO 或 RL 中该标志表示可请求返座。
 坐姿上电、复位、起身使用控制器发布的状态包序号区分新请求与迟到的重发。HMI 心跳复用请求序号，取消后发送带序号的松键通知。操作服务重启后沿用控制端序号。设备反馈未更新或有未处理的故障时，不报告坐姿就绪。

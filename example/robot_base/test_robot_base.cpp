@@ -24,6 +24,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "robot_base.h"
 
@@ -152,6 +153,74 @@ int main(int argc, char *argv[]) {
                 return 1;
             }
             std::cout << "EnvironmentSet ✓" << std::endl;
+        }
+
+        // ========== AuxiliaryJoints（robot_base.auxiliary_joints）==========
+        std::cout << "\n--- AuxiliaryJoints ---" << std::endl;
+        {
+            using robot_base::AuxiliaryJoints;
+            const auto load = [](const std::string &node) {
+                const std::string path =
+                    "/tmp/robot_base_auxiliary_" + std::to_string(::getpid()) + ".yaml";
+                std::ofstream(path) << "robot_base:\n  num_dof: 2\n" << node;
+                const YamlFile yaml = YamlFile::Load(path);
+                std::remove(path.c_str());
+                return AuxiliaryJoints::FromYaml(yaml);
+            };
+            const AuxiliaryJoints absent = load("");
+            const AuxiliaryJoints minimal = load(
+                "  auxiliary_joints: {names: [a, b], kp: [1, 2], kd: [0.1, 0.2]}\n");
+            const AuxiliaryJoints limited = load(
+                "  auxiliary_joints: {names: [a, b], default_pos: [0.1, -0.1], kp: [1, 2], kd: [0, 0],\n"
+                "                     lower: [-1, -1], upper: [1, 0]}\n");
+            bool ok = absent.Empty() && absent.Count() == 0 && minimal.Count() == 2 &&
+                minimal.default_pos == std::vector<double>{0.0, 0.0} && minimal.lower.empty() &&
+                minimal.kd == std::vector<double>{0.1, 0.2} &&
+                limited.default_pos == std::vector<double>{0.1, -0.1} &&
+                limited.upper == std::vector<double>{1.0, 0.0};
+            for (const char *invalid : {
+                    "  auxiliary_joints: {kp: [1], kd: [1]}\n",                              // no names
+                    "  auxiliary_joints: {names: [], kp: [], kd: []}\n",                     // empty names
+                    "  auxiliary_joints: {names: [a, a], kp: [1, 1], kd: [1, 1]}\n",         // duplicate
+                    "  auxiliary_joints: {names: [a, b], kp: [1], kd: [1, 1]}\n",            // size
+                    "  auxiliary_joints: {names: [a], kd: [1]}\n",                           // kp missing
+                    "  auxiliary_joints: {names: [a], kp: [-1], kd: [1]}\n",                 // negative gain
+                    "  auxiliary_joints: {names: [a], kp: [1], kd: [1], lower: [0]}\n",      // one-sided limit
+                    "  auxiliary_joints: {names: [a], default_pos: [2], kp: [1], kd: [1],"
+                    " lower: [0], upper: [1]}\n",                                            // default outside
+                    "  auxiliary_joints: {names: [a], default_pos: [.nan], kp: [1], kd: [1]}\n"}) {
+                try {
+                    (void)load(invalid);
+                    ok = false;
+                    std::cerr << "[错误] 应拒绝的附属关节配置被接受: " << invalid;
+                } catch (const std::runtime_error &) {
+                }
+            }
+            std::string many = "  auxiliary_joints:\n    names: [";
+            std::string gains = "[";
+            for (std::size_t i = 0; i <= robot_base::kMaxAuxiliaryJoints; ++i) {
+                many += (i ? ", j" : "j") + std::to_string(i);
+                gains += i ? ", 1" : "1";
+            }
+            many += "]\n    kp: " + gains + "]\n    kd: " + gains + "]\n";
+            try {
+                (void)load(many);
+                ok = false;
+            } catch (const std::runtime_error &) {
+            }
+            RobotData with_auxiliary = RobotData::Create(2);
+            with_auxiliary.aux_joint_pos = {0.3, 0.4};
+            ok = ok && !with_auxiliary.IsValid();  // 位置与速度大小须一致
+            with_auxiliary.aux_joint_vel = {1.0, 2.0};
+            ok = ok && with_auxiliary.IsValid();
+            with_auxiliary.Reset();
+            ok = ok && with_auxiliary.aux_joint_pos == std::vector<double>{0.0, 0.0} &&
+                with_auxiliary.aux_joint_vel == std::vector<double>{0.0, 0.0};
+            if (!ok) {
+                std::cerr << "[错误] auxiliary_joints 解析或状态校验不符合预期\n";
+                return 1;
+            }
+            std::cout << "AuxiliaryJoints ✓" << std::endl;
         }
 
         // ========== RobotData::Create ==========

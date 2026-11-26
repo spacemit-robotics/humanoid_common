@@ -659,6 +659,7 @@ int main(int argc, char *argv[]) {
             ctrl.target_torque = out.target_torque;
             ctrl.kp = out.kp;
             ctrl.kd = out.kd;
+            ctrl.aux_target_pos = out.aux_target_pos;
             // 透传 FSM 状态作为通用控制模式，由 driver backend 自主解释。
             ctrl.mode = ToControlMode(bm.CurrentState());
             if (!transport->SendControlV2(ctrl)) {

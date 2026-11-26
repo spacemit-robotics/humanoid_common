@@ -10,6 +10,7 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include <algorithm>
 #include <cmath>
 #include <filesystem>  // NOLINT(build/c++17)
 #include <iomanip>
@@ -247,6 +248,61 @@ EnvironmentSet EnvironmentSet::FromYaml(const YamlFile &yaml_file, const std::st
     return result;
 }
 
+AuxiliaryJoints AuxiliaryJoints::FromYaml(const YamlFile &yaml_file) {
+    const std::string base = "robot_base.auxiliary_joints";
+    AuxiliaryJoints joints;
+    if (!yaml_file.Contains(base)) return joints;
+    const auto names = yaml_file.Read<std::vector<std::string>>(base + ".names");
+    if (!names || names->empty()) {
+        throw std::runtime_error(base + ".names 必须是非空的关节名列表");
+    }
+    const std::size_t count = names->size();
+    if (count > kMaxAuxiliaryJoints) {
+        throw std::runtime_error(base + ".names 最多 " + std::to_string(kMaxAuxiliaryJoints) + " 个关节");
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        if ((*names)[i].empty() ||
+            std::find(names->begin(), names->begin() + i, (*names)[i]) != names->begin() + i) {
+            throw std::runtime_error(base + ".names 含空名或重复的关节名");
+        }
+    }
+    const auto read = [&](const char *key, bool required) {
+        const std::string path = base + "." + key;
+        auto values = yaml_file.Read<std::vector<double>>(path);
+        if (!values) {
+            if (required || yaml_file.Contains(path)) {
+                throw std::runtime_error(path + " 必须是与 names 等长的数值列表");
+            }
+            return std::vector<double>{};
+        }
+        if (values->size() != count || !std::all_of(values->begin(), values->end(),
+                [](double value) { return std::isfinite(value); })) {
+            throw std::runtime_error(path + " 必须是与 names 等长的有限数值");
+        }
+        return *values;
+    };
+    joints.names = *names;
+    joints.default_pos = read("default_pos", false);
+    if (joints.default_pos.empty()) joints.default_pos.assign(count, 0.0);
+    joints.kp = read("kp", true);
+    joints.kd = read("kd", true);
+    joints.lower = read("lower", false);
+    joints.upper = read("upper", false);
+    if (joints.lower.empty() != joints.upper.empty()) {
+        throw std::runtime_error(base + ".lower 和 upper 须同时配置");
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        if (joints.kp[i] < 0.0 || joints.kd[i] < 0.0) {
+            throw std::runtime_error(base + ".kp / kd 不能为负");
+        }
+        if (!joints.lower.empty() && !(joints.lower[i] <= joints.default_pos[i] &&
+                joints.default_pos[i] <= joints.upper[i])) {
+            throw std::runtime_error(base + ".default_pos 须在 lower 和 upper 之间: " + joints.names[i]);
+        }
+    }
+    return joints;
+}
+
 RobotData RobotData::FromYaml(const std::string &yaml_path) {
     robot_base::YamlFile yaml_file = robot_base::YamlFile::Load(yaml_path);
 
@@ -322,6 +378,8 @@ void RobotData::Reset() {
     std::fill(joint_torque.begin(), joint_torque.end(), 0.0);
     std::fill(joint_temperature.begin(), joint_temperature.end(), 0.0);
     std::fill(joint_error.begin(), joint_error.end(), 0U);
+    std::fill(aux_joint_pos.begin(), aux_joint_pos.end(), 0.0);
+    std::fill(aux_joint_vel.begin(), aux_joint_vel.end(), 0.0);
 
     // 重置时间戳
     time = 0.0;
@@ -329,7 +387,9 @@ void RobotData::Reset() {
 
 bool RobotData::IsValid() const {
     return num_dof > 0 && joint_pos.size() == static_cast<size_t>(num_dof) &&
-            joint_vel.size() == static_cast<size_t>(num_dof);
+            joint_vel.size() == static_cast<size_t>(num_dof) &&
+            aux_joint_pos.size() == aux_joint_vel.size() &&
+            aux_joint_pos.size() <= kMaxAuxiliaryJoints;
 }
 
 // ==================== 工具函数 ====================

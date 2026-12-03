@@ -1,7 +1,7 @@
 # transport — 统一传输模块
 
 跨进程通信接口，负责机器人状态、控制命令、HMI 命令及 Control 状态回传。
-完全由 YAML 配置驱动，通过 `transport.type` 在 UDP 和 SHM 之间切换。
+完全由 YAML 配置驱动，通过 `transport.type` 在 UDP、SHM 和 DDS 之间切换。
 
 ## 接口说明
 
@@ -34,6 +34,7 @@
 
 - `robot_base`：RobotData、ControlCmd、Command 数据结构
 - 系统库：librt（SHM 需要）
+- 可选：CycloneDDS、Fast DDS 预编译库（DDS 需要，见[编译 DDS](#编译-dds)）
 
 ## 快速开始
 
@@ -45,12 +46,32 @@ cd application/native/humanoid_common
 mm
 ```
 
+### 编译 DDS
+
+默认不编译 DDS。按需打开一种或两种实现：
+
+```bash
+mm -DHUMANOID_ENABLE_CYCLONEDDS=ON -DHUMANOID_ENABLE_FASTDDS=ON
+```
+
+两种实现都使用预编译库：
+
+| 架构 | 来源 | 需要安装的系统包 |
+|------|------|------|
+| riscv64 | 构建时从 archive.spacemit.com 下载 CycloneDDS 0.10.5 和 Fast DDS 3.4.2，运行库装入 `lib/humanoid_dds/` | Fast DDS 需要 `libtinyxml2-11` |
+| x86_64 | ROS 2 软件包 | `ros-humble-cyclonedds`、`ros-humble-fastrtps` |
+
+x86_64 使用 CycloneDDS 时，编译和运行前先 `source /opt/ros/humble/setup.bash`。
+x86_64 的 DDS 库装在其他位置时，用 `-DCMAKE_PREFIX_PATH=<目录>` 指定。
+
 ### 运行测试
 
 ```bash
 cd ~/spacemit_robot
 ./output/staging/bin/test_transport_executor application/native/humanoid_unitree_g1/config/g1.yaml
 ```
+
+编译了 DDS 时，`ctest -R dds_transport` 测试两种实现各自收发、互通和进程重启。
 
 ### 使用示例
 
@@ -64,7 +85,7 @@ cd ~/spacemit_robot
 
 ```yaml
 transport:
-  type: udp   # 或 shm
+  type: udp   # 或 shm、dds
 
   udp:
     driver_ip: 127.0.0.1
@@ -80,6 +101,13 @@ transport:
     prefix: "robot1"
     capacity: 4
     slot_size: 4096
+
+  dds:
+    implementation: cyclonedds  # 或 fastdds
+    prefix: "robot1"
+    domain_id: 42
+    interface: 127.0.0.1
+    peers: []
 ```
 
 切换传输方式只需修改 `type` 字段，应用代码无需任何改动。
@@ -88,13 +116,44 @@ SHM 的控制通道为 `state`、`control`、`hmi`、`status`。
 使用 UDP 时，在两端配置 `transport.udp.feedback_port`，driver 向
 `hmi_ip:feedback_port` 发布反馈。该端口须与其他 UDP 通道的端口不同。
 
+### DDS 配置
+
+| 字段 | 默认值 | 说明 |
+|------|------|------|
+| `implementation` | `cyclonedds` | `cyclonedds` 或 `fastdds`，各进程可以选用不同实现 |
+| `prefix` | `robot_name` | 话题名前缀，只能包含字母、数字和下划线；各机器人使用不同前缀 |
+| `domain_id` | `42` | DDS domain（0–232），通信各端必须一致 |
+| `interface` | `127.0.0.1` | 本机网卡的 IPv4 地址。默认只在本机通信，跨机器时填局域网地址 |
+| `peers` | `[]` | 其他机器的 IPv4 地址。网络支持组播时留空，自动发现 |
+
+话题名为 `hmrs_<prefix>_<通道>`，通道有 `state`、`control`、`hmi`、`status` 和 `feedback`。
+数据包与 UDP、SHM 相同，放在类型 `humanoid_transport::Packet` 的字节序列中。
+所有话题使用 BEST_EFFORT、VOLATILE、KEEP_LAST 1：接收端只取最新一包，重启的进程不会收到旧命令。
+同一话题可以有多个订阅者，互不影响。组播只用于发现，数据按单播发送。
+同一台机器在一个 domain 内最多运行 10 个使用本模块的进程。
+
+DDS 由后台线程收包。这些线程默认使用普通调度和进程启动时的 CPU 集合，CPU 占满时接收会延迟。
+实机上在 `robot_base.threads` 中增加 `transport_dds`，为它指定 CPU 和调度策略：
+
+```yaml
+robot_base:
+  threads:
+    transport_dds:
+      cpu_affinity: [2, 3]
+      sched: other
+      priority: 0
+```
+
 ### 传输方式对比
 
-| 特性 | UDP | SHM |
-|------|-----|-----|
-| 延迟 | ~50-100 μs | ~1-5 μs |
-| 适用频率 | 50-500 Hz | 1000Hz+ |
-| 适用场景 | 跨机器通信 | 单机多进程 |
+| 特性 | UDP | SHM | DDS |
+|------|-----|-----|-----|
+| 延迟 | ~50-100 μs | ~1-5 μs | ~80-100 μs |
+| 适用频率 | 50-500 Hz | 1000Hz+ | 50-1000 Hz |
+| 适用场景 | 跨机器通信 | 单机多进程 | 单机或跨机器，自动发现、多个订阅者 |
+
+K3 本机 500 Hz 单程延迟的中位数 / p99（接收端每 50 μs 轮询一次，空闲系统，30 s 无丢包）：
+SHM 28 / 59 μs，UDP 54 / 79 μs，CycloneDDS 80 / 111 μs，Fast DDS 101 / 133 μs。
 
 ### 架构
 
@@ -102,7 +161,9 @@ SHM 的控制通道为 `state`、`control`、`hmi`、`status`。
 src/transport/
 ├── transport_executor/    # 对外唯一接口模块（libtransport_executor.so）
 ├── udp/                   # UDP 底层实现（编译进 so，不对外暴露）
-└── shm/                   # SHM 底层实现（编译进 so，不对外暴露）
+├── shm/                   # SHM 底层实现（编译进 so，不对外暴露）
+└── dds/                   # DDS 底层实现：CycloneDDS 和 Fast DDS（按编译选项编译进 so，不对外暴露）
 ```
 
-`udp` 和 `shm` 的源码直接编译进 `libtransport_executor.so`，不生成独立 `.so`，不对外暴露头文件。
+数据包的编解码集中在 `transport_executor/transport_packet_impl.cpp`，三种实现共用。
+`udp`、`shm` 和 `dds` 的源码直接编译进 `libtransport_executor.so`，不生成独立 `.so`，不对外暴露头文件。

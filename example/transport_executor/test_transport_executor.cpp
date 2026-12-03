@@ -13,7 +13,7 @@
  * - 命令通道收发（SendCommand / RecvCommand）
  * - Control 状态回传（SendStatus / RecvStatus）
  *
- * 传输后端由 YAML 中 transport.type 字段决定（udp / shm），
+ * 传输后端由 YAML 中 transport.type 字段决定（udp / shm / dds），
  * 切换后端只需传入不同的配置文件，测试代码无需修改。
  *
  * 用法: ./test_transport_executor <yaml_path>
@@ -459,6 +459,12 @@ int main(int argc, char *argv[]) {
         return 1;
     }
     const std::string yaml_path = argv[1];
+    const auto transport_type = robot_base::YamlFile::Load(yaml_path)
+        .Read<std::string>("transport.type").value_or("udp");
+    // DDS 端点需要先互相发现，之前发出的数据会被丢弃。
+    const auto wait_for_discovery = [&transport_type] {
+        if (transport_type == "dds") std::this_thread::sleep_for(std::chrono::seconds(1));
+    };
     bool all_ok = true;
 
     all_ok = TestPacketValidation() && all_ok;
@@ -482,6 +488,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
     std::cout << "[test] Control 初始化成功\n";
+    wait_for_discovery();
 
     // ==================== 测试状态通道 ====================
 
@@ -664,6 +671,7 @@ int main(int argc, char *argv[]) {
         std::cerr << "[test] Hmi 初始化失败\n";
         return 1;
     }
+    wait_for_discovery();
 
     robot_base::Command hmi_cmd;
     hmi_cmd.key = 3;
@@ -856,7 +864,7 @@ int main(int argc, char *argv[]) {
     robot_base::RobotFeedback latest{}, sample{};
     while (hmi->RecvFeedback(sample)) latest = sample;
     const auto yaml = robot_base::YamlFile::Load(yaml_path);
-    const bool expect_feedback = yaml.Read<std::string>("transport.type").value_or("shm") == "shm" ||
+    const bool expect_feedback = transport_type == "shm" || transport_type == "dds" ||
         yaml.Read<int>("transport.udp.feedback_port").value_or(0) > 0;
     const bool feedback_ok = expect_feedback
         ? latest.available && latest.fresh && latest.stream_id != 0 &&

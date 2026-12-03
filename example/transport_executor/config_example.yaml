@@ -1,8 +1,8 @@
 # ============================================================
 # transport_executor 配置示例（基于 G1 实际配置）
 # ============================================================
-# 通过修改 transport.type 字段在 UDP 和 SHM 之间切换，应用代码无需改动。
-# udp 和 shm 两套配置始终完整保留，type 字段决定实际使用哪套。
+# 通过修改 transport.type 字段在 UDP、SHM 和 DDS 之间切换，应用代码无需改动。
+# 各套配置始终完整保留，type 字段决定实际使用哪套。
 
 # ============================================================
 # 机器人基础信息（必需）
@@ -16,7 +16,7 @@ robot_base:
 # Transport 配置 — 统一传输接口
 # ============================================================
 transport:
-  # 传输方式选择：udp（跨机器）或 shm（单机多进程）
+  # 传输方式选择：udp（跨机器）、shm（单机多进程）或 dds（单机、跨机器，编译时启用）
   type: "shm"  # standalone functional test 默认使用本机可靠的 SHM
 
   # UDP 后端配置（跨机器通信）
@@ -35,3 +35,11 @@ transport:
                        # 实际创建：state、control、hmi、status 四个通道
     capacity: 4        # 环形缓冲区槽位数
     slot_size: 4096    # 每个槽位大小（字节，需大于最大 packet）
+
+  # DDS 后端配置
+  dds:
+    implementation: "cyclonedds"  # cyclonedds 或 fastdds，两者可以互通
+    prefix: "g1"                  # 话题名前缀，只能包含字母、数字和下划线
+    domain_id: 42                 # DDS domain（0–232），通信各端必须一致
+    interface: "127.0.0.1"        # 本机网卡 IPv4；默认只在本机通信，跨机器时填局域网地址
+    peers: []                     # 网络不支持组播时，填写其他机器的 IPv4

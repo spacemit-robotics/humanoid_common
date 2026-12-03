@@ -15,6 +15,10 @@
 #include "transport_shm_impl.h"
 #endif
 
+#ifdef HAS_DDS
+#include "transport_dds_impl.h"
+#endif
+
 #include <stdexcept>
 #include <memory>
 #include <string>
@@ -44,6 +48,15 @@ std::unique_ptr<TransportBaseV2> CreateV2(const std::string &yaml_path) {
         return std::make_unique<TransportShmImpl>();
     }
 #endif
+
+    if (type == "dds") {
+#ifdef HAS_DDS
+        return std::make_unique<TransportDdsImpl>();
+#else
+        throw std::runtime_error("[transport_executor] 本次构建未启用 DDS，编译时加 "
+            "-DHUMANOID_ENABLE_CYCLONEDDS=ON 或 -DHUMANOID_ENABLE_FASTDDS=ON");
+#endif
+    }
 
     throw std::runtime_error("[transport_executor] 不支持的传输类型: " + type);
 }

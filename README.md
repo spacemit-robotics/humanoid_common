@@ -6,7 +6,7 @@
 
 - `robot_base` — 统一数据结构与 YAML 配置解析
 - `behavior_manager` — FSM 行为管理（POWER_OFF / DAMP / HOME / ZERO / RL / SAFETY）
-- `transport` — 跨进程通信（UDP / SHM 可切换）
+- `transport` — 跨进程通信（UDP / SHM / DDS 可切换）
 - [`perception`](src/perception/README.md) — 按机器人状态时间订阅深度图与地形高度图
 - `operator_service` — 终端、App、网页和手柄的操作请求、控制权与结果确认
 
@@ -18,7 +18,7 @@
 
 - FSM 完整控制流程（POWER_OFF / DAMP / HOME / ZERO / RL / SAFETY 状态切换）
 - sim2sim 模式（跳过 FSM，直接 RL 推理，用于算法验证）
-- SHM / UDP 两种通信后端（同机 / 跨机均可）
+- SHM / UDP / DDS 三种通信后端（同机 / 跨机均可），DDS 支持 CycloneDDS 和 Fast DDS
 - `driver_runtime` 通过 YAML 选择 MuJoCo 或 `whole_body` backend
 - HMI 常驻服务与独立终端客户端；实机支持网页、Android 和本机手柄接入
 - 策略、动作和规划器可按运行环境（仿真 / 实机）分别启用
@@ -864,6 +864,8 @@ RL 频率均来自 control 端回传，不在 HMI 本地预判。主界面用左
 - `"shm"`：共享内存，同机高性能，默认值
 - `"udp"`：跨机通信或同机隔离进程，需填写 `driver_ip` / `control_ip` /
   `hmi_ip`，状态回传使用独立 `status_port`
+- `"dds"`：CycloneDDS 或 Fast DDS，同机或跨机通信，编译时用
+  `HUMANOID_ENABLE_CYCLONEDDS` / `HUMANOID_ENABLE_FASTDDS` 打开
 
 详见 [`src/transport/README.md`](src/transport/README.md)。
 

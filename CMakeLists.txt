@@ -170,6 +170,7 @@ target_compile_definitions(robot_base PRIVATE
 
 add_library(transport_executor SHARED
     src/transport/transport_executor/transport_executor.cpp
+    src/transport/transport_executor/transport_packet_impl.cpp
     src/transport/transport_executor/transport_udp_impl.cpp
     src/transport/transport_executor/transport_shm_impl.cpp
     src/transport/udp/udp_transport.cpp

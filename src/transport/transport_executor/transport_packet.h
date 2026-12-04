@@ -274,7 +274,7 @@ inline bool CanEncodeFeedback(const robot_base::RobotFeedback &value) {
 }
 
 inline void EncodeFeedback(const robot_base::RobotFeedback &value, RobotFeedbackPacket *packet) {
-    *packet = {};
+    *packet = RobotFeedbackPacket{};
     packet->header.type = static_cast<uint16_t>(MsgType::ROBOT_FEEDBACK);
     packet->header.seq = value.packet_sequence;
     packet->stream_id = value.stream_id;

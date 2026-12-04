@@ -34,7 +34,7 @@
 
 - `robot_base`：RobotData、ControlCmd、Command 数据结构
 - 系统库：librt（SHM 需要）
-- 可选：CycloneDDS、Fast DDS 预编译库（DDS 需要，见[编译 DDS](#编译-dds)）
+- CycloneDDS、Fast DDS 预编译库（DDS 需要，见[编译 DDS](#编译-dds)）
 
 ## 快速开始
 
@@ -48,21 +48,18 @@ mm
 
 ### 编译 DDS
 
-默认不编译 DDS。按需打开一种或两种实现：
+默认编译 CycloneDDS 和 Fast DDS，都使用预编译库。系统包写在 `package.xml` 里，`mm` / `m` 编译前
+检查，缺少时提示安装：
 
-```bash
-mm -DHUMANOID_ENABLE_CYCLONEDDS=ON -DHUMANOID_ENABLE_FASTDDS=ON
-```
-
-两种实现都使用预编译库：
-
-| 架构 | 来源 | 需要安装的系统包 |
+| 架构 | 来源 | 系统包 |
 |------|------|------|
 | riscv64 | 构建时从 archive.spacemit.com 下载 CycloneDDS 0.10.5 和 Fast DDS 3.4.2，运行库装入 `lib/humanoid_dds/` | Fast DDS 需要 `libtinyxml2-11` |
 | x86_64 | ROS 2 软件包 | `ros-humble-cyclonedds`、`ros-humble-fastrtps` |
 
-x86_64 使用 CycloneDDS 时，编译和运行前先 `source /opt/ros/humble/setup.bash`。
-x86_64 的 DDS 库装在其他位置时，用 `-DCMAKE_PREFIX_PATH=<目录>` 指定。
+x86_64 需要先配置 ROS 2 Humble 的 apt 源，编译和运行时不用 `source` ROS 2 环境。
+DDS 库装在其他位置时，用 `-DCMAKE_PREFIX_PATH=<目录>` 指定。
+
+没有 DDS 库的平台可以用 `-DHUMANOID_ENABLE_CYCLONEDDS=OFF`、`-DHUMANOID_ENABLE_FASTDDS=OFF` 关闭。
 
 ### 运行测试
 
@@ -71,7 +68,7 @@ cd ~/spacemit_robot
 ./output/staging/bin/test_transport_executor application/native/humanoid_unitree_g1/config/g1.yaml
 ```
 
-编译了 DDS 时，`ctest -R dds_transport` 测试两种实现各自收发、互通和进程重启。
+`ctest -R dds_transport` 测试两种实现各自收发、互通和进程重启。
 
 ### 使用示例
 
@@ -162,8 +159,9 @@ src/transport/
 ├── transport_executor/    # 对外唯一接口模块（libtransport_executor.so）
 ├── udp/                   # UDP 底层实现（编译进 so，不对外暴露）
 ├── shm/                   # SHM 底层实现（编译进 so，不对外暴露）
-└── dds/                   # DDS 底层实现：CycloneDDS 和 Fast DDS（按编译选项编译进 so，不对外暴露）
+└── dds/                   # DDS 底层实现：CycloneDDS 和 Fast DDS（编译进 libtransport_dds.so，不对外暴露）
 ```
 
 数据包的编解码集中在 `transport_executor/transport_packet_impl.cpp`，三种实现共用。
-`udp`、`shm` 和 `dds` 的源码直接编译进 `libtransport_executor.so`，不生成独立 `.so`，不对外暴露头文件。
+`udp` 和 `shm` 的源码直接编译进 `libtransport_executor.so`，不生成独立 `.so`，不对外暴露头文件。
+`dds` 编译成 `libtransport_dds.so`，`transport.type` 为 `dds` 时才加载，使用 SHM、UDP 的进程不加载 DDS 库。

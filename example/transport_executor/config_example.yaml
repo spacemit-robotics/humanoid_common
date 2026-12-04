@@ -16,7 +16,7 @@ robot_base:
 # Transport 配置 — 统一传输接口
 # ============================================================
 transport:
-  # 传输方式选择：udp（跨机器）、shm（单机多进程）或 dds（单机、跨机器，编译时启用）
+  # 传输方式选择：udp（跨机器）、shm（单机多进程）或 dds（单机、跨机器）
   type: "shm"  # standalone functional test 默认使用本机可靠的 SHM
 
   # UDP 后端配置（跨机器通信）

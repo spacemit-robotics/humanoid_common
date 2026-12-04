@@ -42,6 +42,9 @@ sudo apt install -y libeigen3-dev libyaml-cpp-dev libboost-dev nlohmann-json3-de
 `control/whole_body` 分别提供可选 driver backend；至少找到其中一个时才构建
 `driver_runtime`。
 
+完整的系统依赖写在 `package.xml` 里，`mm` 编译前检查，缺少时提示安装。x86_64 的 DDS 库来自 ROS 2
+Humble 的 apt 源，需要先配置，见 [编译 DDS](src/transport/README.md#编译-dds)。
+
 cnpy、qrcodegen 和 Lucide 由 `cmake/` 自动获取固定版本，统一缓存到
 `~/.cache/thirdparty/`；缓存和离线配置见 [第三方依赖](thirdparty/README.md)。
 
@@ -864,8 +867,7 @@ RL 频率均来自 control 端回传，不在 HMI 本地预判。主界面用左
 - `"shm"`：共享内存，同机高性能，默认值
 - `"udp"`：跨机通信或同机隔离进程，需填写 `driver_ip` / `control_ip` /
   `hmi_ip`，状态回传使用独立 `status_port`
-- `"dds"`：CycloneDDS 或 Fast DDS，同机或跨机通信，编译时用
-  `HUMANOID_ENABLE_CYCLONEDDS` / `HUMANOID_ENABLE_FASTDDS` 打开
+- `"dds"`：CycloneDDS 或 Fast DDS，同机或跨机通信，由 `transport.dds.implementation` 选择
 
 详见 [`src/transport/README.md`](src/transport/README.md)。
 

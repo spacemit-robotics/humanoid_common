@@ -7,6 +7,7 @@
 #             运行库装入 lib/humanoid_dds
 #   其他    → 系统已安装的包（ROS 2 的 ros-<distro>-cyclonedds / ros-<distro>-fastrtps），
 #             其他安装位置用 -DCMAKE_PREFIX_PATH 指定
+# 系统软件包由 package.xml 的 system_depend 声明，mm / m 编译前检查并安装。
 #
 # 提供：
 #   DdsPrebuilt_CycloneDDS_TARGET / DdsPrebuilt_FastDDS_TARGET  链接目标
@@ -57,6 +58,8 @@ else()
     list(APPEND CMAKE_PREFIX_PATH ${_dds_ros_prefixes})
     if("CycloneDDS" IN_LIST DdsPrebuilt_FIND_COMPONENTS)
         find_package(CycloneDDS QUIET CONFIG)
+        # ROS 2 的 libddsc 依赖 iceoryx，但它的 CMake 配置不会查找
+        find_package(iceoryx_binding_c QUIET CONFIG)
     endif()
     if("FastDDS" IN_LIST DdsPrebuilt_FIND_COMPONENTS)
         find_package(fastdds QUIET CONFIG)
@@ -70,17 +73,17 @@ endif()
 set(_dds_found "")
 if(TARGET CycloneDDS::ddsc)
     set(DdsPrebuilt_CycloneDDS_TARGET CycloneDDS::ddsc)
+    if(TARGET iceoryx_binding_c::iceoryx_binding_c)
+        # ROS 2 的 libddsc 自带的 RUNPATH 指不到 iceoryx。直接依赖它，运行时经使用方的 RPATH 查找。
+        list(APPEND DdsPrebuilt_CycloneDDS_TARGET -Wl,--push-state,--no-as-needed
+            iceoryx_binding_c::iceoryx_binding_c -Wl,--pop-state)
+    endif()
     set(DdsPrebuilt_CycloneDDS_FOUND TRUE)
     list(APPEND _dds_found "CycloneDDS ${CycloneDDS_VERSION} (${CycloneDDS_DIR})")
 endif()
 foreach(_dds_target IN ITEMS fastrtps fastdds)
     if(TARGET ${_dds_target})
         set(DdsPrebuilt_FastDDS_TARGET ${_dds_target})
-        if(DdsPrebuilt_TINYXML2_LIBRARY)
-            # libfastdds 没有 RUNPATH。直接依赖它用到的库，链接和运行时都经使用方的 RPATH 查找。
-            list(APPEND DdsPrebuilt_FastDDS_TARGET
-                -Wl,--push-state,--no-as-needed fastcdr foonathan_memory -Wl,--pop-state)
-        endif()
         set(DdsPrebuilt_FastDDS_FOUND TRUE)
         list(APPEND _dds_found "Fast DDS ${${_dds_target}_VERSION} (${${_dds_target}_DIR})")
     endif()

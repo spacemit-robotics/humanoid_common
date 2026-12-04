@@ -119,3 +119,8 @@ std::size_t TransportDdsImpl::RecvPacket(Channel channel, void *data, std::size_
 }
 
 }  // namespace transport
+
+/// 供 transport_executor.cpp 加载后调用，返回的对象由调用方释放
+extern "C" transport::TransportBaseV2 *CreateDdsTransport() {
+    return new transport::TransportDdsImpl();
+}

@@ -165,7 +165,7 @@ target_compile_definitions(robot_base PRIVATE
 )
 
 # ============================================================================
-# 库：transport_executor（含 udp/shm 实现，可选 dds）
+# 库：transport_executor（含 udp/shm 实现）、transport_dds（运行时加载的 dds 实现）
 # ============================================================================
 
 add_library(transport_executor SHARED
@@ -194,8 +194,8 @@ target_link_libraries(transport_executor
     PRIVATE rt  # shm_open / mmap
 )
 
-option(HUMANOID_ENABLE_CYCLONEDDS "Build the CycloneDDS transport" OFF)
-option(HUMANOID_ENABLE_FASTDDS "Build the Fast DDS transport" OFF)
+option(HUMANOID_ENABLE_CYCLONEDDS "Build the CycloneDDS transport" ON)
+option(HUMANOID_ENABLE_FASTDDS "Build the Fast DDS transport" ON)
 if(HUMANOID_ENABLE_CYCLONEDDS OR HUMANOID_ENABLE_FASTDDS)
     set(_dds_components)
     if(HUMANOID_ENABLE_CYCLONEDDS)
@@ -219,18 +219,23 @@ if(HUMANOID_ENABLE_CYCLONEDDS OR HUMANOID_ENABLE_FASTDDS)
         list(APPEND DDS_TRANSPORT_DEFINITIONS HAS_FASTDDS)
         list(APPEND DDS_TRANSPORT_LIBRARIES ${DdsPrebuilt_FastDDS_TARGET})
     endif()
-    target_sources(transport_executor PRIVATE
+    # transport.type 为 dds 时由 transport_executor 加载，其他类型不加载 DDS 库。
+    add_library(transport_dds MODULE
         src/transport/transport_executor/transport_dds_impl.cpp ${DDS_TRANSPORT_SOURCES})
-    target_include_directories(transport_executor PRIVATE src/transport/dds)
-    target_compile_definitions(transport_executor PRIVATE HAS_DDS ${DDS_TRANSPORT_DEFINITIONS})
-    target_link_libraries(transport_executor PRIVATE ${DDS_TRANSPORT_LIBRARIES})
+    target_include_directories(transport_dds PRIVATE
+        src/transport/transport_executor src/transport/dds)
+    target_compile_definitions(transport_dds PRIVATE ${DDS_TRANSPORT_DEFINITIONS})
+    target_link_libraries(transport_dds PRIVATE transport_executor ${DDS_TRANSPORT_LIBRARIES})
+    target_compile_definitions(transport_executor PRIVATE HAS_DDS)
+    target_link_libraries(transport_executor PRIVATE ${CMAKE_DL_LIBS})
 
     # DDS 库放在单独目录，避免经 LD_LIBRARY_PATH 覆盖 ROS 2 自带的同名库。
     # DT_RPATH 优先于 LD_LIBRARY_PATH；自身没有 RUNPATH 的 DDS 库也用它查找依赖。
-    set_target_properties(transport_executor PROPERTIES INSTALL_RPATH_USE_LINK_PATH ON)
-    target_link_options(transport_executor PRIVATE "-Wl,--disable-new-dtags")
+    set_target_properties(transport_dds PROPERTIES INSTALL_RPATH_USE_LINK_PATH ON)
+    target_link_options(transport_dds PRIVATE "-Wl,--disable-new-dtags")
+    install(TARGETS transport_dds LIBRARY DESTINATION lib)
     if(DdsPrebuilt_RUNTIME_LIBRARIES)
-        set_target_properties(transport_executor PROPERTIES
+        set_target_properties(transport_dds PROPERTIES
             INSTALL_RPATH "\$ORIGIN/humanoid_dds;\$ORIGIN" INSTALL_RPATH_USE_LINK_PATH OFF)
         install(FILES ${DdsPrebuilt_RUNTIME_LIBRARIES} DESTINATION lib/humanoid_dds)
     endif()

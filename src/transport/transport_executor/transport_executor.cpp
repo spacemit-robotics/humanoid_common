@@ -16,7 +16,7 @@
 #endif
 
 #ifdef HAS_DDS
-#include "transport_dds_impl.h"
+#include <dlfcn.h>
 #endif
 
 #include <stdexcept>
@@ -24,6 +24,23 @@
 #include <string>
 
 namespace transport {
+
+#ifdef HAS_DDS
+namespace {
+
+/// 加载 libtransport_dds.so。RTLD_LOCAL 使其 DDS 符号不影响进程里的其他 DDS 库（如 ROS 2 自带的）。
+std::unique_ptr<TransportBaseV2> CreateDds() {
+    void *library = dlopen("libtransport_dds.so", RTLD_NOW | RTLD_LOCAL);
+    void *create = library ? dlsym(library, "CreateDdsTransport") : nullptr;
+    if (!create) {
+        const char *error = dlerror();
+        throw std::runtime_error("[transport_executor] 加载 DDS 失败: " + std::string(error ? error : ""));
+    }
+    return std::unique_ptr<TransportBaseV2>(reinterpret_cast<TransportBaseV2 *(*)()>(create)());
+}
+
+}  // namespace
+#endif
 
 bool IsValidInteractionStatus(const robot_base::InteractionStatus &status) {
     return CanEncodeInteractionStatus(status);
@@ -51,7 +68,7 @@ std::unique_ptr<TransportBaseV2> CreateV2(const std::string &yaml_path) {
 
     if (type == "dds") {
 #ifdef HAS_DDS
-        return std::make_unique<TransportDdsImpl>();
+        return CreateDds();
 #else
         throw std::runtime_error("[transport_executor] 本次构建未启用 DDS，编译时加 "
             "-DHUMANOID_ENABLE_CYCLONEDDS=ON 或 -DHUMANOID_ENABLE_FASTDDS=ON");

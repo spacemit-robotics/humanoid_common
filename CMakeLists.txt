@@ -477,6 +477,11 @@ find_package(Python3 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
     add_test(NAME thirdparty_fetch COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/example/runtime/test_fetch_thirdparty.py)
+    if(CNPY_FOUND)
+        add_test(NAME cnpy_nested_build COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/example/runtime/test_cnpy_patch.py
+            "${_cnpy_src_dir}" "${CMAKE_COMMAND}")
+    endif()
     add_test(NAME log_tools COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/example/runtime/test_log_tools.py)
     add_test(NAME audio_process COMMAND ${Python3_EXECUTABLE}

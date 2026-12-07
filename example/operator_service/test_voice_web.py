@@ -503,6 +503,7 @@ def main():
     check(code == 0 and commands[-1] == "quit", f"退出: code {code}, 命令 {commands}")
     shutil.rmtree(work)
     restart_checks()
+    stop_during_backoff_checks()
     print("ptt_web: all checks passed")
 
 
@@ -555,6 +556,23 @@ def console_only_checks():
         console.shutdown()
         console.server_close()
     shutil.rmtree(work)
+
+
+def stop_during_backoff_checks():
+    """Stopping a crashed engine must also finish its retry and idle workers."""
+    with patch.object(sys, "path", [str(SERVER.parent), *sys.path]):
+        import ptt_server
+
+    with tempfile.TemporaryDirectory() as tmp:
+        before = set(threading.enumerate())
+        robot = ptt_server.Robot([sys.executable, "-c", "pass"], Path(tmp), 15, 60, None, restart_s=60)
+        workers = set(threading.enumerate()) - before
+        try:
+            with robot.cond:
+                check(robot.cond.wait_for(lambda: not robot.alive, timeout=3), "子进程应已退出并等待重启")
+        finally:
+            robot.stop()
+        check(all(not worker.is_alive() for worker in workers), "stop 返回时仍有后台线程在运行")
 
 
 def restart_checks():

@@ -41,8 +41,12 @@ configure_file("${_cnpy_src_dir}/cnpy.h"
 
 set(_cnpy_patch
     "${CMAKE_CURRENT_LIST_DIR}/patches/cnpy-zip64-selective-load.patch")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_cnpy_patch}")
+# git apply --no-index 仍会发现外层 Git 仓库，并静默跳过当前目录之外的路径。
 execute_process(
-    COMMAND git apply --no-index --unidiff-zero --whitespace=nowarn
+    COMMAND "${CMAKE_COMMAND}" -E env --unset=GIT_DIR --unset=GIT_WORK_TREE
+        "GIT_CEILING_DIRECTORIES=${CMAKE_CURRENT_BINARY_DIR}/thirdparty"
+        git apply --no-index --unidiff-zero --whitespace=nowarn
         "${_cnpy_patch}"
     WORKING_DIRECTORY "${_cnpy_build_src_dir}"
     RESULT_VARIABLE _cnpy_patch_result
@@ -50,6 +54,13 @@ execute_process(
 )
 if(NOT _cnpy_patch_result EQUAL 0)
     message(FATAL_ERROR "cnpy 补丁应用失败: ${_cnpy_patch_error}")
+endif()
+
+# 此补丁只修改 cnpy.cpp；不能只靠 git 的退出码判断是否生效。
+file(SHA256 "${_cnpy_src_dir}/cnpy.cpp" _cnpy_original_hash)
+file(SHA256 "${_cnpy_build_src_dir}/cnpy.cpp" _cnpy_patched_hash)
+if(_cnpy_original_hash STREQUAL _cnpy_patched_hash)
+    message(FATAL_ERROR "cnpy 补丁未修改 cnpy.cpp: ${_cnpy_patch}")
 endif()
 
 # zlib（cnpy 唯一外部依赖）

@@ -85,9 +85,12 @@ class Robot:
         self.stopping = False
         self.id_base = 0            # ptt_chat 重启后编号从 1 重来，加上这个对上本服务的编号
         self._spawn()
-        threading.Thread(target=self._supervise, daemon=True).start()
+        self.supervisor = threading.Thread(target=self._supervise, daemon=True)
+        self.supervisor.start()
+        self.idle_worker = None
         if idle_reset_s > 0:
-            threading.Thread(target=self._idle_reset, daemon=True).start()
+            self.idle_worker = threading.Thread(target=self._idle_reset, daemon=True)
+            self.idle_worker.start()
 
     def _spawn(self):
         read_fd, write_fd = os.pipe()
@@ -111,14 +114,12 @@ class Robot:
                 self.ready = False
                 self.holder = None
                 self._changed()
-            if self.stopping:
-                log(f"ptt_chat 退出 (code {code})")
-                return
-            log(f"ptt_chat 退出 (code {code})，{self.restart_s} s 后重启；控制台照常可用")
-            time.sleep(self.restart_s)
-            if self.stopping:
-                return
-            with self.cond:
+                if self.stopping:
+                    log(f"ptt_chat 退出 (code {code})")
+                    return
+                log(f"ptt_chat 退出 (code {code})，{self.restart_s} s 后重启；控制台照常可用")
+                if self.cond.wait_for(lambda: self.stopping, timeout=self.restart_s):
+                    return
                 self._spawn()
                 self.alive = True
                 self.state = "idle"
@@ -187,9 +188,10 @@ class Robot:
 
     def _idle_reset(self):
         reset_done = True
-        while not self.stopping:
-            time.sleep(min(5, self.idle_reset_s))
+        while True:
             with self.cond:
+                if self.cond.wait_for(lambda: self.stopping, timeout=min(5, self.idle_reset_s)):
+                    return
                 idle = self.state == "idle" and self.holder is None
                 quiet = time.monotonic() - self.last_activity > self.idle_reset_s
                 if not (idle and quiet):
@@ -317,9 +319,12 @@ class Robot:
         return {"actions": list(self.actions.values())}
 
     def stop(self):
-        self.stopping = True
-        if self.proc.poll() is None:  # 已经退出时再写 quit 只会在退出清理时多打一条 BrokenPipeError
-            self._send("quit")
+        # 停止和重启共用同一把锁，退出期间不能再换一个子进程。
+        with self.cond:
+            self.stopping = True
+            self.cond.notify_all()
+            if self.proc.poll() is None:
+                self._send("quit")
         try:
             self.proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
@@ -327,6 +332,9 @@ class Robot:
             log("ptt_chat 5 s 内没退出，强制结束")
             self.proc.kill()
             self.proc.wait()
+        self.supervisor.join()
+        if self.idle_worker is not None:
+            self.idle_worker.join()
 
 
 class OperatorToken:

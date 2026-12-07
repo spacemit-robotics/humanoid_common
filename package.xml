@@ -15,9 +15,9 @@
   <system_depend check="test -f /usr/include/boost/beast.hpp">libboost-dev</system_depend>
   <system_depend check="test -f /usr/include/nlohmann/json.hpp">nlohmann-json3-dev</system_depend>
   <system_depend check="pkg-config --exists libcrypto">libssl-dev</system_depend>
-  <system_depend arch="x86_64">ros-humble-cyclonedds</system_depend>
-  <system_depend arch="x86_64">ros-humble-fastrtps</system_depend>
-  <system_depend arch="riscv64">libtinyxml2-11</system_depend>
+  <system_depend arch="x86_64" required="optional">ros-humble-cyclonedds</system_depend>
+  <system_depend arch="x86_64" required="optional">ros-humble-fastrtps</system_depend>
+  <system_depend arch="riscv64" required="optional">libtinyxml2-11</system_depend>
 
   <export>
     <build_type>cmake</build_type>

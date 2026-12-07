@@ -37,7 +37,7 @@ const uint32_t kPacketOps[] = {
 
 dds_topic_descriptor_t PacketDescriptor() {
     return {sizeof(Packet), alignof(Packet), 0u, 0u, kTypeName, nullptr,
-        static_cast<uint32_t>(std::size(kPacketOps)), kPacketOps, "", {}, {}, 0u};
+        2u, kPacketOps, "", {}, {}, 0u};  // ADR、RTS 两条指令；offsetof 是 ADR 的操作数。
 }
 
 dds_entity_t Check(dds_entity_t entity, const std::string &what) {

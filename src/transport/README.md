@@ -48,15 +48,14 @@ mm
 
 ### 编译 DDS
 
-默认编译 CycloneDDS 和 Fast DDS，都使用预编译库。系统包写在 `package.xml` 里，`mm` / `m` 编译前
-检查，缺少时提示安装：
+K3 默认编译两种 DDS 实现；PC 默认只编译已安装的实现。PC 不装 DDS 也能使用 UDP 和 SHM。
 
 | 架构 | 来源 | 系统包 |
 |------|------|------|
 | riscv64 | 构建时从 archive.spacemit.com 下载 CycloneDDS 0.10.5 和 Fast DDS 3.4.2，运行库装入 `lib/humanoid_dds/` | Fast DDS 需要 `libtinyxml2-11` |
 | x86_64 | ROS 2 软件包 | `ros-humble-cyclonedds`、`ros-humble-fastrtps` |
 
-x86_64 需要先配置 ROS 2 Humble 的 apt 源，编译和运行时不用 `source` ROS 2 环境。
+x86_64 使用表中的 DDS 包时需要配置 ROS 2 Humble 的 apt 源，编译和运行时不用 `source` ROS 2 环境。
 DDS 库装在其他位置时，用 `-DCMAKE_PREFIX_PATH=<目录>` 指定。
 
 没有 DDS 库的平台可以用 `-DHUMANOID_ENABLE_CYCLONEDDS=OFF`、`-DHUMANOID_ENABLE_FASTDDS=OFF` 关闭。
@@ -117,8 +116,8 @@ SHM 的控制通道为 `state`、`control`、`hmi`、`status`。
 
 | 字段 | 默认值 | 说明 |
 |------|------|------|
-| `implementation` | `cyclonedds` | `cyclonedds` 或 `fastdds`，各进程可以选用不同实现 |
-| `prefix` | `robot_name` | 话题名前缀，只能包含字母、数字和下划线；各机器人使用不同前缀 |
+| `implementation` | 优先 `cyclonedds`，只编译 Fast DDS 时为 `fastdds` | 可显式选择已编译的实现 |
+| `prefix` | `robot_base.name` | 话题名前缀，只能包含字母、数字和下划线；同一 domain 内的同型号机器人需分别指定不同前缀 |
 | `domain_id` | `42` | DDS domain（0–232），通信各端必须一致 |
 | `interface` | `127.0.0.1` | 本机网卡的 IPv4 地址。默认只在本机通信，跨机器时填局域网地址 |
 | `peers` | `[]` | 其他机器的 IPv4 地址。网络支持组播时留空，自动发现 |

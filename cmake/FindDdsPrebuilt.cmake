@@ -7,7 +7,7 @@
 #             运行库装入 lib/humanoid_dds
 #   其他    → 系统已安装的包（ROS 2 的 ros-<distro>-cyclonedds / ros-<distro>-fastrtps），
 #             其他安装位置用 -DCMAKE_PREFIX_PATH 指定
-# 系统软件包由 package.xml 的 system_depend 声明，mm / m 编译前检查并安装。
+# 对应的系统包由 package.xml 列出。
 #
 # 提供：
 #   DdsPrebuilt_CycloneDDS_TARGET / DdsPrebuilt_FastDDS_TARGET  链接目标
@@ -34,9 +34,11 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64|riscv")
         # 预编译的 libfastdds 依赖 TinyXML2 11，由系统软件包提供
         find_library(DdsPrebuilt_TINYXML2_LIBRARY NAMES libtinyxml2.so.11)
         mark_as_advanced(DdsPrebuilt_TINYXML2_LIBRARY)
-        if(NOT DdsPrebuilt_TINYXML2_LIBRARY)
+        if(NOT DdsPrebuilt_TINYXML2_LIBRARY AND DdsPrebuilt_FIND_REQUIRED_FastDDS)
             message(FATAL_ERROR "Fast DDS 预编译库需要 libtinyxml2.so.11: sudo apt install libtinyxml2-11")
         endif()
+    endif()
+    if("FastDDS" IN_LIST DdsPrebuilt_FIND_COMPONENTS AND DdsPrebuilt_TINYXML2_LIBRARY)
         fetch_thirdparty(
             NAME fastdds-prebuilt
             ARCHIVE_URL "${_dds_url}/fastdds/fastdds-3.4.x.tar.gz"

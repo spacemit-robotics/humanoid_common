@@ -28,15 +28,20 @@ namespace transport {
 #ifdef HAS_DDS
 namespace {
 
-/// 加载 libtransport_dds.so。RTLD_LOCAL 使其 DDS 符号不影响进程里的其他 DDS 库（如 ROS 2 自带的）。
+/// 所有实例共用一次加载，库在进程退出前保持有效。
 std::unique_ptr<TransportBaseV2> CreateDds() {
-    void *library = dlopen("libtransport_dds.so", RTLD_NOW | RTLD_LOCAL);
-    void *create = library ? dlsym(library, "CreateDdsTransport") : nullptr;
-    if (!create) {
+    static const auto create = [] {
+        void *library = dlopen("libtransport_dds.so", RTLD_NOW | RTLD_LOCAL);
+        if (library) {
+            if (void *symbol = dlsym(library, "CreateDdsTransport"))
+                return reinterpret_cast<TransportBaseV2 *(*)()>(symbol);
+        }
         const char *error = dlerror();
-        throw std::runtime_error("[transport_executor] 加载 DDS 失败: " + std::string(error ? error : ""));
-    }
-    return std::unique_ptr<TransportBaseV2>(reinterpret_cast<TransportBaseV2 *(*)()>(create)());
+        const std::string reason = error ? error : "";
+        if (library) dlclose(library);
+        throw std::runtime_error("[transport_executor] 加载 DDS 失败: " + reason);
+    }();
+    return std::unique_ptr<TransportBaseV2>(create());
 }
 
 }  // namespace

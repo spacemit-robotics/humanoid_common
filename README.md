@@ -42,8 +42,7 @@ sudo apt install -y libeigen3-dev libyaml-cpp-dev libboost-dev nlohmann-json3-de
 `control/whole_body` 分别提供可选 driver backend；至少找到其中一个时才构建
 `driver_runtime`。
 
-完整的系统依赖写在 `package.xml` 里，`mm` 编译前检查，缺少时提示安装。x86_64 的 DDS 库来自 ROS 2
-Humble 的 apt 源，需要先配置，见 [编译 DDS](src/transport/README.md#编译-dds)。
+系统依赖见 `package.xml`。x86_64 只使用 UDP 或 SHM 时无需安装 DDS；需要 DDS 时见[编译 DDS](src/transport/README.md#编译-dds)。
 
 cnpy、qrcodegen 和 Lucide 由 `cmake/` 自动获取固定版本，统一缓存到
 `~/.cache/thirdparty/`；缓存和离线配置见 [第三方依赖](thirdparty/README.md)。

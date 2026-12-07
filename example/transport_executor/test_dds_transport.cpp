@@ -157,6 +157,8 @@ void TestInvalidConfig() {
     config = {};
     config.interface_ip = "lo";
     assert(rejected(name, config));
+    config.interface_ip = "0.0.0.0";
+    for (const auto &impl : Implementations()) assert(rejected(impl, config));
     config = {};
     config.peers = {"127.0.0.1\"/>"};
     assert(rejected(name, config));

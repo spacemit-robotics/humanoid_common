@@ -63,14 +63,16 @@ int main(int argc, char *argv[]) {
         const auto yaml_file = robot_base::YamlFile::Load(yaml_path);
         logging_session = std::make_unique<runtime_logging::Session>(
             yaml_file, yaml_path, "driver");
-        robot_base::ThreadLoop::FromYaml(yaml_file, "driver_main").Apply();
-
         const auto backend_setting = backend_override ? backend_override :
             yaml_file.Read<std::string>("driver.backend");
         const auto backend_kind = driver_runtime::ParseBackendKind(backend_setting);
         if (!driver_runtime::BackendIsCompiled(backend_kind)) {
             throw std::runtime_error("selected driver backend is unavailable in this build");
         }
+        auto driver_thread = robot_base::ThreadLoop::FromYaml(yaml_file, "driver_main");
+        // A second simulation scene and its rendering buffers can exceed the process's locked-memory limit.
+        if (backend_kind == driver_runtime::BackendKind::MUJOCO) driver_thread.lock_memory = false;
+        driver_thread.Apply();
         auto backend = driver_runtime::CreateBackend(backend_kind, yaml_path, scene_override);
 
         auto transport = transport::CreateV2(yaml_path);

@@ -6,7 +6,16 @@
  * @brief MuJoCo adapter for the generic driver runtime
  */
 
+#include <condition_variable>
+#include <cstdint>
+#include <cstdlib>
+#include <fstream>
 #include <iostream>
+#include <mutex>
+#include <thread>
+#ifdef HAS_SIM_DEPTH
+#include <mujoco/mujoco.h>
+#endif
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -29,30 +38,17 @@
 namespace driver_runtime {
 namespace {
 
-class MujocoBackend final : public DriverBackend {
+#ifdef HAS_SIM_DEPTH
+// A publisher and its private rendering model belong to one scene. Rebind
+// their endpoints and warm the CPU buffers on a background thread; the driver
+// keeps sending state even if the new camera workers start.
+class SceneSensors {
 public:
-    MujocoBackend(const std::string &yaml_path, const std::string &scene_override) {
+    explicit SceneSensors(const std::string &yaml_path) {
         const auto yaml_file = robot_base::YamlFile::Load(yaml_path);
-        const auto robot_name = yaml_file.Read<std::string>("robot_base.name").value();
-        const int num_dof = yaml_file.Read<int>("robot_base.num_dof").value();
-        const std::string robot_dir =
-            yaml_file.ToAbsPath(yaml_file.Read<std::string>("robot_base.robot_dir").value());
-        const std::string scene = scene_override.empty() ?
-            yaml_file.Read<std::string>("simulation.mujoco.scene_xml").value_or("scene.xml") : scene_override;
-        const std::string scene_path = robot_dir + "/resources/xml/" + scene;
-        runtime_logging::RecordArtifact("simulation_model", "scene", scene_path);
-        const auto default_joint_pos =
-            yaml_file.Read<std::vector<double>>("robot_base.default_joint_pos").value();
-        const auto kp =
-            yaml_file.Read<std::vector<double>>("robot_base.kp").value_or(std::vector<double>{});
-        const auto kd =
-            yaml_file.Read<std::vector<double>>("robot_base.kd").value_or(std::vector<double>{});
-        simulator_ = std::make_unique<mujoco_sim::Simulator>(yaml_path, robot_name, num_dof,
-            scene_path, default_joint_pos, kp, kd, true);
         const auto sim_depth = yaml_file.Read<std::string>("simulation.mujoco.depth_endpoint");
         const auto source = yaml_file.Read<std::string>("simulation.mujoco.depth_stream").value_or("perception.depth");
         if (sim_depth || yaml_file.Read<bool>(source + ".publish_sim").value_or(false)) {
-#ifdef HAS_SIM_DEPTH
             perception::SimDepthConfig config;
             config.profile = perception::depth::LoadProfile(yaml_file, source);
             config.robot_root = yaml_file.Read<std::string>(source + ".robot_root").value();
@@ -80,27 +76,144 @@ public:
                 sim_depth.value_or(yaml_file.Read<std::string>(source + ".endpoint")
                     .value_or("tcp://127.0.0.1:5560")), config);
             prepare_depth_ = true;
-#else
-            runtime_logging::Log(runtime_logging::Level::kWarning,
-                "Simulation depth output unavailable in this build; continuing without depth", false);
-#endif
         }
-#ifdef HAS_SIM_DEPTH
         for (auto &camera : perception::LoadSimCameras(yaml_file))
             colors_.push_back(std::make_unique<perception::MujocoCameraPublisher>(std::move(camera)));
-        if (depth_ || !colors_.empty()) {
-            simulator_->SetObserveCallback([this](const auto &state, const auto &frame) {
-                if (prepare_depth_) {
-                    depth_->Prepare(frame.model);
-                    prepare_depth_ = false;
+    }
+    bool HasCameras() const { return depth_ || !colors_.empty(); }
+    void Prepare(const void *model) {
+        if (prepare_depth_) {
+            depth_->Prepare(model);
+            prepare_depth_ = false;
+        }
+        for (const auto &color : colors_) color->Prepare(model);
+    }
+    bool WaitForInitialDepth() const {
+        return prepare_depth_;
+    }
+    void Observe(const mujoco_sim::SimState &state, const mujoco_sim::ObserveFrame &frame) {
+        if (prepare_depth_) {
+            depth_->Prepare(frame.model);
+            prepare_depth_ = false;
+        }
+        if (depth_) depth_->Observe(state.time, frame.data);
+        for (const auto &color : colors_) color->Observe(state.time, frame.model, frame.data);
+    }
+private:
+    std::unique_ptr<perception::MujocoDepthPublisher> depth_;
+    bool prepare_depth_ = false;
+    std::vector<std::unique_ptr<perception::MujocoCameraPublisher>> colors_;
+};
+
+class SceneInputs {
+public:
+    explicit SceneInputs(std::string yaml)
+        : yaml_(std::move(yaml)), active_(std::make_unique<SceneSensors>(yaml_)),
+            initial_depth_(active_->WaitForInitialDepth()), worker_([this] { Work(); }) {}
+    ~SceneInputs() {
+        { std::lock_guard<std::mutex> lock(mutex_); stop_ = true; }
+        wake_.notify_one();
+        worker_.join();
+    }
+    void Switch(const std::string &path) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++generation_;
+        next_ = path;
+        wake_.notify_one();
+    }
+    bool WaitingForInitialDepth() const { return initial_depth_; }
+    void Observe(const mujoco_sim::SimState &state, const mujoco_sim::ObserveFrame &frame) {
+        std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+        if (!lock || active_generation_ != generation_ || !active_) return;
+        active_->Observe(state, frame);
+        initial_depth_ = false;
+    }
+private:
+    void Work() {
+        for (;;) {
+            std::string path;
+            std::uint64_t version;
+            std::unique_ptr<SceneSensors> old;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                wake_.wait(lock, [&] { return stop_ || !next_.empty(); });
+                if (stop_) return;
+                path.swap(next_);
+                version = generation_;
+                old = std::move(active_);
+            }
+            old.reset();  // Join old publishers before binding their addresses again.
+            try {
+                auto inputs = std::make_unique<SceneSensors>(yaml_);
+                if (inputs->HasCameras()) {
+                    char error[512]{};
+                    std::unique_ptr<mjModel, decltype(&mj_deleteModel)> source(
+                        mj_loadXML(path.c_str(), nullptr, error, sizeof(error)), mj_deleteModel);
+                    if (!source) throw std::runtime_error(error);
+                    inputs->Prepare(source.get());
                 }
-                if (depth_) depth_->Observe(state.time, frame.data);
-                for (const auto &color : colors_) color->Observe(state.time, frame.model, frame.data);
+                runtime_logging::RecordArtifact("simulation_model", "scene", path);
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (version == generation_) {
+                    active_ = std::move(inputs);
+                    active_generation_ = version;
+                }
+            } catch (const std::exception &e) {
+                runtime_logging::Log(runtime_logging::Level::kError,
+                    std::string("cannot start scene sensors: ") + e.what(), false);
+            }
+        }
+    }
+    std::string yaml_;
+    std::unique_ptr<SceneSensors> active_;
+    bool initial_depth_, stop_ = false;
+    std::uint64_t generation_ = 0, active_generation_ = 0;
+    std::string next_;
+    std::mutex mutex_;
+    std::condition_variable wake_;
+    std::thread worker_;
+};
+
+#endif
+
+class MujocoBackend final : public DriverBackend {
+public:
+    MujocoBackend(const std::string &yaml_path, const std::string &scene_override) {
+        const auto yaml_file = robot_base::YamlFile::Load(yaml_path);
+        const auto robot_name = yaml_file.Read<std::string>("robot_base.name").value();
+        const int num_dof = yaml_file.Read<int>("robot_base.num_dof").value();
+        const std::string robot_dir =
+            yaml_file.ToAbsPath(yaml_file.Read<std::string>("robot_base.robot_dir").value());
+        const std::string scene = scene_override.empty() ?
+            yaml_file.Read<std::string>("simulation.mujoco.scene_xml").value_or("scene.xml") : scene_override;
+        const std::string scene_path = robot_dir + "/resources/xml/" + scene;
+        runtime_logging::RecordArtifact("simulation_model", "scene", scene_path);
+        const auto default_joint_pos =
+            yaml_file.Read<std::vector<double>>("robot_base.default_joint_pos").value();
+        const auto kp =
+            yaml_file.Read<std::vector<double>>("robot_base.kp").value_or(std::vector<double>{});
+        const auto kd =
+            yaml_file.Read<std::vector<double>>("robot_base.kd").value_or(std::vector<double>{});
+        simulator_ = std::make_unique<mujoco_sim::Simulator>(yaml_path, robot_name, num_dof,
+            scene_path, default_joint_pos, kp, kd, true);
+        // The local simulation launcher owns the other runtimes and starts a fresh session.
+        if (const char *request = std::getenv("HUMANOID_SIM_RESTART_FILE"); request && *request) {
+            simulator_->SetRestartCallback([path = std::string(request)](const std::string &scene) {
+                std::ofstream out(path);
+                out << scene << '\n';
+                out.close();
+                if (!out) runtime_logging::Log(runtime_logging::Level::kError, "cannot request simulation restart", false);
             });
         }
+#ifdef HAS_SIM_DEPTH
+        inputs_ = std::make_unique<SceneInputs>(yaml_path);
+        simulator_->SetSceneChangedCallback([this](const auto &path) { inputs_->Switch(path); });
+        simulator_->SetObserveCallback([this](const auto &state, const auto &frame) { inputs_->Observe(state, frame); });
 #else
-        if (yaml_file.Contains("simulation.mujoco.cameras"))
-            runtime_logging::Log(runtime_logging::Level::kWarning, "Simulation RGB output unavailable in this build", false);
+        if (yaml_file.Contains("simulation.mujoco.cameras") || yaml_file.Contains("simulation.mujoco.depth_endpoint") ||
+            yaml_file.Read<bool>("perception.depth.publish_sim").value_or(false)) {
+            runtime_logging::Log(runtime_logging::Level::kWarning, "Simulation camera output unavailable in this build", false);
+        }
 #endif
     }
 
@@ -113,7 +226,7 @@ public:
 #ifdef HAS_SIM_DEPTH
                 // Both callbacks run on the physics thread. The first observation supplies
                 // the live model; finish camera allocation before starting the state stream.
-                if (prepare_depth_) return std::nullopt;
+                if (inputs_->WaitingForInitialDepth()) return std::nullopt;
 #endif
                 robot_base::RobotData state;
                 state.num_dof = sim_state.num_dof;
@@ -172,12 +285,10 @@ public:
     }
 
 private:
-    std::unique_ptr<mujoco_sim::Simulator> simulator_;
 #ifdef HAS_SIM_DEPTH
-    std::unique_ptr<perception::MujocoDepthPublisher> depth_;
-    bool prepare_depth_ = false;
-    std::vector<std::unique_ptr<perception::MujocoCameraPublisher>> colors_;
+    std::unique_ptr<SceneInputs> inputs_;
 #endif
+    std::unique_ptr<mujoco_sim::Simulator> simulator_;
 };
 
 }  // namespace

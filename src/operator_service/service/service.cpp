@@ -240,9 +240,7 @@ Config LoadConfig(const std::string &path) {
     c.port = static_cast<uint16_t>(port);
     c.public_url = yaml.Read<std::string>("operator_service.public_url").value_or("");
     c.preview_policy = yaml.Read<std::string>("operator_service.camera_preview.policy").value_or("");
-    c.height_preview_policies = yaml.Read<std::vector<std::string>>("operator_service.camera_preview.height_policies")
-        .value_or(std::vector<std::string>{});
-    if (!c.preview_policy.empty() || !c.height_preview_policies.empty()) {
+    if (!c.preview_policy.empty()) {
         const int preview_port = yaml.Read<int>("operator_service.camera_preview.port").value_or(0);
         if (preview_port <= 0 || preview_port > 65535)
             throw std::runtime_error("camera_preview requires a valid local signaling port");
@@ -771,14 +769,10 @@ bool Service::PreviewAuthorized(const std::string &ticket) const {
         return item.second.authenticated && item.second.admin && TokenEqual(ticket, item.second.preview_ticket);
     });
 }
-std::string Service::PreviewStream() const {
-    if (config_.terminal_only || !config_.preview_port || !Online() || fault_.latched ||
-        status_.environment == robot_base::RuntimeEnvironment::UNKNOWN || status_.mode != robot_base::ControlMode::RL ||
-        status_.active_policy.empty()) return {};
-    if (status_.active_policy == config_.preview_policy) return "preview";
-    const auto &policies = config_.height_preview_policies;
-    auto it = std::find(policies.begin(), policies.end(), status_.active_policy);
-    return it == policies.end() ? "" : "height" + std::to_string(it - policies.begin());
+bool Service::PreviewActive() const {
+    return !config_.terminal_only && !config_.preview_policy.empty() && Online() && !fault_.latched &&
+        status_.environment != robot_base::RuntimeEnvironment::UNKNOWN && status_.mode == robot_base::ControlMode::RL &&
+        status_.active_policy == config_.preview_policy;
 }
 Status Service::Snapshot(uint64_t session) const {
     Status s;
@@ -863,7 +857,6 @@ Json Service::Catalog() const {
         {"booth", {{"title", config_.booth_title}, {"steps", steps}}}, {"actions", actions}, {"teleop", teleop}, {"voice_chat_port", config_.voice_chat_port},
         {"admin_required", !config_.admin_password_hash.empty()},
         {"preview_policy", config_.preview_policy},
-        {"height_preview_policies", config_.height_preview_policies},
         {"environment", robot_base::RuntimeEnvironmentName(status_.environment)}};
 }
 Json Service::ReplyTo(

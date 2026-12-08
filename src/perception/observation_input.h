@@ -31,7 +31,7 @@ public:
     int Size() const { return size_; }
     std::string Error(double time, const std::string &clock) const;
     std::string PrimeHeldInput(double time, const std::string &clock);
-    Observation Observe(double time, const std::string &clock, bool hold);
+    Observation Observe(double time, const std::string &clock, bool hold, FrameStamp *stamp = nullptr);
     nlohmann::json Status() const { return receiver_.Status(); }
 
 private:
@@ -41,6 +41,7 @@ private:
     FrameReceiver receiver_;
     std::mutex held_mutex_;
     std::vector<float> held_;
+    FrameStamp held_stamp_;
     Clock::time_point last_frame_at_{}, last_history_at_{};
 };
 }  // namespace perception

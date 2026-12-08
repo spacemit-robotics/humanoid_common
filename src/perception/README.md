@@ -33,3 +33,5 @@ MuJoCo 用 `simulation.mujoco.height_maps` 和 `body_velocities` 列出仿真数
 各类输入都用 `perception_input.frames` 和 `spacing_s` 指定帧数和采样间隔，默认取一帧。订阅线程完成解码和预处理。未配置 `encoder` 时，观测直接使用处理后的图像；配置时，通过同一 RL 执行器接口运行指定编码器，使用其输出。观测项的顺序、历史长度、模型输入名称仍由策略的 `observation`、`custom_array_dims`、`model_io` 指定。`history_init: repeat_first` 用首个实测状态填满历史，默认沿用执行器自身的初始化方式。
 
 需要跟踪参考动作时可同时配置 `policy_adapter`，由它提供参考数据，感知输入只填自己负责的观测项。两者必须使用这条策略声明的主执行器。可选状态项为 `link_angular_velocity`、`link_gravity`（经 `imu_chain` 变换）、`mapped_joint_position`、`mapped_joint_velocity`（模型顺序和符号）及 `applied_action`。传感器断流后的运控切换由策略的 `input_recovery` 决定。
+
+在 MuJoCo 窗口显示两步落脚采样框时，网格配置 `sim_regions_endpoint`，策略的 `perception_input.sim_region_output` 指向模型导出的两个区域边界。每个框按推理所用的那一帧地形绘制，不参与控制。

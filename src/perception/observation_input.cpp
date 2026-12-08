@@ -137,24 +137,25 @@ std::string ObservationInput::Error(double time, const std::string &clock) const
 
 std::string ObservationInput::PrimeHeldInput(double time, const std::string &clock) {
     std::lock_guard<std::mutex> lock(held_mutex_);
-    auto reading = receiver_.Read(time, clock, window_, &held_);
+    auto reading = receiver_.Read(time, clock, window_, &held_, &held_stamp_);
     if (reading.error.empty()) last_frame_at_ = last_history_at_ = *reading.captured_at;
     return reading.error;
 }
 
-Observation ObservationInput::Observe(double time, const std::string &clock, bool hold) {
+Observation ObservationInput::Observe(double time, const std::string &clock, bool hold, FrameStamp *stamp) {
     if (!hold) {
         Observation observation;
-        auto reading = receiver_.Read(time, clock, window_, &observation.stack);
+        auto reading = receiver_.Read(time, clock, window_, &observation.stack, stamp);
         if (!reading.error.empty()) throw std::runtime_error(reading.error);
         return observation;
     }
     std::lock_guard<std::mutex> lock(held_mutex_);
-    const auto reading = receiver_.Read(time, clock, window_, &held_);
+    const auto reading = receiver_.Read(time, clock, window_, &held_, &held_stamp_);
     const auto now = Clock::now();
     if (reading.captured_at) last_frame_at_ = std::max(last_frame_at_, *reading.captured_at);
     if (reading.error.empty()) last_history_at_ = *reading.captured_at;
     if (held_.empty()) throw std::runtime_error("perception stream has no valid observation to hold");
+    if (stamp) *stamp = held_stamp_;
     return {held_, std::chrono::duration<float>(now - last_frame_at_).count(),
         reading.error.empty() ? 0.f : std::chrono::duration<float>(now - last_history_at_).count()};
 }

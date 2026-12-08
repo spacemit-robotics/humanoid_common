@@ -6,6 +6,7 @@
  */
 #include "perceptive_policy_adapter.h"
 #include "observation_input.h"
+#include "height_map/height_map.h"
 #include <filesystem>  // NOLINT(build/c++17): the SDK requires C++17.
 #include <set>
 #include "runtime_logger.h"
@@ -172,6 +173,19 @@ public:
         if (!used.count(sensor_term_)) throw std::invalid_argument("observation does not consume: " + sensor_term_);
         for (const auto &input : inputs_)
             if (!used.count(input.first)) throw std::invalid_argument("unused perception term: " + input.first);
+        region_output_ = yaml_.Read<std::string>(b + ".sim_region_output").value_or("");
+        if (!region_output_.empty() && cfg_.clock == "sim" && yaml_.Read<bool>("simulation.mujoco.viewer").value_or(false)) {
+            if (std::none_of(p.model_io.outputs.begin(), p.model_io.outputs.end(), [&](const auto &out) {
+                return out.target == rl_policy::ModelOutputTarget::EXPOSE &&
+                    (out.key.empty() ? out.name : out.key) == region_output_;
+            })) throw std::invalid_argument("missing exposed simulation region output: " + region_output_);
+            const auto endpoint = yaml_.Read<std::string>(cfg_.stream + ".sim_regions_endpoint").value();
+            try {
+                regions_ = std::make_unique<perception::height_map::RegionPublisher>(endpoint);
+            } catch (const std::runtime_error &e) {
+                runtime_logging::Log(runtime_logging::Level::kWarning, std::string("MuJoCo foothold overlay disabled: ") + e.what());
+            }
+        }
         const auto seed = yaml_.Read<std::string>(b + ".history_init").value_or("executor");
         if (seed == "executor") history_ = 1;
         else if (seed != "repeat_first") throw std::invalid_argument("unknown history_init: " + seed);
@@ -233,7 +247,8 @@ public:
             r.joint_vel.size() != r.joint_pos.size()) throw std::runtime_error("invalid perceptive policy state");
         last_time_ = r.time;
         if (behavior_) behavior_->PrepareInputs(r, elapsed, p);
-        auto sensor = receiver_.Observe(r.time, cfg_.clock, hold_);
+        auto sensor = receiver_.Observe(r.time, cfg_.clock, hold_, regions_ ? &region_stamp_ : nullptr);
+        if (regions_) region_executor_ = &p;
         for (const auto &[term, input] : inputs_) {
             const auto obs = input->Observe(r.time, cfg_.clock, hold_);
             p.SetCustomArray(term, obs.stack.data(), obs.stack.size());
@@ -284,6 +299,7 @@ public:
         if (action.size() != previous_.size()) throw std::runtime_error("policy action size mismatch");
         std::copy(action.begin(), action.end(), previous_.begin());
         if (behavior_) behavior_->OnAction(action);
+        if (region_executor_) regions_->Send(region_stamp_, region_executor_->GetModelOutput(region_output_));
     }
     bool ReadyForPolicySwitch() const override {
         if (behavior_) return behavior_->ReadyForPolicySwitch();
@@ -318,7 +334,10 @@ private:
     perception::ObservationInput receiver_;
     std::map<std::string, std::unique_ptr<perception::ObservationInput>> inputs_;
     std::unique_ptr<rl_policy::PolicyExecutor> encoder_;
-    std::string sensor_term_;
+    std::string sensor_term_, region_output_;
+    perception::FrameStamp region_stamp_;
+    std::unique_ptr<perception::height_map::RegionPublisher> regions_;
+    rl_policy::PolicyExecutor *region_executor_ = nullptr;
     std::set<std::string> bound_;
     std::vector<int> map_, chain_;
     std::vector<Eigen::Vector3d> axes_;

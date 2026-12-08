@@ -23,11 +23,12 @@
 namespace perception::height_map {
 namespace {
 struct Source {
-    std::string body, endpoint, frame;
+    std::string anchor, endpoint, frame;
     double period;
     std::optional<Geometry> grid;
     int id = -1;
     std::string regions_endpoint;
+    bool site = false;
 };
 struct Sample {
     double time = -1;
@@ -158,16 +159,21 @@ struct StaticScene {
 class SimTerrain::Impl {
 public:
     explicit Impl(const robot_base::YamlFile &yaml) {
-        for (bool grid : {true, false}) {
+        for (bool grid : {false, true}) {
             auto list = yaml.Read<std::vector<std::string>>(grid ? "simulation.mujoco.height_maps" :
                 "simulation.mujoco.body_velocities").value_or(std::vector<std::string>{});
             for (const auto &key : list) {
                 auto hz = yaml.Read<double>(key + ".sim_fps").value();
-                if (!std::isfinite(hz) || hz <= 0 || hz > 100 ||
+                if (!std::isfinite(hz) || hz <= 0 || hz > (grid ? 100 : 1000) ||
                     yaml.Read<std::string>(key + ".type").value() != (grid ? "height_map" : "body_linear_velocity"))
                     throw std::invalid_argument("invalid simulated observation: " + key);
-                Source src{yaml.Read<std::string>(key + ".sim_body").value(), yaml.Read<std::string>(key + ".sim_endpoint").value(),
-                    yaml.Read<std::string>(key + ".frame_id").value(), 1 / hz, std::nullopt, -1, {}};
+                const bool site = yaml.Contains(key + ".sim_site");
+                if (site == yaml.Contains(key + ".sim_body"))
+                    throw std::invalid_argument("select one simulated observation body or site: " + key);
+                Source src{yaml.Read<std::string>(key + (site ? ".sim_site" : ".sim_body")).value(),
+                    yaml.Read<std::string>(key + ".sim_endpoint").value(), yaml.Read<std::string>(key + ".frame_id").value(),
+                    1 / hz, std::nullopt, -1, {}, site};
+                capture_period_ = std::min(capture_period_, src.period);
                 if (grid) {
                     if (yaml.Read<bool>("simulation.mujoco.viewer").value_or(false))
                         src.regions_endpoint = yaml.Read<std::string>(key + ".sim_regions_endpoint").value_or("");
@@ -269,23 +275,24 @@ public:
             live_model_ = m;
             observed_ = -1;
         }
-        if (time >= observed_ && time - observed_ < .009999) return;
+        if (time >= observed_ && time - observed_ < capture_period_ - 1e-9) return;
         std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
         if (!lock) return;
         observed_ = time;
         for (size_t k = 0; k < sources_.size(); ++k) {
             auto &s = sources_[k];
-            if (s.id < 0) s.id = mj_name2id(m, mjOBJ_BODY, s.body.c_str());
-            if (s.id < 0) throw std::runtime_error("unknown simulated observation body: " + s.body);
+            if (s.id < 0) s.id = mj_name2id(m, s.site ? mjOBJ_SITE : mjOBJ_BODY, s.anchor.c_str());
+            if (s.id < 0) throw std::runtime_error("unknown simulated observation anchor: " + s.anchor);
             auto &p = samples_[k];
             p.time = time;
             if (s.grid) {
-                std::copy_n(d->xpos + 3 * s.id, 3, p.position.begin());
-                const auto *r = d->xmat + 9 * s.id;
-                p.yaw = std::atan2(r[3], r[0]);
+                std::copy_n((s.site ? d->site_xpos : d->xpos) + 3 * s.id, 3, p.position.begin());
+                const auto *r = (s.site ? d->site_xmat : d->xmat) + 9 * s.id;
+                // Heading is the twist around world Z, independent of pitch and roll.
+                p.yaw = std::atan2(r[3] - r[1], r[0] + r[4]);
             } else {
                 mjtNum twist[6];
-                mj_objectVelocity(m, d, mjOBJ_XBODY, s.id, twist, 1);
+                mj_objectVelocity(m, d, s.site ? mjOBJ_SITE : mjOBJ_XBODY, s.id, twist, 1);
                 std::copy_n(twist + 3, 3, p.velocity.begin());
             }
         }
@@ -317,7 +324,7 @@ private:
     std::mutex mutex_;
     std::condition_variable changed_;
     bool stop_ = false, dirty_ = false;
-    double observed_ = -1;
+    double observed_ = -1, capture_period_ = 1;
     std::thread worker_;
 };
 SimTerrain::SimTerrain(const robot_base::YamlFile &yaml) : impl_(std::make_unique<Impl>(yaml)) {}

@@ -2,7 +2,7 @@
  * Copyright (C) 2026 SpacemiT (Hangzhou) Technology Co. Ltd.
  * SPDX-License-Identifier: Apache-2.0
  * @file body_velocity.h
- * @brief XYZ linear velocity of the named body origin, expressed in its local axes.
+ * @brief XYZ linear velocity at the named frame's origin, expressed in its local axes.
  */
 #ifndef BODY_VELOCITY_H
 #define BODY_VELOCITY_H

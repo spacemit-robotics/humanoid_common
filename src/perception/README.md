@@ -14,11 +14,11 @@
 | --- | --- |
 | `depth` | 以米为单位的深度，可在策略下配置 `depth.steps`，按列出的顺序处理 |
 | `height_map` | 按行排列的网格高度（米）；数据源定义 `frame_id/rows/cols/resolution_m/origin_x_m/origin_y_m`。含未知格的帧默认拒收；模型有约定时可用 `height_map.unknown_fill_m` 指定填充值 |
-| `body_linear_velocity` | `frame_id` 对应刚体原点的三维线速度，以刚体自身 XYZ 坐标轴表达，单位 m/s |
+| `body_linear_velocity` | `frame_id` 原点的三维线速度，以该坐标系的 XYZ 轴表达，单位 m/s |
 | `rgb` | 数据源指定 `name/width/height`。默认按像素排列 R、G、B，数值为 0–255；模型需要时用 `rgb.layout: chw` 改为按通道排列，用 `rgb.scale` 逐值缩放 |
 
 需要第二路观测时，用 `perception_input.additional_streams: {观测名: 数据源}` 绑定独立端点。各路按同一机器人时间取帧，任一路超时都参与策略的断流保护。
-MuJoCo 用 `simulation.mujoco.height_maps` 和 `body_velocities` 列出仿真数据源。高程是相对指定刚体的竖直高度，网格随其航向旋转；只采样静态可碰撞地形，不包含机器人。
+MuJoCo 用 `simulation.mujoco.height_maps` 和 `body_velocities` 列出仿真数据源。每路用 `sim_body` 选刚体原点，或用 `sim_site` 选模型上的测量点。高程相对该点计算，网格只随航向旋转；只采样静态可碰撞地形，不包含机器人。
 
 深度处理支持以下步骤；直接使用原始深度时配置 `steps: []`。
 

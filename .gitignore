@@ -5,6 +5,8 @@ install/
 *.a
 *.so
 *.dylib
+__pycache__/
+*.pyc
 
 # --- IDE 与系统 ---
 .vscode/

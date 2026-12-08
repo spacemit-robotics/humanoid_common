@@ -110,6 +110,9 @@ const motion_planner::PlannerTypeRegistration kCodeDrivenActionPlannerTypeRegist
         motion_planner::Category::REALTIME,
         motion_planner::Kind::BEHAVIOR_TREE,
         [](const motion_planner::PlannerContext &context) -> std::unique_ptr<motion_planner::Planner> {
+            const auto yaml = robot_base::YamlFile::Load(context.yaml_path);
+            if (yaml.Contains(context.config_base + ".gait_library"))
+                return motion_planner::CreateGaitPlanner(context);
             return std::make_unique<CodeDrivenMotionPlanner>(context);
         },
     });

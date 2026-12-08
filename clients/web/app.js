@@ -238,18 +238,21 @@ function controlOwnerLabel(owner, owns) {
 }
 // Only WebRTC negotiation goes through HTTP. The receive-only video track is independent of teleop.
 let previewSession = null;
-function updatePreview(active) {
-  if (!!previewSession === !!active) return;
+function updatePreview(stream) {
+  if ((previewSession?.stream || "") === (stream || "")) return;
   const panel = $("camera-preview"), video = $("camera-frame"), note = $("camera-note");
-  panel.hidden = !active;
-  if (!active) {
-    previewSession.abort(); previewSession = null;
-    video.srcObject = null; video.hidden = true;
-    return;
-  }
+  previewSession?.abort(); previewSession = null;
+  panel.hidden = !stream;
+  video.srcObject = null; video.hidden = true;
+  if (!stream) return;
+  const terrain = stream !== "preview";
+  $("camera-title").textContent = terrain ? "地形高程图" : "相机预览";
+  $("camera-legend").textContent = terrain ? "当前运控的局部高程图，空格表示未知。" :
+    "左：彩色　右：深度（近暖远冷，黑色为无效深度）";
   const session = new AbortController(), ticket = previewTicket;
+  session.stream = stream;
   previewSession = session;
-  const headers = {Authorization:'Bearer ' + ticket, 'Content-Type':'application/sdp'};
+  const headers = {Authorization:'Bearer ' + ticket, 'Content-Type':'application/sdp', 'X-Preview-Stream':stream};
   session.signal.addEventListener('abort', () => {
     fetch('/api/v1/camera', {method:'DELETE', headers, keepalive:true}).catch(() => {});
   }, {once:true});
@@ -262,15 +265,17 @@ function updatePreview(active) {
       session.signal.removeEventListener('abort', close);
       pc?.close(); video.srcObject = null; video.hidden = true;
       if (!session.signal.aborted) {
-        note.textContent = "相机画面暂不可用，正在重连"; setTimeout(connectVideo, 1200);
+        note.textContent = "画面暂不可用，正在重连"; setTimeout(connectVideo, 1200);
       }
     };
     session.signal.addEventListener('abort', close, {once:true});
     try {
-      note.textContent = "正在连接相机";
+      note.textContent = "正在连接图传";
       pc = new RTCPeerConnection({iceServers:[]});
       pc.addTransceiver('video', {direction:'recvonly'});
-      pc.ontrack = e => { video.srcObject = new MediaStream([e.track]); video.play().catch(close); };
+      pc.ontrack = e => {
+        if (!done) { video.srcObject = new MediaStream([e.track]); video.play().catch(close); }
+      };
       pc.onconnectionstatechange = () => {
         if (['failed','disconnected'].includes(pc.connectionState)) close();
       };
@@ -316,9 +321,11 @@ function render() {
   const online = authenticated && status?.online && fresh;
   const admin = authenticated && (status?.admin || !catalog?.admin_required);
   const owns = online && admin && status.owns_control;
+  const heightIndex = catalog?.height_preview_policies?.indexOf(status?.policy) ?? -1;
   updatePreview(online && admin && previewTicket && !suspended && !document.hidden &&
     document.body.dataset.mode === 'control' && ['real','sim'].includes(status.environment) && status.state === 'RL' &&
-    !status.fault?.latched && catalog?.preview_policy && status.policy === catalog.preview_policy);
+    !status.fault?.latched && (heightIndex >= 0 ? 'height'+heightIndex :
+      (catalog?.preview_policy && status.policy === catalog.preview_policy ? 'preview' : '')));
   const fault = status?.fault;
   const busy = status?.request.phase === "accepted";
   const environment = {sim:"仿真", real:"实机"}[status?.environment];

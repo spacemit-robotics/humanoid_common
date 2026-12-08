@@ -141,6 +141,18 @@ public:
             {"mapped_joint_velocity", n}, {"applied_action", n}};
         if (!dimensions.emplace(sensor_term_, size_t(dim->second)).second)
             throw std::invalid_argument("perception observation conflicts with a robot state term: " + sensor_term_);
+        for (const auto &[term, stream] : yaml_.Read<std::map<std::string, std::string>>(b + ".additional_streams")
+                .value_or(std::map<std::string, std::string>{})) {
+            const auto binding = b + ".inputs." + term;
+            const auto endpoint = yaml_.Read<std::string>(stream + ".endpoint").value();
+            auto input = std::make_unique<perception::ObservationInput>(cfg_.clock == "sim" ?
+                yaml_.Read<std::string>(stream + ".sim_endpoint").value_or(endpoint) : endpoint,
+                yaml_.Read<double>(stream + ".timeout_s").value_or(cfg_.timeout_s),
+                perception::LoadObservationSpec(yaml_, stream, binding));
+            if (!dimensions.emplace(term, input->Size()).second)
+                throw std::invalid_argument("duplicate perception term: " + term);
+            inputs_.emplace(term, std::move(input));
+        }
         std::set<std::string> used;
         for (const auto &seg : p.obs_segments) {
             for (const auto &term : seg.terms) {
@@ -158,6 +170,8 @@ public:
             if (!seg.mode.empty() && seg.mode != "none") history_ = std::max(history_, seg.length);
         }
         if (!used.count(sensor_term_)) throw std::invalid_argument("observation does not consume: " + sensor_term_);
+        for (const auto &input : inputs_)
+            if (!used.count(input.first)) throw std::invalid_argument("unused perception term: " + input.first);
         const auto seed = yaml_.Read<std::string>(b + ".history_init").value_or("executor");
         if (seed == "executor") history_ = 1;
         else if (seed != "repeat_first") throw std::invalid_argument("unknown history_init: " + seed);
@@ -173,10 +187,18 @@ public:
     }
     std::string EntryError(const robot_base::RobotData &r) const override {
         auto error = receiver_.Error(r.time, cfg_.clock);
+        for (const auto &entry : inputs_) {
+            if (!error.empty()) break;
+            error = entry.second->Error(r.time, cfg_.clock);
+        }
         return error.empty() && behavior_ ? behavior_->EntryError(r) : error;
     }
     std::string PrepareEntry(const robot_base::RobotData &r) override {
         auto error = hold_ ? receiver_.PrimeHeldInput(r.time, cfg_.clock) : receiver_.Error(r.time, cfg_.clock);
+        for (const auto &entry : inputs_) {
+            if (!error.empty()) break;
+            error = hold_ ? entry.second->PrimeHeldInput(r.time, cfg_.clock) : entry.second->Error(r.time, cfg_.clock);
+        }
         return error.empty() && behavior_ ? behavior_->PrepareEntry(r) : error;
     }
     void Reset(const robot_base::RobotData &r) override {
@@ -212,6 +234,12 @@ public:
         last_time_ = r.time;
         if (behavior_) behavior_->PrepareInputs(r, elapsed, p);
         auto sensor = receiver_.Observe(r.time, cfg_.clock, hold_);
+        for (const auto &[term, input] : inputs_) {
+            const auto obs = input->Observe(r.time, cfg_.clock, hold_);
+            p.SetCustomArray(term, obs.stack.data(), obs.stack.size());
+            sensor.frame_age_s = std::max(sensor.frame_age_s, obs.frame_age_s);
+            sensor.history_delay_s = std::max(sensor.history_delay_s, obs.history_delay_s);
+        }
         status_.store({sensor.frame_age_s, sensor.history_delay_s}, std::memory_order_relaxed);
         if (encoder_) {
             encoder_->SetCustomArray("sensor", sensor.stack.data(), sensor.stack.size());
@@ -288,6 +316,7 @@ private:
     Config::PerceptiveConfig cfg_;
     robot_base::YamlFile yaml_;
     perception::ObservationInput receiver_;
+    std::map<std::string, std::unique_ptr<perception::ObservationInput>> inputs_;
     std::unique_ptr<rl_policy::PolicyExecutor> encoder_;
     std::string sensor_term_;
     std::set<std::string> bound_;

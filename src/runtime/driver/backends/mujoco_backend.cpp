@@ -24,6 +24,9 @@
 #include <vector>
 
 #include "driver_backend.h"
+#ifdef HAS_SIM_TERRAIN
+#include "height_map/mujoco_height_map.h"
+#endif
 #ifdef HAS_SIM_DEPTH
 #include "depth/mujoco_depth_publisher.h"
 #include "rgb/mujoco_camera_publisher.h"
@@ -208,12 +211,28 @@ public:
 #ifdef HAS_SIM_DEPTH
         inputs_ = std::make_unique<SceneInputs>(yaml_path);
         simulator_->SetSceneChangedCallback([this](const auto &path) { inputs_->Switch(path); });
-        simulator_->SetObserveCallback([this](const auto &state, const auto &frame) { inputs_->Observe(state, frame); });
 #else
         if (yaml_file.Contains("simulation.mujoco.cameras") || yaml_file.Contains("simulation.mujoco.depth_endpoint") ||
             yaml_file.Read<bool>("perception.depth.publish_sim").value_or(false)) {
             runtime_logging::Log(runtime_logging::Level::kWarning, "Simulation camera output unavailable in this build", false);
         }
+#endif
+#ifdef HAS_SIM_TERRAIN
+        if (yaml_file.Contains("simulation.mujoco.height_maps") || yaml_file.Contains("simulation.mujoco.body_velocities")) {
+            terrain_ = std::make_unique<perception::height_map::SimTerrain>(yaml_file);
+            simulator_->SetOverlayCallback([this](void *view) { terrain_->Draw(view); });
+        }
+#endif
+#if defined(HAS_SIM_DEPTH) || defined(HAS_SIM_TERRAIN)
+        // The simulator has one observer. Terrain follows the live model while cameras rebind asynchronously.
+        simulator_->SetObserveCallback([this](const auto &state, const auto &frame) {
+#ifdef HAS_SIM_TERRAIN
+            if (terrain_) terrain_->Observe(state.time, frame.model, frame.data);
+#endif
+#ifdef HAS_SIM_DEPTH
+            inputs_->Observe(state, frame);
+#endif
+        });
 #endif
     }
 
@@ -285,9 +304,13 @@ public:
     }
 
 private:
+#ifdef HAS_SIM_TERRAIN
+    std::unique_ptr<perception::height_map::SimTerrain> terrain_;
+#endif
 #ifdef HAS_SIM_DEPTH
     std::unique_ptr<SceneInputs> inputs_;
 #endif
+    // Destroy the simulator and its render callbacks before their publishers.
     std::unique_ptr<mujoco_sim::Simulator> simulator_;
 };
 

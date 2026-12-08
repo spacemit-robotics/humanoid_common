@@ -5,6 +5,7 @@
  * @brief Bind a typed sensor stream to a time-aligned policy observation.
  */
 #include "observation_input.h"
+#include "body_velocity.h"
 #include "depth/depth_frame.h"
 #include "depth/depth_input.h"
 #include "depth/depth_input_loader.h"
@@ -111,7 +112,12 @@ ObservationSpec LoadObservationSpec(const robot_base::YamlFile &yaml, const std:
     ObservationSpec spec;
     if (type == "depth") spec = Depth(yaml, source, binding);
     else if (type == "height_map") spec = HeightMap(yaml, source, binding);
-    else if (type == "rgb") spec = Rgb(yaml, source, binding);
+    else if (type == "body_linear_velocity") {
+        const auto frame = Required<std::string>(yaml, source + ".frame_id");
+        spec = {3, 4100 + 3 * sizeof(float), [frame](const void *data, size_t size) {
+            return DecodeBodyVelocity(data, size, frame);
+        }};
+    } else if (type == "rgb") spec = Rgb(yaml, source, binding);
     else throw std::invalid_argument("unknown perception stream type: " + type);
     const int frames = Optional<int>(yaml, binding + ".frames", 1);
     spec.window = {static_cast<size_t>(frames), Optional<double>(yaml, binding + ".spacing_s", 0.)};

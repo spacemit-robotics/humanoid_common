@@ -49,6 +49,7 @@ public:
     MujocoCameraPublisher &operator=(const MujocoCameraPublisher &) = delete;
 
     /** @param model, data 当前物理步的 mjModel / mjData，只在调用期间读取 */
+    void Prepare(const void *model);
     void Observe(double time, const void *model, const void *data);
 
 private:

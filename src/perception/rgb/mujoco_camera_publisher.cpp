@@ -150,6 +150,16 @@ public:
         if (model_) mj_deleteModel(model_);
     }
 
+    void Prepare(const mjModel *model) {
+        if (model_) return;
+        model_ = mj_copyModel(nullptr, model);
+        data_ = model_ ? mj_makeData(model_) : nullptr;
+        if (!data_) throw std::runtime_error("cannot allocate the RGB rendering model");
+        qpos_.resize(static_cast<std::size_t>(model_->nq));
+        mocap_pos_.resize(static_cast<std::size_t>(model_->nmocap) * 3);
+        mocap_quat_.resize(static_cast<std::size_t>(model_->nmocap) * 4);
+    }
+
     void Observe(double time, const mjModel *model, const mjData *data) {
         if (failed_.load(std::memory_order_acquire)) return;
         std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
@@ -162,18 +172,13 @@ public:
         observed_time_ = time;
         if (!subscribed_ || pending_ || time + 1.0e-9 < next_due_) return;
         if (!model_) {
-            // Private copy for the rendering thread; the simulator's model is not touched.
-            model_ = mj_copyModel(nullptr, model);
-            data_ = model_ ? mj_makeData(model_) : nullptr;
-            if (!data_) {
+            try {
+                Prepare(model);
+            } catch (const std::exception &e) {
                 failed_.store(true, std::memory_order_release);
-                runtime_logging::Log(runtime_logging::Level::kError,
-                    "[sim_camera] " + config_.name + ": cannot allocate the rendering model", false);
+                runtime_logging::Log(runtime_logging::Level::kError, e.what(), false);
                 return;
             }
-            qpos_.resize(static_cast<std::size_t>(model_->nq));
-            mocap_pos_.resize(static_cast<std::size_t>(model_->nmocap) * 3);
-            mocap_quat_.resize(static_cast<std::size_t>(model_->nmocap) * 4);
         }
         std::copy(data->qpos, data->qpos + model_->nq, qpos_.begin());
         std::copy(data->mocap_pos, data->mocap_pos + mocap_pos_.size(), mocap_pos_.begin());
@@ -329,6 +334,10 @@ MujocoCameraPublisher::MujocoCameraPublisher(SimCameraConfig config)
     : impl_(std::make_unique<Impl>(std::move(config))) {}
 
 MujocoCameraPublisher::~MujocoCameraPublisher() = default;
+
+void MujocoCameraPublisher::Prepare(const void *model) {
+    impl_->Prepare(static_cast<const mjModel *>(model));
+}
 
 void MujocoCameraPublisher::Observe(double time, const void *model, const void *data) {
     impl_->Observe(time, static_cast<const mjModel *>(model), static_cast<const mjData *>(data));

@@ -137,7 +137,7 @@ public:
  * @brief 工厂函数：根据 YAML 配置创建传输实例
  *
  * 读取 YAML 中 transport.type 字段，创建对应的传输实现。
- * 支持的类型：udp、shm、dds（未来）
+ * 支持的类型：udp、shm、dds
  *
  * @param yaml_path 配置文件路径
  * @return 传输实例（智能指针）

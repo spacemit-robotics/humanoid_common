@@ -165,11 +165,12 @@ target_compile_definitions(robot_base PRIVATE
 )
 
 # ============================================================================
-# 库：transport_executor（含 udp/shm 实现）
+# 库：transport_executor（含 udp/shm 实现）、transport_dds（运行时加载的 dds 实现）
 # ============================================================================
 
 add_library(transport_executor SHARED
     src/transport/transport_executor/transport_executor.cpp
+    src/transport/transport_executor/transport_packet_impl.cpp
     src/transport/transport_executor/transport_udp_impl.cpp
     src/transport/transport_executor/transport_shm_impl.cpp
     src/transport/udp/udp_transport.cpp
@@ -192,6 +193,69 @@ target_link_libraries(transport_executor
     PUBLIC  robot_base
     PRIVATE rt  # shm_open / mmap
 )
+
+# K3 ships both backends; on development hosts use installed backends without
+# making an unrelated SHM/UDP build depend on a ROS installation.
+set(_dds_default AUTO)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "riscv")
+    set(_dds_default ON)
+endif()
+foreach(_backend IN ITEMS CycloneDDS FastDDS)
+    string(TOUPPER "${_backend}" _upper)
+    set(_flag HUMANOID_ENABLE_${_upper})
+    set(${_flag} "${_dds_default}" CACHE STRING "Build ${_backend}: AUTO, ON or OFF")
+    set_property(CACHE ${_flag} PROPERTY STRINGS AUTO ON OFF)
+    set(_dds_status_${_backend} "disabled")
+    if(${_flag} STREQUAL "AUTO")
+        set(_dds_status_${_backend} "not found (AUTO)")
+        list(APPEND _dds_optional ${_backend})
+    elseif(${_flag})
+        list(APPEND _dds_required ${_backend})
+    endif()
+endforeach()
+if(_dds_required)
+    find_package(DdsPrebuilt REQUIRED COMPONENTS ${_dds_required} OPTIONAL_COMPONENTS ${_dds_optional})
+elseif(_dds_optional)
+    find_package(DdsPrebuilt QUIET OPTIONAL_COMPONENTS ${_dds_optional})
+endif()
+if(DdsPrebuilt_FOUND)
+    set(DDS_TRANSPORT_SOURCES src/transport/dds/dds_transport.cpp)
+    set(DDS_TRANSPORT_DEFINITIONS)
+    set(DDS_TRANSPORT_LIBRARIES)
+    if(DdsPrebuilt_CycloneDDS_FOUND)
+        set(_dds_status_CycloneDDS "enabled")
+        list(APPEND DDS_TRANSPORT_SOURCES src/transport/dds/cyclonedds_transport.cpp)
+        list(APPEND DDS_TRANSPORT_DEFINITIONS HAS_CYCLONEDDS)
+        list(APPEND DDS_TRANSPORT_LIBRARIES ${DdsPrebuilt_CycloneDDS_TARGET})
+    endif()
+    if(DdsPrebuilt_FastDDS_FOUND)
+        set(_dds_status_FastDDS "enabled")
+        list(APPEND DDS_TRANSPORT_SOURCES src/transport/dds/fastdds_transport.cpp)
+        list(APPEND DDS_TRANSPORT_DEFINITIONS HAS_FASTDDS)
+        list(APPEND DDS_TRANSPORT_LIBRARIES ${DdsPrebuilt_FastDDS_TARGET})
+    endif()
+    # transport.type 为 dds 时由 transport_executor 加载，其他类型不加载 DDS 库。
+    add_library(transport_dds MODULE
+        src/transport/transport_executor/transport_dds_impl.cpp ${DDS_TRANSPORT_SOURCES})
+    target_include_directories(transport_dds PRIVATE
+        src/transport/transport_executor src/transport/dds)
+    target_compile_definitions(transport_dds PRIVATE ${DDS_TRANSPORT_DEFINITIONS})
+    target_link_libraries(transport_dds PRIVATE transport_executor ${DDS_TRANSPORT_LIBRARIES})
+    target_compile_definitions(transport_executor PRIVATE HAS_DDS)
+    target_link_libraries(transport_executor PRIVATE ${CMAKE_DL_LIBS})
+
+    # DDS 库放在单独目录，避免经 LD_LIBRARY_PATH 覆盖 ROS 2 自带的同名库。
+    # DT_RPATH 优先于 LD_LIBRARY_PATH；自身没有 RUNPATH 的 DDS 库也用它查找依赖。
+    set_target_properties(transport_dds PROPERTIES INSTALL_RPATH_USE_LINK_PATH ON)
+    target_link_options(transport_dds PRIVATE "-Wl,--disable-new-dtags")
+    install(TARGETS transport_dds LIBRARY DESTINATION lib)
+    if(DdsPrebuilt_RUNTIME_LIBRARIES)
+        set_target_properties(transport_dds PROPERTIES
+            INSTALL_RPATH "\$ORIGIN/humanoid_dds;\$ORIGIN" INSTALL_RPATH_USE_LINK_PATH OFF)
+        install(FILES ${DdsPrebuilt_RUNTIME_LIBRARIES} DESTINATION lib/humanoid_dds)
+    endif()
+endif()
+message(STATUS "DDS backends: CycloneDDS=${_dds_status_CycloneDDS}, FastDDS=${_dds_status_FastDDS}")
 
 # ============================================================================
 # 库：behavior_manager（依赖 rl，可选）
@@ -511,6 +575,23 @@ target_include_directories(test_transport_executor PRIVATE
 )
 target_link_libraries(test_transport_executor PRIVATE transport_executor robot_base)
 install(TARGETS test_transport_executor RUNTIME DESTINATION bin)
+
+if(TARGET transport_dds)
+    add_executable(test_dds_transport
+        example/transport_executor/test_dds_transport.cpp ${DDS_TRANSPORT_SOURCES})
+    target_include_directories(test_dds_transport PRIVATE src/transport/dds)
+    target_compile_definitions(test_dds_transport PRIVATE ${DDS_TRANSPORT_DEFINITIONS})
+    target_compile_options(test_dds_transport PRIVATE -UNDEBUG)
+    target_link_libraries(test_dds_transport PRIVATE ${DDS_TRANSPORT_LIBRARIES} Threads::Threads)
+    target_link_options(test_dds_transport PRIVATE "-Wl,--disable-new-dtags")
+    add_test(NAME dds_transport COMMAND test_dds_transport)
+    set_tests_properties(dds_transport PROPERTIES TIMEOUT 60)
+    # Also cross the public factory/plugin boundary with no vendor or prefix override.
+    add_dependencies(test_transport_executor transport_dds)
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/test_dds_executor.yaml"
+        CONTENT "robot_base:\n  name: sdk_dds_test\n  num_dof: 6\ntransport:\n  type: dds\n")
+    add_test(NAME dds_executor COMMAND test_transport_executor "${CMAKE_CURRENT_BINARY_DIR}/test_dds_executor.yaml")
+endif()
 
 set(DRIVER_RUNTIME_EXAMPLE_CONFIG
     ${CMAKE_CURRENT_SOURCE_DIR}/example/driver_runtime/config_example.yaml)

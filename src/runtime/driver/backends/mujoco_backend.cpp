@@ -102,33 +102,29 @@ public:
         }
         for (const auto &[address, config] : bindings)
             depths_.push_back(std::make_unique<perception::MujocoDepthPublisher>(address, config));
-        prepare_depth_ = !depths_.empty();
         for (auto &camera : perception::LoadSimCameras(yaml_file))
             colors_.push_back(std::make_unique<perception::MujocoCameraPublisher>(std::move(camera)));
+        prepared_ = !HasCameras();
     }
     bool HasCameras() const { return !depths_.empty() || !colors_.empty(); }
+    // Copying a large scene holds the physics thread for a good part of the driver state
+    // timeout, so every camera gets its model here and none at its first subscription.
     void Prepare(const void *model) {
-        if (prepare_depth_) {
-            for (const auto &depth : depths_) depth->Prepare(model);
-            prepare_depth_ = false;
-        }
+        if (prepared_) return;
+        for (const auto &depth : depths_) depth->Prepare(model);
         for (const auto &color : colors_) color->Prepare(model);
+        prepared_ = true;
     }
-    bool WaitForInitialDepth() const {
-        return prepare_depth_;
-    }
+    bool Prepared() const { return prepared_; }
     void Observe(const mujoco_sim::SimState &state, const mujoco_sim::ObserveFrame &frame) {
-        if (prepare_depth_) {
-            for (const auto &depth : depths_) depth->Prepare(frame.model);
-            prepare_depth_ = false;
-        }
+        Prepare(frame.model);
         for (const auto &depth : depths_) depth->Observe(state.time, frame.data);
         for (const auto &color : colors_) color->Observe(state.time, frame.model, frame.data);
         task_.Observe(state.time, frame.model, frame.data);
     }
 private:
     std::vector<std::unique_ptr<perception::MujocoDepthPublisher>> depths_;
-    bool prepare_depth_ = false;
+    bool prepared_ = false;
     std::vector<std::unique_ptr<perception::MujocoCameraPublisher>> colors_;
     perception::MujocoSceneTask task_;  // Idle unless the scene model declares a task.
 };
@@ -137,7 +133,7 @@ class SceneInputs {
 public:
     explicit SceneInputs(std::string yaml)
         : yaml_(std::move(yaml)), active_(std::make_unique<SceneSensors>(yaml_)),
-            initial_depth_(active_->WaitForInitialDepth()), worker_([this] { Work(); }) {}
+            preparing_(!active_->Prepared()), worker_([this] { Work(); }) {}
     ~SceneInputs() {
         { std::lock_guard<std::mutex> lock(mutex_); stop_ = true; }
         wake_.notify_one();
@@ -149,12 +145,12 @@ public:
         next_ = path;
         wake_.notify_one();
     }
-    bool WaitingForInitialDepth() const { return initial_depth_; }
+    bool Preparing() const { return preparing_; }
     void Observe(const mujoco_sim::SimState &state, const mujoco_sim::ObserveFrame &frame) {
         std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
         if (!lock || active_generation_ != generation_ || !active_) return;
         active_->Observe(state, frame);
-        initial_depth_ = false;
+        preparing_ = false;
     }
 private:
     void Work() {
@@ -194,7 +190,7 @@ private:
     }
     std::string yaml_;
     std::unique_ptr<SceneSensors> active_;
-    bool initial_depth_, stop_ = false;
+    bool preparing_, stop_ = false;
     std::uint64_t generation_ = 0, active_generation_ = 0;
     std::string next_;
     std::mutex mutex_;
@@ -305,7 +301,7 @@ public:
 #ifdef HAS_SIM_DEPTH
                 // Both callbacks run on the physics thread. The first observation supplies
                 // the live model; finish camera allocation before starting the state stream.
-                if (inputs_->WaitingForInitialDepth()) return std::nullopt;
+                if (inputs_->Preparing()) return std::nullopt;
 #endif
                 robot_base::RobotData state;
                 state.num_dof = sim_state.num_dof;

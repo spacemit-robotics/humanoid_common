@@ -244,8 +244,15 @@ public:
             yaml_file.Read<std::vector<double>>("robot_base.kp").value_or(std::vector<double>{});
         const auto kd =
             yaml_file.Read<std::vector<double>>("robot_base.kd").value_or(std::vector<double>{});
+        // The scene's actuators carry the names listed in robot_base.auxiliary_joints.
+        const auto auxiliary_joints = robot_base::AuxiliaryJoints::FromYaml(yaml_file);
+        mujoco_sim::AuxiliaryActuators auxiliary;
+        auxiliary.names = auxiliary_joints.names;
+        auxiliary.default_pos = auxiliary_joints.default_pos;
+        auxiliary.kp = auxiliary_joints.kp;
+        auxiliary.kd = auxiliary_joints.kd;
         simulator_ = std::make_unique<mujoco_sim::Simulator>(yaml_path, robot_name, num_dof,
-            scene_path, default_joint_pos, kp, kd, !seated);
+            scene_path, default_joint_pos, kp, kd, !seated, auxiliary);
         // The local simulation launcher owns the other runtimes and starts a fresh session.
         if (const char *request = std::getenv("HUMANOID_SIM_RESTART_FILE"); request && *request) {
             simulator_->SetRestartCallback([path = std::string(request)](const std::string &scene) {
@@ -301,6 +308,9 @@ public:
                 state.num_dof = sim_state.num_dof;
                 state.joint_pos = sim_state.joint_pos;
                 state.joint_vel = sim_state.joint_vel;
+                // Empty when the scene model has no auxiliary actuators.
+                state.aux_joint_pos = sim_state.aux_joint_pos;
+                state.aux_joint_vel = sim_state.aux_joint_vel;
                 state.has_joint_feedback = true;
                 state.base_pos = sim_state.base_pos;
                 // SimState leaves its quaternion zero when the model has no floating base.
@@ -355,6 +365,13 @@ public:
                 control.target_vel = command->target_vel;
                 control.kp = command->kp;
                 control.kd = command->kd;
+                if (!command->aux_target_pos.empty() && !sim_state.aux_joint_pos.empty()) {
+                    if (command->aux_target_pos.size() != sim_state.aux_joint_pos.size()) {
+                        throw std::runtime_error(
+                            "auxiliary target count does not match robot_base.auxiliary_joints");
+                    }
+                    control.aux_target_pos = command->aux_target_pos;
+                }
                 return control;
             },
             should_continue);

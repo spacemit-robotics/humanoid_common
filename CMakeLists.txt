@@ -58,6 +58,15 @@ if(HUMANOID_ENABLE_PERCEPTION)
     endif()
     install(TARGETS humanoid_depth LIBRARY DESTINATION lib)
     install(FILES src/perception/rgb/camera_stream.h DESTINATION include/perception/rgb)
+
+    # 机器人状态和动作段的消息格式与收发通道，control 和大脑进程共用。
+    add_library(humanoid_brain_link SHARED
+        src/brain_link/brain_link.cpp
+        src/brain_link/zmq_channel.cpp)
+    target_include_directories(humanoid_brain_link PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/brain_link>)
+    target_link_libraries(humanoid_brain_link PRIVATE nlohmann_json::nlohmann_json PkgConfig::ZMQ)
+    install(TARGETS humanoid_brain_link LIBRARY DESTINATION lib)
 endif()
 
 
@@ -651,6 +660,20 @@ if(BUILD_TESTS)
         target_link_libraries(test_sim_depth PRIVATE perception_input)
         target_compile_options(test_sim_depth PRIVATE -UNDEBUG)
         add_test(NAME sim_depth COMMAND test_sim_depth)
+        add_executable(test_brain_link example/runtime/test_brain_link.cpp)
+        target_link_libraries(test_brain_link PRIVATE humanoid_brain_link humanoid_depth)
+        target_compile_options(test_brain_link PRIVATE -UNDEBUG)
+        add_test(NAME brain_link COMMAND test_brain_link)
+        if(BUILD_MUJOCO_BACKEND AND _x86)
+            add_executable(test_sim_camera example/runtime/test_sim_camera.cpp
+                src/perception/rgb/mujoco_camera_publisher.cpp)
+            target_include_directories(test_sim_camera PRIVATE ${MUJOCO_INCLUDE_DIR})
+            target_link_libraries(test_sim_camera PRIVATE
+                humanoid_depth robot_base PkgConfig::EGL PkgConfig::ZMQ ${MUJOCO_LIB})
+            target_compile_options(test_sim_camera PRIVATE -UNDEBUG)
+            add_test(NAME sim_camera COMMAND test_sim_camera)
+            set_tests_properties(sim_camera PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+        endif()
         add_executable(test_clock_anchor_server example/runtime/test_clock_anchor_server.cpp
             src/perception/clock_anchor_server.cpp)
         target_include_directories(test_clock_anchor_server PRIVATE src/perception)

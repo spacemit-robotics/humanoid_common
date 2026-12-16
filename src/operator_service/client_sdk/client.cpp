@@ -397,10 +397,6 @@ Reply Client::LatestVelocityReply() const {
 Reply Client::SetTeleopPreset(const std::string &preset) {
     return DecodeReply(impl_->Call("preset", {{"name", preset}}));
 }
-Reply Client::Stop() {
-    impl_->ResetVelocityReplies();
-    return DecodeReply(impl_->Call("stop"));
-}
 Reply Client::StartInteraction(const std::string &s) {
     return DecodeReply(impl_->Call("interaction", {{"action", s}}));
 }

@@ -173,7 +173,8 @@ void Run(operator_service::Client *client) {
             reply(client->ReleaseControl(), "释放控制权");
         } else if (key == ' ') {
             clear(true);
-            view.last_action = "目标速度归零，减速停车";
+            view.last_action = !s.owns_control ? "请先按 L 申请控制权" :
+                s.state == "RL" ? "目标速度归零，减速停车" : "当前不在 RL 状态";
         } else if (key == 'x') reply(client->AcknowledgeFault(), "确认故障");
         else if (key == 'c') {
             // One key frees the reference from whichever holds it: a planner or a catalog action.

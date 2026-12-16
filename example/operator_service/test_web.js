@@ -144,18 +144,21 @@ async function tick() {
 }
 async function main() {
     run("status.online = false; status.owns_control = false; status.state = 'POWER_OFF'; render();");
-    assert.equal(element('state-POWER_OFF').disabled, false, 'Stale POWER_OFF label must not block an explicit request');
-    for (const state of ['DAMP', 'HOME', 'ZERO', 'RL']) assert.equal(element('state-' + state).disabled, true);
-    element('state-POWER_OFF').onclick();
-    await Promise.resolve(); await Promise.resolve();
-    assert(captured.some(r => r.op === 'state' && r.args.state === 'POWER_OFF'));
+    for (const state of ['POWER_OFF', 'DAMP', 'HOME', 'ZERO', 'RL']) assert.equal(element('state-' + state).disabled, true);
     run("authenticated = false; render();");
     assert.equal(element('state-POWER_OFF').disabled, true, 'Authentication is still required');
     render(catalog);
     run("catalog.admin_required = true; status.admin = false; render();");
     assert.equal(element('state-POWER_OFF').disabled, true, 'Administrator access is still required');
-    run("status.admin = true; status.online = false; render();");
-    assert.equal(element('state-POWER_OFF').disabled, false, 'An administrator can power off with stale status');
+    run("status.admin = true; status.owns_control = false; render();");
+    for (const state of ['POWER_OFF', 'DAMP']) assert.equal(element('state-' + state).disabled, true);
+    const beforeSpace = captured.length;
+    events.get("keydown")({code: "Space", key: " ", target: {tagName: "BODY"}, preventDefault() {}});
+    assert.equal(captured.length, beforeSpace);
+    run("status.owns_control = true; status.request.phase = 'accepted'; render();");
+    for (const state of ['POWER_OFF', 'DAMP']) assert.equal(element('state-' + state).disabled, false);
+    run("status.online = false; render();");
+    assert.equal(element('state-POWER_OFF').disabled, true);
     run("delete catalog.admin_required;");
     render(catalog);
     close(Number(element("speed-vx").value), 0.6);
@@ -213,7 +216,9 @@ async function main() {
     element("direction-w").onpointerdown(pointer(5, 73, 23));
     await tick();
     events.get("keydown")({code: "Space", key: " ", target: {tagName: "BODY"}, preventDefault() {}});
-    assert.equal(captured.at(-1).op, "stop");
+    assert.equal(captured.at(-1).op, "teleop");
+    for (const axis of ["vx", "vy", "wz"]) close(captured.at(-1).args[axis], 0);
+    assert(run("status.owns_control"));
     close(run("motion.value.vx"), 0);
     assert.equal(run("pointers.size"), 0);
     render({...catalog, policies: [stand, {...walk, client_smoothing: false}]});
@@ -247,6 +252,6 @@ async function main() {
     for (let i = 0; i < 22; ++i) await tick();
     close(run("motion.value.vx"), 0.6);
     assert.equal(run("pointers.size"), 1, "missing velocity replies must not cancel current input");
-    console.log("Web input regressions passed: presets, normalized axes, multitouch, stop, delayed refresh and replies");
+    console.log("Web input regressions passed: ownership, presets, normalized axes, multitouch, neutral input and replies");
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

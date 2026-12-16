@@ -173,7 +173,7 @@ std::vector<ToolSpec> OperatorTools::List() {
     ToolSpec stop;
     stop.name = kStopAction;
     stop.description =
-        "立即停止机器人当前的动作和速度。用户说“停”“停下”“别动了”时调用。手机或终端正在控制时也会让它停下。";
+        "取消本工具发起的交互动作，不能停止其他客户端的动作或行走。";
     return {perform, stop};
 }
 
@@ -255,11 +255,11 @@ ToolResult OperatorTools::PerformAction(const std::string& key) {
 
 ToolResult OperatorTools::StopAction() {
     std::string error;
-    if (!EnsureConnected(&error)) return Error(error + "请用手机或终端停止机器人。");
-    const auto reply = client_.Stop();
-    StopLease(false);  // stop 已经撤销了控制权
-    if (!reply.ok) return Error("停止失败：" + reply.message + "。请用手机或终端停止机器人。");
-    return {false, "已停止：动作已取消，速度已清零。"};
+    if (!EnsureConnected(&error)) return Error(error);
+    const auto reply = client_.CancelInteraction();
+    if (reply.code == "not_owner") return Error("只能取消本工具发起的动作。");
+    if (!reply.ok) return Error("取消动作失败：" + reply.message);
+    return {false, "已请求取消动作。"};
 }
 
 void OperatorTools::StartLease() {
@@ -281,8 +281,7 @@ void OperatorTools::StopLease(bool release) {
     if (release && connected_) client_.ReleaseControl();
 }
 
-// 续租直到动作做完（请求已结束且不在播放），然后释放控制权。被别人 stop、DAMP 或断线时
-// renew 会失败，直接退出：此时控制权已经不在我们手里。
+// 动作完成或取消收回后释放控制权。续租失败时直接退出。
 void OperatorTools::LeaseLoop() {
     const auto started = Clock::now();
     const auto grace = std::chrono::milliseconds(500);  // 刚发出请求时状态推送可能还没跟上

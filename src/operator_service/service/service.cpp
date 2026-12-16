@@ -421,7 +421,8 @@ bool Service::Authenticated(uint64_t session) const {
     return it != sessions_.end() && it->second.authenticated;
 }
 void Service::Disconnect(uint64_t session) {
-    if (owner_ == session) ClearInput("operator disconnected");
+    if (!session) return;  // Plain HTTP connections have no operator session.
+    if (owner_ == session) ReleaseControl("operator disconnected");
     if (login_session_ == session) login_session_ = 0;
     sessions_.erase(session);
 }
@@ -519,8 +520,8 @@ void Service::AdvanceVelocity(double now) {
         command_.wz = target_velocity_.wz;
     }
 }
-bool Service::SelectPreset(uint64_t session, const std::string &preset) {
-    if (owner_ != session || !Online() || (preset != "slow" && preset != "fast")) return false;
+bool Service::SelectPreset(const std::string &preset) {
+    if (preset != "slow" && preset != "fast") return false;
     const auto *policy = CommandPolicy();
     const auto selected = policy && !policy->HasSpeedModes() ? "slow" : preset;
     if (teleop_preset_ != selected) {
@@ -549,15 +550,18 @@ std::optional<std::string> Service::TakeBoothNarration(const std::string &ticket
     booth_ticket_.clear();
     return booth_text_;
 }
+void Service::ReleaseControl(const std::string &reason) {
+    runtime_logging::Log(runtime_logging::Level::kInfo, "operator control released: " + reason);
+    owner_ = 0;
+    lease_until_ = 0;
+    ClearInput(reason, false);
+}
 void Service::ClearInput(const std::string &reason, bool immediate) {
     booth_ticket_.clear();
     booth_text_.clear();
     audio_ticket_.clear();
-    if (owner_) runtime_logging::Log(runtime_logging::Level::kInfo, "operator control released: " + reason);
     CancelPendingPlannerStart();
     if (result_.phase == "accepted") Finish("cancelled", reason);
-    owner_ = 0;
-    lease_until_ = 0;
     command_.motion_rearm_sequence = 0;
     ClearVelocity(immediate);
     reference_until_ = 0;
@@ -588,7 +592,7 @@ void Service::Tick() {
         }
         login_session_ = 0;
     }
-    if (owner_ && (now >= lease_until_ || !Online())) ClearInput("control lease or feedback expired");
+    if (owner_ && (now >= lease_until_ || !Online())) ReleaseControl("control lease or feedback expired");
     AdvanceVelocity(now);
     if (reference_until_ > 0 && now >= reference_until_) {
         command_.key = 0;
@@ -908,19 +912,16 @@ Json Service::Handle(uint64_t session, const Json &request) {
             it->second.feedback_subscribed = enabled;
             return ReplyTo(id, true, "ok", "", {{"enabled", enabled}});
         }
-        if (op == "client_event") {
+        // Older clients selected the speed preset through a client event.
+        const bool legacy_preset = op == "client_event" && args.value("event", "") == "teleop_preset";
+        if (op == "client_event" && !legacy_preset) {
             const auto event = args.value("event", "");
             auto detail = args.value("detail", "");
             const std::vector<std::string> allowed = {"direction_down", "manual_disconnect",
                 "page_hidden", "pagehide", "protocol_error", "ui_error", "script_error",
-                "promise_error", "velocity_rejected", "teleop_preset"};
+                "promise_error", "velocity_rejected"};
             if (std::find(allowed.begin(), allowed.end(), event) == allowed.end() || detail.size() > 1024)
                 return fail("bad_request", "invalid client event");
-            if (event == "teleop_preset") {
-                if (detail != "slow" && detail != "fast") return fail("bad_request", "unknown speed preset");
-                if (owner_ != session || !Online()) return fail("not_owner", "acquire control first");
-                SelectPreset(session, detail);
-            }
             for (char &c : detail)
                 if (static_cast<unsigned char>(c) < 32 || c == 127) c = ' ';
             runtime_logging::Log(runtime_logging::Level::kInfo,
@@ -953,23 +954,15 @@ Json Service::Handle(uint64_t session, const Json &request) {
             return ReplyTo(id, true, "pending", "verifying administrator password");
         }
         if (op == "admin_logout") {
-            if (owner_ == session) ClearInput("administrator signed out");
+            if (owner_ == session) ReleaseControl("administrator signed out");
             if (login_session_ == session) login_session_ = 0;
             it->second.admin = config_.admin_password_hash.empty();
             it->second.login_error.clear();
             return ReplyTo(id, true, "ok", "administrator signed out");
         }
         if (!it->second.admin) return fail("admin_required", "administrator login required");
-        if (op == "stop") {
-            ClearInput("stopped by authenticated client", true);
-            return ReplyTo(id, true, "ok", "velocity cleared; pending requests cancelled");
-        }
-        if (op == "release") {
-            if (owner_ == session) ClearInput("control released");
-            return ReplyTo(id, true, "ok", "released");
-        }
+        if (!Online()) return fail("not_ready", "waiting for fresh control status");
         if (op == "acquire") {
-            if (!Online()) return fail("not_ready", "waiting for fresh control status");
             if (owner_ && owner_ != session) return fail("busy", "another client owns control");
             owner_ = session;
             lease_until_ = Now() + config_.lease_ms / 1000.0;
@@ -977,16 +970,15 @@ Json Service::Handle(uint64_t session, const Json &request) {
                 runtime_logging::Level::kInfo, "operator control acquired: session=" + std::to_string(session));
             return ReplyTo(id, true, "ok", "control acquired");
         }
+        if (owner_ != session) return fail("not_owner", "acquire control first");
+        if (op == "release") {
+            ReleaseControl("control released");
+            return ReplyTo(id, true, "ok", "released");
+        }
         if (op == "renew") {
-            if (owner_ != session) return fail("not_owner", "acquire control first");
             lease_until_ = Now() + config_.lease_ms / 1000.0;
             return ReplyTo(id, true, "ok", "control renewed");
         }
-        const auto target = args.value("state", "");
-        const bool safety_request = op == "state" && (target == "DAMP" || target == "POWER_OFF");
-        if (!Online() && !(op == "state" && target == "POWER_OFF"))
-            return fail("not_ready", "control feedback is unavailable");
-        if (owner_ != session && !safety_request) return fail("not_owner", "acquire control first");
         if (op == "booth_voice_ticket") {
             if (!config_.trajectory_enabled || status_.mode != robot_base::ControlMode::TRAJECTORY ||
                 fault_.active || fault_.latched ||
@@ -1006,17 +998,9 @@ Json Service::Handle(uint64_t session, const Json &request) {
             audio_until_ = Now() + 5;
             return ReplyTo(id, true, "ok", "audio request authorized", {{"ticket", audio_ticket_}});
         }
-        if (safety_request) {
-            const bool was_owner = owner_ == session;
-            ClearInput("safety state requested", true);
-            if (was_owner) {
-                owner_ = session;
-                lease_until_ = Now() + config_.lease_ms / 1000.0;
-            }
-        }
-        if (op == "preset") {
-            const auto preset = args.value("name", "");
-            if (!SelectPreset(session, preset)) return fail("bad_request", "unknown speed preset");
+        if (op == "preset" || legacy_preset) {
+            if (!SelectPreset(args.value(legacy_preset ? "detail" : "name", "")))
+                return fail("bad_request", "unknown speed preset");
             return ReplyTo(id, true, "ok", "speed preset selected");
         }
         if (op == "velocity" || op == "teleop") {
@@ -1056,9 +1040,13 @@ Json Service::Handle(uint64_t session, const Json &request) {
                     {"velocity", Encode(Velocity{command_.vx, command_.vy, command_.wz})}});
         }
         std::string booth_ticket, booth_text;
-        if (result_.phase == "accepted") return fail("busy", "waiting for control to confirm previous request");
-        if (fault_.latched && !safety_request && op != "ack") return fail("fault", "fault is latched");
         using M = robot_base::ControlMode;
+        const auto target = args.value("state", "");
+        const bool priority = op == "state" &&
+            (target == "POWER_OFF" || (target == "DAMP" && status_.mode != M::SAFETY));
+        if (result_.phase == "accepted" && !priority)
+            return fail("busy", "waiting for control to confirm previous request");
+        if (fault_.latched && !priority && op != "ack") return fail("fault", "fault is latched");
         if (op == "state") {
             const auto mode = status_.mode;
             int key = 0;
@@ -1068,6 +1056,7 @@ Json Service::Handle(uint64_t session, const Json &request) {
             if (target == "ZERO" && mode == M::HOME) key = 2;
             const auto active_mode = config_.trajectory_enabled ? "TRAJECTORY" : "RL";
             if (target == active_mode && mode == M::ZERO && status_.zero_ready) key = 3;
+            if (priority) ClearInput("priority state requested", true);
             if (target == StateName(mode) && target != "POWER_OFF")
                 return ReplyTo(id, true, "ok", "already in requested state");
             if (!key) return fail("not_ready", "state prerequisite is not satisfied");

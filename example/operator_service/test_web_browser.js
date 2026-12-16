@@ -58,12 +58,12 @@ async function exercise(browser, name, width, app, direct = false) {
             sent.push(r);
             if (r.op === "acquire") { status.owns_control = true; status.owner = name; }
             if (r.op === "preset") status.teleop_preset = {name:r.args.name};
-            if (r.op === "teleop") {
+            if (r.op === "teleop" && !status.fault?.latched && status.owns_control) {
                 const limits = catalog.teleop[(status.teleop_preset?.name || 'slow') + '_limits'];
                 status.velocity = Object.fromEntries(['vx','vy','wz'].map(axis => [axis, r.args[axis] * limits[axis]]));
                 status.command_velocity = status.velocity;
             }
-            if (["release", "stop"].includes(r.op)) {
+            if (r.op === "release") {
                 status.owns_control = false; status.owner = ""; status.velocity = {vx: 0, vy: 0, wz: 0};
                 status.command_velocity = status.velocity;
             }
@@ -151,23 +151,26 @@ async function exercise(browser, name, width, app, direct = false) {
         await page.keyboard.press("Space");
         await waitVelocity("vx", 0);
         await touch("touchEnd", []);
-        assert(sent.some(r => r.op === "stop"));
-        await page.locator("#acquire").click();
+        assert(!sent.some(r => r.op === "stop"));
+        assert(status.owns_control);
         await page.waitForFunction(() => !document.getElementById("direction-w").disabled);
         await page.locator('#direction-w').evaluate(button => button.scrollIntoView({block: "center"}));
         left = await page.locator("#direction-w").boundingBox();
         await touch("touchStart", [touchPoint(left, 4)]);
         await waitVelocity("vx", 0.6);
-        status.fault = {source: "test", code: "offline_fault", latched: true}; emit();
+        status.fault = {source: "test", code: "offline_fault", latched: true};
+        status.command_velocity = status.velocity = {vx: 0, vy: 0, wz: 0};
+        emit();
         await waitVelocity("vx", 0);
         await touch("touchEnd", []);
         assert(await page.locator("#direction-w").isDisabled());
+        const resumeAt = sent.length;
         delete status.fault; emit();
         // No previous finger gesture resumes when the fault indication disappears.
         await page.waitForTimeout(200);
-        await waitVelocity("vx", 0);
-        assert.equal(status.velocity.vx, 0, "fault also clears the outstanding command at the service");
-        await page.locator("#acquire").click();
+        assert(!sent.slice(resumeAt).some(r => r.op === "teleop" && r.args.vx !== 0));
+        assert.equal(status.velocity.vx, 0, "the previous gesture must not resume after a fault");
+        assert(status.owns_control);
         await page.waitForFunction(() => !document.getElementById("direction-w").disabled);
         const originalConnections = connections;
         acknowledgementDelay = 2500;

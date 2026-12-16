@@ -213,6 +213,9 @@ int main(int argc, char *argv[]) {
         }
         assert(alice.AcquireControl().ok);
         assert(!bob.AcquireControl().ok);
+        assert(bob.RequestState("DAMP").code == "not_owner");
+        assert(bob.RequestState("POWER_OFF").code == "not_owner");
+        assert(bob.ReleaseControl().code == "not_owner");
         assert(!alice.LatestRobotFeedback().available && !bob.LatestRobotFeedback().available);
         assert(bob.SubscribeRobotFeedback().ok);
         assert(Wait([&] { return bob.LatestRobotFeedback().fresh; }));
@@ -289,7 +292,7 @@ int main(int argc, char *argv[]) {
                 assert(public_client.SubscribeRobotFeedback().ok);
                 assert(Wait([&] { return public_client.LatestRobotFeedback().fresh; }));
                 assert(public_client.RequestState("POWER_OFF").code == "admin_required");
-                assert(public_client.Stop().code == "admin_required");
+                assert(public_client.RequestState("DAMP").code == "admin_required");
             }
             for (const auto *path : {"/api/v1/local-session", "/pairing.svg"}) {
                 assert(Get(pairing.port, path, host).result_int() == 200);
@@ -318,7 +321,8 @@ int main(int argc, char *argv[]) {
         assert(playing);
         assert(bob.CancelInteraction().ok);
         assert(Wait([&] { return bob.LatestStatus().interaction_phase == "IDLE"; }));
-        assert(bob.Stop().ok);
+        assert(bob.LatestStatus().owns_control);
+        assert(bob.ReleaseControl().ok);
         assert(Wait([&] { return !bob.LatestStatus().owns_control; }));
         if (shm || (argc == 4 && std::string(argv[3]) == "--real")) {
             const auto previous = bob.LatestRobotFeedback().stream_id;

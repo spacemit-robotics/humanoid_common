@@ -115,11 +115,12 @@ private:
         const Json &data = Json::object()) const;
     bool Online() const;
     void CancelPendingPlannerStart();
-    void ClearInput(const std::string &reason, bool immediate = false);
+    void ReleaseControl(const std::string &reason);
+    void ClearInput(const std::string &reason, bool immediate);
     void ClearVelocity(bool immediate);
     void AdvanceVelocity(double now);
     Velocity TeleopTarget(const Policy &policy) const;
-    bool SelectPreset(uint64_t session, const std::string &preset);
+    bool SelectPreset(const std::string &preset);
     void Finish(const std::string &phase, const std::string &message);
     const Policy *ActivePolicy() const;
     // Velocity range, presets and smoothing in effect: the running planner's, else the policy's.

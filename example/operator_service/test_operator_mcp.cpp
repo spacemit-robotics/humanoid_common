@@ -357,6 +357,8 @@ int main(int argc, char* argv[]) {
         require(phone.AcquireControl().ok, "phone acquires");
         result = mcp.Call("perform_action", {{"action", "wave"}});
         require(result["isError"] == true && Contains(Text(result), "正在手动控制"), "busy: " + result.dump());
+        require(mcp.Call("stop_action")["isError"] == true, "cannot cancel another client's action");
+        require(phone.RenewControl().ok, "phone still owns control");
         require(phone.ReleaseControl().ok, "phone releases");
 
         // 播放中再要一个动作：报忙，原动作不受影响。
@@ -371,7 +373,7 @@ int main(int argc, char* argv[]) {
         require(control.cancels() == cancels_before && control.phase() == "PLAYING",
             "a refused request must not drop the running action's lease");
 
-        // 停止：取消动作、撤销控制权。
+        // 取消自己的动作，收回后释放控制权。
         result = mcp.Call("stop_action");
         require(result["isError"] == false, "stop: " + result.dump());
         require(Wait([&]() { return control.cancels() == cancels_before + 1; }), "stop cancels the action");

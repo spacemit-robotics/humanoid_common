@@ -186,10 +186,8 @@ void TestTeleop() {
     assert(service.Command().vx == 0 && service.Snapshot(session).owns_control);
     assert(input(1).at("ok"));
     tick();
-    assert(call("stop").at("ok") && service.Command().vx == 0);
-    assert(call("acquire").at("ok"));
-    assert(input(1).at("ok"));
-    tick();
+    assert(call("stop").at("code") == "bad_request");
+    assert(service.Snapshot(session).owns_control && service.Command().vx > 0);
     robot_base::FaultStatus fault;
     fault.latched = true;
     service.UpdateStatus(status, fault);
@@ -544,7 +542,7 @@ void TestEnvironment() {
     status.active_policy = "show";
     status.environment = Environment::REAL;
     service.UpdateStatus(status, {});
-    call("stop");  // Cancels the pending action request and releases control.
+    assert(call("release").at("ok"));
     assert(call("acquire").at("ok"));
     reply = call("state", {{"state", "RL"}});
     assert(!reply.at("ok") && reply.at("code") == "unavailable");
@@ -919,8 +917,8 @@ int main(int argc, char **argv) {
         assert(request("hello", {{"token", config.token}, {"name", "spectator"}})["ok"].get<bool>());
         assert(!offline.Snapshot(spectator).online && !offline.Snapshot(spectator).owns_control);
         assert(!request("state", {{"state", "RL"}})["ok"].get<bool>());
-        assert(request("state", {{"state", "POWER_OFF"}})["ok"].get<bool>());
-        assert(offline.Command().key == -1 && !offline.Snapshot(spectator).owns_control);
+        assert(request("state", {{"state", "POWER_OFF"}})["code"] == "not_ready");
+        assert(offline.Command().key == 0 && !offline.Snapshot(spectator).owns_control);
     }
     Service service(config);
     assert(!service.Catalog().at("teleop").contains("slow_limits"));
@@ -948,6 +946,9 @@ int main(int argc, char **argv) {
     assert(!call(alice, &alice_id, "acquire")["ok"].get<bool>());
     status.hmi_connected = true;
     update();
+    assert(call(alice, &alice_id, "state", {{"state", "DAMP"}})["code"] == "not_owner");
+    service.Disconnect(0);  // Closing a normal HTTP request must not generate a cancel.
+    assert(service.Command().interaction.operation == robot_base::InteractionRequest::Operation::NONE);
     assert(call(alice, &alice_id, "acquire")["ok"].get<bool>());
     assert(!call(bob, &bob_id, "acquire")["ok"].get<bool>());
     assert(!call(bob, &bob_id, "client_event",
@@ -958,6 +959,14 @@ int main(int argc, char **argv) {
     assert(preset.teleop_preset == "fast" && preset.teleop_preset_sequence == 1);
     assert(!call(alice, &alice_id, "client_event",
         {{"event", "teleop_preset"}, {"detail", "other"}})["ok"].get<bool>());
+    assert(call(alice, &alice_id, "state", {{"state", "DAMP"}})["ok"].get<bool>());
+    const auto pending = service.Snapshot(alice).request.sequence;
+    for (const auto *target : {"POWER_OFF", "DAMP", "HOME", "ZERO", "RL", "TRAJECTORY"})
+        assert(call(bob, &bob_id, "state", {{"state", target}})["code"] == "not_owner");
+    for (const auto *op : {"stop", "cancel", "release", "renew", "ack", "planner_stop", "velocity", "policy"})
+        assert(call(bob, &bob_id, op)["code"] == "not_owner");
+    assert(service.Snapshot(alice).owns_control && service.Snapshot().request.sequence == pending);
+    assert(service.Command().key == 1 && service.Snapshot().request.phase == "accepted");
     assert(call(alice, &alice_id, "state", {{"state", "POWER_OFF"}})["ok"].get<bool>());
     update();
     assert(service.Command().key == -1);
@@ -989,6 +998,8 @@ int main(int argc, char **argv) {
         call(alice, &alice_id, "velocity", {{"vx", 9}, {"vy", -9}, {"wz", 0}, {"valid_for_ms", 50}})["ok"].get<bool>());
     assert(service.Command().vx > 0.09F && service.Command().vx < 0.11F);
     assert(service.Command().vy < -0.19F);
+    assert(call(bob, &bob_id, "stop")["code"] == "not_owner");
+    assert(call(bob, &bob_id, "state", {{"state", "POWER_OFF"}})["code"] == "not_owner");
     assert(call(bob, &bob_id, "client_event", {{"event", "page_hidden"}})["ok"].get<bool>());
     assert(call(alice, &alice_id, "client_event",
         {{"event", "direction_down"}, {"detail", "w\n"}})["ok"].get<bool>());
@@ -1020,7 +1031,7 @@ int main(int argc, char **argv) {
     assert(service.Snapshot().state == "RL");
     update();
     assert(call(bob, &bob_id, "acquire")["ok"].get<bool>());
-    assert(call(bob, &bob_id, "stop")["ok"].get<bool>());
+    assert(call(bob, &bob_id, "release")["ok"].get<bool>());
     assert(!service.Snapshot(bob).owns_control);
     assert(!call(bob, &bob_id, "velocity", {{"vx", 0}, {"vy", 0}, {"wz", 0}})["ok"].get<bool>());
     assert(call(bob, &bob_id, "pairing")["data"]["qr_svg"].get<std::string>().find("<svg") == 0);

@@ -79,7 +79,7 @@ const plannerHints = {LOADING:"正在加载规划器，机器人保持待命",WA
 // 这些阶段里参考动作归规划器所有，或正在交给它、收回来
 const plannerEngagedPhases = ['LOADING','WARMING','GENERATING','RUNNING','STOPPING'];
 const plannerPreparingPhases = ['LOADING','WARMING','GENERATING'];
-const descriptions = {"control acquired":"已取得控制权","released":"控制权已释放","control renewed":"控制权已续期","velocity accepted":"速度请求已受理","velocity cleared; pending requests cancelled":"速度已清零，控制权及待处理请求已撤销","control entered requested state":"机器人已切换状态","control selected requested policy":"机器人已采用所选策略","control handled action request":"机器人已处理动作请求","control handled planner request":"机器人已处理规划器请求","no motion planner is active":"当前没有运行中的规划器","control acknowledged fault":"故障已确认","already in requested state":"已经在请求状态"};
+const descriptions = {"control acquired":"已取得控制权","released":"控制权已释放","control renewed":"控制权已续期","velocity accepted":"速度请求已受理","control entered requested state":"机器人已切换状态","control selected requested policy":"机器人已采用所选策略","control handled action request":"机器人已处理动作请求","control handled planner request":"机器人已处理规划器请求","no motion planner is active":"当前没有运行中的规划器","control acknowledged fault":"故障已确认","already in requested state":"已经在请求状态"};
 const inApp = navigator.userAgent.includes("SpaceMITOperatorApp");
 history.replaceState(null, "", location.pathname);
 window.addEventListener('hashchange', () => {
@@ -182,9 +182,7 @@ function connect() {
         status = r.data; lastStatusAt = performance.now();
         if (statusStale) { statusStale = false; tell("状态更新已恢复，旧遥控输入不会继续执行"); }
         if (!status.owns_control || !status.online || status.state !== "RL" || status.fault?.latched) {
-          const stopForFault = motion.moving && status.owns_control && status.online && status.fault?.latched;
           endMotion(false);
-          if (stopForFault) call('stop').catch(() => {});
         }
         render(); return;
       }
@@ -351,7 +349,7 @@ function render() {
   $("reconnect").hidden = authenticated || !token;
   $("input-warning").hidden = !online || !status?.waiting_for_input || !!fault?.latched;
   $("motion-rearm").hidden = !online || !status?.motion_rearm_required || !!fault?.latched;
-  $("rearm-velocity").disabled = !owns || status?.state !== 'RL' || !!fault?.active;
+  $("rearm-velocity").disabled = !motionAllowed(true);
   $("fault").hidden = !fault?.latched;
   $("fault-title").textContent = fault ? `${fault.source}/${fault.code}${fault.active ? " · 活动" : " · 锁存"}` : "";
   $("fault-detail").textContent = fault?.detail || "";
@@ -361,15 +359,10 @@ function render() {
   document.querySelectorAll("[data-state]").forEach(b => {
     const target = b.dataset.state;
     b.classList.toggle("active", status?.state === target);
-    if (target === 'POWER_OFF') {
-      // Stale status must not disable an authenticated manual power-off.
-      b.disabled = !admin;
-      return;
-    }
-    b.disabled = !online || !admin || status.state === target ||
-      (!['POWER_OFF','DAMP'].includes(target) && (!owns || busy || fault?.latched ||
-        before[target] !== status.state || (['RL','TRAJECTORY'].includes(target) && !status.zero_ready))) ||
-      (target === 'DAMP' && status.state === 'SAFETY');
+    if (target === 'POWER_OFF') b.disabled = !owns;
+    else if (target === 'DAMP') b.disabled = !owns || status.state === 'DAMP' || status.state === 'SAFETY';
+    else b.disabled = !owns || busy || fault?.latched || before[target] !== status.state ||
+      (['RL','TRAJECTORY'].includes(target) && !status.zero_ready);
   });
   if (catalog) {
     const signature = JSON.stringify(catalog.policies.map(p => [p.name, p.display_name]));
@@ -512,9 +505,10 @@ function releaseControl() {
   if (status) status.owns_control = false;
   return request("release");
 }
-function motionAllowed() {
+function motionAllowed(neutral = false) {
   return authenticated && status?.owns_control && status.online && status.state === 'RL' &&
-    !status.motion_rearm_required && !status.fault?.latched && !suspended && !document.hidden &&
+    (neutral || !status.motion_rearm_required) && !status.fault?.active && !status.fault?.latched &&
+    !suspended && !document.hidden &&
     performance.now() - lastStatusAt < STATUS_PAUSE_MS;
 }
 function motionInput() {
@@ -591,10 +585,12 @@ function endMotion(send = true) {
     call('teleop', {vx:0,vy:0,wz:0,valid_for_ms:300}).catch(() => {});
   renderMotion();
 }
-$("rearm-velocity").onclick = () => {
+function neutralInput() {
   endMotion(false);
+  if (!motionAllowed(true)) return;
   call('teleop', {vx:0,vy:0,wz:0,valid_for_ms:300}).catch(e => tell(e.message));
-};
+}
+$("rearm-velocity").onclick = neutralInput;
 document.querySelectorAll('[data-input-mode]').forEach(button => {
   if (button.tagName !== 'BUTTON') return;
   button.onclick = () => {
@@ -738,6 +734,7 @@ function suspend(reason) {
   clientEvent(reason);
   suspended = true; clearTimeout(reconnectTimer); reconnectTimer = null;
   endMotion(false);
+  // A pending acquire may have succeeded before its status update arrived.
   if (authenticated) call('release').catch(() => {});
 }
 function resume() { suspended = false; if (connectionWanted) connect(); }
@@ -751,7 +748,7 @@ window.addEventListener('unhandledrejection', e => clientEvent('promise_error', 
 window.addEventListener('keydown', e => {
   if (['INPUT','SELECT','TEXTAREA'].includes(e.target.tagName) || e.repeat) return;
   if (document.body.dataset.mode !== 'control') return;
-  if (e.code === 'Space') { e.preventDefault(); endMotion(false); request('stop'); }
+  if (e.code === 'Space') { e.preventDefault(); neutralInput(); }
   if (e.key.toLowerCase() === 'c' && !$("cancel-action").disabled) request('cancel');
   const key = e.key.toLowerCase();
   if ('wsadjl'.includes(key) && key.length === 1 && motionAllowed()) { e.preventDefault(); keys.add(key); }

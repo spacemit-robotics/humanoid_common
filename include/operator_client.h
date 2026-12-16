@@ -48,7 +48,6 @@ public:
     Reply PostTeleopInput(const Velocity &input, int valid_for_ms = 300);
     Reply LatestVelocityReply() const;
     Reply SetTeleopPreset(const std::string &preset);
-    Reply Stop();
     Reply StartInteraction(const std::string &action);
     Reply CancelInteraction();
     // Start a planner listed under the active policy (Policy::planners). The

@@ -28,9 +28,8 @@ reported by the operator service. `--renew-ms` defaults to 300 ms, accepts
 - `perform_action(action)` acquires control, requests an available upper-body
   action, and returns after the control endpoint confirms it has started. The
   client renews its lease while the action runs and releases control afterward.
-- `stop_action()` requests the existing operator-service stop operation, which
-  clears velocity, cancels the action and revokes control. As before, this can
-  also stop an action owned by another authenticated client.
+- `stop_action()` cancels this client's action. The client keeps its lease
+  during the return motion and releases it when the action ends.
 
 No tool switches robot state or policy, sends velocity commands, or preempts
 another owner's control lease. Execution requires an online control endpoint

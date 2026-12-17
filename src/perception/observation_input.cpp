@@ -5,6 +5,7 @@
  * @brief Bind a typed sensor stream to a time-aligned policy observation.
  */
 #include "observation_input.h"
+#include "body_velocity.h"
 #include "depth/depth_frame.h"
 #include "depth/depth_input.h"
 #include "depth/depth_input_loader.h"
@@ -111,7 +112,12 @@ ObservationSpec LoadObservationSpec(const robot_base::YamlFile &yaml, const std:
     ObservationSpec spec;
     if (type == "depth") spec = Depth(yaml, source, binding);
     else if (type == "height_map") spec = HeightMap(yaml, source, binding);
-    else if (type == "rgb") spec = Rgb(yaml, source, binding);
+    else if (type == "body_linear_velocity") {
+        const auto frame = Required<std::string>(yaml, source + ".frame_id");
+        spec = {3, 4100 + 3 * sizeof(float), [frame](const void *data, size_t size) {
+            return DecodeBodyVelocity(data, size, frame);
+        }};
+    } else if (type == "rgb") spec = Rgb(yaml, source, binding);
     else throw std::invalid_argument("unknown perception stream type: " + type);
     const int frames = Optional<int>(yaml, binding + ".frames", 1);
     spec.window = {static_cast<size_t>(frames), Optional<double>(yaml, binding + ".spacing_s", 0.)};
@@ -131,24 +137,25 @@ std::string ObservationInput::Error(double time, const std::string &clock) const
 
 std::string ObservationInput::PrimeHeldInput(double time, const std::string &clock) {
     std::lock_guard<std::mutex> lock(held_mutex_);
-    auto reading = receiver_.Read(time, clock, window_, &held_);
+    auto reading = receiver_.Read(time, clock, window_, &held_, &held_stamp_);
     if (reading.error.empty()) last_frame_at_ = last_history_at_ = *reading.captured_at;
     return reading.error;
 }
 
-Observation ObservationInput::Observe(double time, const std::string &clock, bool hold) {
+Observation ObservationInput::Observe(double time, const std::string &clock, bool hold, FrameStamp *stamp) {
     if (!hold) {
         Observation observation;
-        auto reading = receiver_.Read(time, clock, window_, &observation.stack);
+        auto reading = receiver_.Read(time, clock, window_, &observation.stack, stamp);
         if (!reading.error.empty()) throw std::runtime_error(reading.error);
         return observation;
     }
     std::lock_guard<std::mutex> lock(held_mutex_);
-    const auto reading = receiver_.Read(time, clock, window_, &held_);
+    const auto reading = receiver_.Read(time, clock, window_, &held_, &held_stamp_);
     const auto now = Clock::now();
     if (reading.captured_at) last_frame_at_ = std::max(last_frame_at_, *reading.captured_at);
     if (reading.error.empty()) last_history_at_ = *reading.captured_at;
     if (held_.empty()) throw std::runtime_error("perception stream has no valid observation to hold");
+    if (stamp) *stamp = held_stamp_;
     return {held_, std::chrono::duration<float>(now - last_frame_at_).count(),
         reading.error.empty() ? 0.f : std::chrono::duration<float>(now - last_history_at_).count()};
 }

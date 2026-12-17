@@ -6,11 +6,31 @@
  */
 #include "height_map.h"
 #include <algorithm>
+#include <zmq.h>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
 
 namespace perception::height_map {
+RegionPublisher::RegionPublisher(const std::string &endpoint) : context_(zmq_ctx_new()) {
+    socket_ = context_ ? zmq_socket(context_, ZMQ_PUSH) : nullptr;
+    const int zero = 0, one = 1;
+    if (!socket_ || zmq_setsockopt(socket_, ZMQ_LINGER, &zero, sizeof(zero)) ||
+        zmq_setsockopt(socket_, ZMQ_SNDHWM, &one, sizeof(one)) || zmq_connect(socket_, endpoint.c_str())) {
+        if (socket_) zmq_close(socket_);
+        if (context_) zmq_ctx_term(context_);
+        throw std::runtime_error("cannot open simulation region publisher");
+    }
+}
+RegionPublisher::~RegionPublisher() {
+    zmq_close(socket_);
+    zmq_ctx_term(context_);
+}
+void RegionPublisher::Send(const FrameStamp &stamp, const std::vector<float> &bounds) const {
+    if (stamp.session.empty() || bounds.size() != 8) return;
+    const auto msg = EncodeFrame({stamp, bounds}, {{"profile", "grid-regions-v1"}}, 8);
+    zmq_send(socket_, msg.data(), msg.size(), ZMQ_DONTWAIT);
+}
 size_t Cells(const Geometry &g) {
     if (!g.rows || !g.cols || g.cols > std::numeric_limits<size_t>::max() / sizeof(float) / g.rows ||
         g.frame_id.empty() || !std::isfinite(g.resolution_m) || g.resolution_m <= 0 ||

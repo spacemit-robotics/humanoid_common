@@ -16,6 +16,17 @@ struct Geometry {
     size_t rows, cols;
     double resolution_m, origin_x_m, origin_y_m;
 };
+// Optional simulation viewer diagnostics: row/column bounds of two sampled patches.
+class RegionPublisher {
+public:
+    explicit RegionPublisher(const std::string &endpoint);
+    ~RegionPublisher();
+    RegionPublisher(const RegionPublisher &) = delete;
+    RegionPublisher &operator=(const RegionPublisher &) = delete;
+    void Send(const FrameStamp &stamp, const std::vector<float> &bounds) const;
+private:
+    void *context_ = nullptr, *socket_ = nullptr;
+};
 size_t Cells(const Geometry &geometry);
 Packet Encode(const Frame &frame, const Geometry &geometry);
 Frame Decode(const void *data, size_t size, const Geometry &expected);

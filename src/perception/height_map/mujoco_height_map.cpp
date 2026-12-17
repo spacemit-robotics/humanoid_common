@@ -206,7 +206,6 @@ public:
                         std::cerr << "MuJoCo foothold overlay disabled: " << e.what() << '\n';
                     }
                 }
-                std::shared_ptr<const StaticScene> terrain;
                 std::vector<uint64_t> seq(pubs.size());
                 std::vector<double> last(pubs.size(), -1);
                 std::vector<Sample> samples(pubs.size());
@@ -215,15 +214,18 @@ public:
                 double previous = -1;
                 started.set_value();
                 while (true) {
+                    std::shared_ptr<const StaticScene> terrain;
+                    bool scene_changed;
                     {
                         std::unique_lock<std::mutex> lock(mutex_);
                         changed_.wait(lock, [this] { return stop_ || dirty_; });
                         if (stop_) break;
                         terrain = terrain_;
+                        scene_changed = std::exchange(scene_changed_, false);
                         samples = samples_;
                         dirty_ = false;
                     }
-                    if (!samples.empty() && samples.front().time < previous) {
+                    if (scene_changed || (!samples.empty() && samples.front().time < previous)) {
                         session = new_session();
                         std::fill(last.begin(), last.end(), -1);
                     }
@@ -263,18 +265,21 @@ public:
         changed_.notify_one();
         worker_.join();
     }
-    void Observe(double time, const mjModel *m, const mjData *d) {
-        if (live_model_ != m) {
-            // Capture the compiled scene before publishing state. Only the worker samples the private copy.
-            std::shared_ptr<StaticScene> terrain;
-            if (std::any_of(sources_.begin(), sources_.end(), [](const Source &s) { return s.grid.has_value(); }))
-                terrain = std::make_shared<StaticScene>(m);
+    std::function<void()> Prepare(const mjModel *m) {
+        std::shared_ptr<const StaticScene> terrain;
+        if (std::any_of(sources_.begin(), sources_.end(), [](const Source &s) { return s.grid.has_value(); }))
+            terrain = std::make_shared<StaticScene>(m);
+        return [this, terrain = std::move(terrain)]() mutable {
+            // The loader retires the old copy with the old scene, off the physics thread.
             std::lock_guard<std::mutex> lock(mutex_);
-            terrain_ = std::move(terrain);
+            terrain_.swap(terrain);
+            dirty_ = false;
+            scene_changed_ = true;
             for (auto &s : sources_) s.id = -1;
-            live_model_ = m;
             observed_ = -1;
-        }
+        };
+    }
+    void Observe(double time, const mjModel *m, const mjData *d) {
         if (time >= observed_ && time - observed_ < capture_period_ - 1e-9) return;
         std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
         if (!lock) return;
@@ -316,19 +321,21 @@ public:
         }
     }
 private:
-    const mjModel *live_model_ = nullptr;
     std::shared_ptr<const StaticScene> terrain_;
     std::vector<Source> sources_;
     std::vector<Sample> samples_;
     std::vector<std::shared_ptr<View>> view_;
     std::mutex mutex_;
     std::condition_variable changed_;
-    bool stop_ = false, dirty_ = false;
+    bool stop_ = false, dirty_ = false, scene_changed_ = false;
     double observed_ = -1, capture_period_ = 1;
     std::thread worker_;
 };
 SimTerrain::SimTerrain(const robot_base::YamlFile &yaml) : impl_(std::make_unique<Impl>(yaml)) {}
 SimTerrain::~SimTerrain() = default;
+std::function<void()> SimTerrain::Prepare(const void *model) {
+    return impl_->Prepare(static_cast<const mjModel *>(model));
+}
 void SimTerrain::Observe(double time, const void *model, const void *data) {
     impl_->Observe(time, static_cast<const mjModel *>(model), static_cast<const mjData *>(data));
 }

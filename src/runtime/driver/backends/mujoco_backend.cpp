@@ -220,6 +220,7 @@ public:
 #ifdef HAS_SIM_TERRAIN
         if (yaml_file.Contains("simulation.mujoco.height_maps") || yaml_file.Contains("simulation.mujoco.body_velocities")) {
             terrain_ = std::make_unique<perception::height_map::SimTerrain>(yaml_file);
+            simulator_->SetScenePrepareCallback([this](const void *model) { return terrain_->Prepare(model); });
             simulator_->SetOverlayCallback([this](void *view) { terrain_->Draw(view); });
         }
 #endif

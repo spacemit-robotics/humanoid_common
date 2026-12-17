@@ -6,6 +6,7 @@
  */
 #ifndef MUJOCO_HEIGHT_MAP_H
 #define MUJOCO_HEIGHT_MAP_H
+#include <functional>
 #include <memory>
 #include <string>
 #include "robot_base.h"
@@ -15,6 +16,7 @@ class SimTerrain {
 public:
     explicit SimTerrain(const robot_base::YamlFile &yaml);
     ~SimTerrain();
+    std::function<void()> Prepare(const void *model);
     void Draw(void *scene) const;
     void Observe(double time, const void *model, const void *data);
 private:

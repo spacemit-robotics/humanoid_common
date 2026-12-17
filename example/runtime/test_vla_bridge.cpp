@@ -432,6 +432,44 @@ void TestExchange() {
     Require(rig.model->calls.size() == count, "without fresh robot states there is nothing to infer");
 }
 
+void TestModelFiles() {
+    if (!vla_runtime::HasInferenceLibrary()) return;
+
+    const TempFile yaml(".yaml"), model("_model.gguf"), projector("_mmproj.gguf");
+    std::ofstream(model.Path()) << "model";
+    std::ofstream(projector.Path()) << "projector";
+    const std::filesystem::path path(model.Path());
+    const auto relative = path.filename().string();
+    // A deliberately unknown backend stops at the factory on both PC and K3, without loading weights.
+    const auto load = [&](const std::string &assets, const std::string &auxiliary) {
+        std::ofstream(yaml.Path()) << "robot_base: {robot_dir: '" << path.parent_path().string() << "'}\n"
+            << "vla_runtime:\n  model:\n    backend: test_unknown\n    assets: '" << assets << "'\n"
+            << "    auxiliary: '" << auxiliary << "'\n";
+        vla_runtime::LoadInferenceModel(robot_base::YamlFile::Load(yaml.Path()));
+    };
+    const auto rejected = [&](const std::string &assets, const std::string &auxiliary, const std::string &key) {
+        try {
+            load(assets, auxiliary);
+        } catch (const std::runtime_error &error) {
+            Require(std::string(error.what()).find("vla_runtime.model." + key) != std::string::npos, error.what());
+            return;
+        }
+        throw std::runtime_error("invalid model files reached the policy factory");
+    };
+    rejected(".", projector.Path(), "assets");
+    rejected(relative, "", "auxiliary");
+    rejected(relative, projector.Path() + ".missing", "auxiliary");
+    rejected(relative, ".", "auxiliary");
+    rejected(relative, model.Path(), "assets");
+    try {
+        load(relative, projector.Path());
+    } catch (const std::invalid_argument &error) {
+        Require(std::string(error.what()).find("test_unknown") != std::string::npos, error.what());
+        return;
+    }
+    throw std::runtime_error("expected the policy factory to reject the unknown backend");
+}
+
 void TestReplay() {
     const TempFile file(".npz");
     const std::vector<float> token = {1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3};  // [3 chunks, 2 steps, 2 channels]
@@ -496,6 +534,7 @@ int main() {
         TestConfiguration();
         TestMapping();
         TestExchange();
+        TestModelFiles();
         TestReplay();
     } catch (const std::exception &error) {
         std::cerr << "test_vla_bridge: FAIL - " << error.what() << "\n";

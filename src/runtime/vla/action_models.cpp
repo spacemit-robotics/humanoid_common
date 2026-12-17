@@ -128,22 +128,24 @@ std::unique_ptr<ActionModel> LoadInferenceModel(const robot_base::YamlFile &yaml
 #ifdef HAS_LIBVLA
     const std::string base = "vla_runtime.model";
     const auto backend = yaml.Read<std::string>(base + ".backend").value_or("");
-    const auto assets = yaml.Read<std::string>(base + ".assets").value_or("");
-    if (backend.empty() || assets.empty()) {
-        throw std::runtime_error("[vla_runtime] " + base + " 需要配置 backend 和 assets");
-    }
+    if (backend.empty()) throw std::runtime_error("[vla_runtime] " + base + ".backend 不能为空");
     const std::filesystem::path robot_dir =
         yaml.ToAbsPath(yaml.Read<std::string>("robot_base.robot_dir").value_or("."));
-    const auto resolve = [&](const std::string &path) {
-        return path.empty() || std::filesystem::path(path).is_absolute()
-            ? path : (robot_dir / path).lexically_normal().string();
+    const auto model_file = [&](const std::string &key) {
+        const auto path = yaml.Read<std::string>(key).value_or("");
+        if (path.empty()) throw std::runtime_error("[vla_runtime] " + key + " 不能为空");
+        const auto file = (robot_dir / path).lexically_normal();
+        if (!std::filesystem::is_regular_file(file)) {
+            throw std::runtime_error("[vla_runtime] " + key + " 需要模型文件: " + file.string());
+        }
+        return file.string();
     };
     vla::ModelConfig config;
     config.backend = backend;
-    config.assets = resolve(assets);
-    config.auxiliary = resolve(yaml.Read<std::string>(base + ".auxiliary").value_or(""));
-    if (!std::filesystem::is_directory(config.assets)) {
-        throw std::runtime_error("[vla_runtime] 模型目录不存在: " + config.assets);
+    config.assets = model_file(base + ".assets");
+    config.auxiliary = model_file(base + ".auxiliary");
+    if (std::filesystem::equivalent(config.assets, config.auxiliary)) {
+        throw std::runtime_error("[vla_runtime] " + base + ".assets 和 auxiliary 不能指向同一文件");
     }
     if (const auto seed = yaml.Read<int>(base + ".noise_seed")) {
         if (*seed < 0) throw std::runtime_error("[vla_runtime] " + base + ".noise_seed 不能为负");

@@ -627,8 +627,8 @@ vla_runtime:
   state_timeout: 1.0      # 多久没有新状态就停止推理 (s)，默认 1.0
   model:                  # 交给 VLA 推理库的参数；相对路径按 robot_base.robot_dir 解析
     backend: gr00t_n17
-    assets: policy/vla/model
-    auxiliary: policy/vla/auxiliary
+    assets: policy/gr00t_n17/model.gguf
+    auxiliary: policy/gr00t_n17/mmproj.gguf
   state:                  # 模型的各组状态输入取自机器人状态的哪一部分
     - {name: left_arm, source: joint_pos, indices: [15, 16, 17, 18, 19, 20, 21]}
     - {name: left_hand, source: aux_joint_pos, indices: [0, 1, 2, 3, 4, 5, 6]}
@@ -656,8 +656,9 @@ vla_runtime <config.yaml>                                    # 加载模型推�
 vla_runtime <config.yaml> --replay chunks.npz --replay-latency 400   # 回放记录的动作段
 ```
 
-- VLA 推理库来自 `components/model_zoo/vla`：先在该目录 `mm`，再编译本包。构建时没有
-  找到它，`vla_runtime` 只支持 `--replay`。
+- 在 K3 上先按 `components/model_zoo/vla/README.md` 准备配套的 MTMD 依赖，在该目录
+  `mm` 后再编译本包。`model.assets` 和 `model.auxiliary` 分别指向同一模型包的两个
+  GGUF 文件。启动时检查两个路径，模型内容和配对由推理库校验。x86_64 或未链接推理库时使用回放。
 - `--replay` 不加载模型：按顺序发布 NPZ 文件里的动作段，每个数组是一个输出字段，形状
   `[段数, 步数, 通道数]`、float32；`--replay-latency` 给出每段的耗时 (ms)。用完后进程退出。
   用于在没有推理硬件的机器上走通 相机流 → 配对 → 动作段 → 规划器 → 跟踪策略。

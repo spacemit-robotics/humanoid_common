@@ -16,6 +16,9 @@
 #include "motion_planner/motion_planner.h"
 
 namespace behavior_manager {
+namespace motion_planner {
+std::unique_ptr<Planner> CreateGaitPlanner(const PlannerContext &ctx);
+}  // namespace motion_planner
 namespace policy_adapter {
 
 struct ActionPlannerMode {

@@ -12,6 +12,8 @@
 #include "joint_trajectory_policy_adapter.h"
 #include "stance_motion_policy_adapter.h"
 #include "history_actor_policy_adapter.h"
+#include "bfm_zero_policy_adapter.h"
+#include "reference_encoder.h"
 #include "motion_planner/planner_binding.h"
 #include "runtime_logger.h"
 
@@ -236,56 +238,6 @@ YAML::Node AtPath(YAML::Node node, const std::string &path) {
     }
     return node;
 }
-
-// Both trackers encode a reference tensor; the decoder bindings belong to each adapter.
-class ReferenceEncoder {
-public:
-    ReferenceEncoder(const Config::EncoderConfig &settings, std::size_t width,
-        const char *input_name, const char *output_name, const char *artifact)
-        : observation_(width) {
-        if (settings.latent_dim <= 0) throw std::runtime_error("invalid encoder latent dimension");
-        rl_policy::PolicyExecutorConfig enc;
-        enc.model_path = settings.model_path;
-        enc.runtime = settings.runtime;
-        enc.rl_default_pos.assign(settings.latent_dim, 0.0);
-        enc.action_scale = {1.0};
-        enc.strict_obs_dim_check = true;
-        enc.custom_array_dims[input_name] = static_cast<int>(width);
-        enc.obs_segments = {{{input_name}}};
-        enc.model_io.inputs = {{input_name, rl_policy::ModelInputSource::OBSERVATION}};
-        enc.model_io.outputs = {{output_name, rl_policy::ModelOutputTarget::ACTION}};
-        executor_.Init(enc);
-        if (executor_.ActionDim() != settings.latent_dim || executor_.ObsDim() != observation_.size())
-            throw std::runtime_error("incompatible encoder dimensions: " + settings.model_path);
-        latent_.resize(settings.latent_dim);
-        action_.reserve(settings.latent_dim);
-        runtime_logging::RecordArtifact("policy_aux_model", artifact, settings.model_path);
-        const auto runtime = executor_.GetRuntimeInfo();
-        runtime_logging::Log(runtime_logging::Level::kInfo, std::string(artifact) +
-            " ready: provider=" + runtime.initialized_provider + ", workers=" + runtime.worker_threads, false);
-    }
-
-    void Encode(const std::vector<float> &values) {
-        if (values.size() != static_cast<std::size_t>(observation_.size()))
-            throw std::runtime_error("incorrect encoder input width");
-        std::copy(values.begin(), values.end(), observation_.data());
-        executor_.Infer(observation_, action_);
-        for (std::size_t i = 0; i < latent_.size(); ++i) {
-            latent_[i] = static_cast<float>(action_[i]);
-            if (!std::isfinite(latent_[i])) throw std::runtime_error("non-finite encoder output");
-        }
-    }
-
-    const std::vector<float> &Latent() const { return latent_; }
-    void RequestInferenceTermination() { executor_.RequestInferenceTermination(); }
-    void ClearInferenceTermination() { executor_.ClearInferenceTermination(); }
-
-private:
-    rl_policy::PolicyExecutor executor_;
-    Eigen::VectorXf observation_;
-    std::vector<double> action_;
-    std::vector<float> latent_;
-};
 
 class SupermimicPolicyAdapter final : public PolicyAdapter, private motion_planner::ReferenceSink {
 public:
@@ -2543,11 +2495,11 @@ Config LoadConfig(const std::string &yaml_path,
     }
     if (type) {
         config.type = *type;
-        if (config.type != "sonic" && config.type != "supermimic" &&
+        if (config.type != "sonic" && config.type != "supermimic" && config.type != "bfm_zero" &&
             (yaml.Read<std::vector<std::string>>(adapter_base + ".planners") ||
                 yaml.Read<std::string>(adapter_base + ".auto_planner"))) {
             throw std::runtime_error("[policy_adapter] " + adapter_base +
-                ".planners 只用于跟踪类 adapter（sonic、supermimic）");
+                ".planners 只用于跟踪类 adapter（sonic、supermimic、bfm_zero）");
         }
         if (config.type == "supermimic") {
             config.supermimic = LoadSupermimicConfig(yaml_path, adapter_base);
@@ -2555,6 +2507,15 @@ Config LoadConfig(const std::string &yaml_path,
         if (config.type == "history_actor") {
             config.history_actor = LoadHistoryActorConfig(yaml_path, adapter_base, robot_dir);
             return config;
+        }
+        if (config.type == "bfm_zero") {
+            auto &b = config.bfm_zero;
+            b.latent_term = yaml.Read<std::string>(adapter_base + ".latent_term").value();
+            b.previous_action_term = yaml.Read<std::string>(adapter_base + ".previous_action_term").value();
+            b.action_multiplier = yaml.Read<double>(adapter_base + ".action_multiplier").value();
+            b.handoff_max_tilt = yaml.Read<double>(adapter_base + ".handoff_max_tilt").value();
+            b.handoff_max_gyro = yaml.Read<double>(adapter_base + ".handoff_max_gyro").value();
+            b.handoff_settle_s = yaml.Read<double>(adapter_base + ".handoff_settle_s").value();
         }
         if (config.type == "stance_motion") {
             config.stance_motion = LoadStanceMotionConfig(yaml_path, adapter_base, robot_dir);
@@ -2636,15 +2597,15 @@ Config LoadConfig(const std::string &yaml_path,
         const std::string encoder_base = adapter_base + ".encoder";
         const auto encoder_model = yaml.Read<std::string>(encoder_base + ".model_path");
         if (encoder_model && !encoder_model->empty()) {
-            if (config.type != "sonic" && config.type != "supermimic") {
-                throw std::runtime_error("[policy_adapter] encoder requires sonic or supermimic");
+            if (config.type != "sonic" && config.type != "supermimic" && config.type != "bfm_zero") {
+                throw std::runtime_error("[policy_adapter] encoder requires sonic, supermimic or bfm_zero");
             }
             auto &encoder = config.encoder;
             encoder.model_path = ResolvePath(robot_dir, *encoder_model).string();
             encoder.observation_term = yaml.Read<std::string>(
                 encoder_base + ".observation_term").value_or("sonic_latent");
             encoder.latent_dim = yaml.Read<int>(encoder_base + ".latent_dim").value_or(
-                config.type == "supermimic" ? 32 : 64);
+                config.type == "bfm_zero" ? 0 : (config.type == "supermimic" ? 32 : 64));
             encoder.runtime.provider = yaml.Read<std::string>(
                 encoder_base + ".runtime.provider").value_or("cpu");
             encoder.runtime.threads = yaml.Read<int>(encoder_base + ".runtime.threads").value_or(1);
@@ -2673,13 +2634,39 @@ Config LoadConfig(const std::string &yaml_path,
         }
         config.planners = motion_planner::LoadHostConfig(
             yaml_path, policy_name, robot_dir, config.motion_fps);
+        if (config.type == "bfm_zero" && config.planners.Enabled()) {
+            auto &bfm = config.bfm_zero;
+            const auto skeleton = yaml.Read<std::string>(encoder_base + ".skeleton");
+            if (!config.encoder.Enabled() || !skeleton || skeleton->empty())
+                throw std::runtime_error("[policy_adapter] BFM-Zero planners require encoder.model_path and skeleton");
+            bfm.skeleton = ResolvePath(robot_dir, *skeleton).string();
+            bfm.frames = yaml.Read<int>(encoder_base + ".frames").value_or(0);
+            bfm.window = yaml.Read<int>(encoder_base + ".window_size").value_or(0);
+            const auto tracking = adapter_base + ".straight_tracking";
+            if (yaml.Contains(tracking)) {
+                std::vector<bool> used(config.planners.planners.front().context.num_dof);
+                auto pair = [&](const std::string &key) {
+                    const auto indices = yaml.Read<std::vector<int>>(tracking + "." + key);
+                    if (!indices || indices->size() != 2)
+                        throw std::invalid_argument(tracking + "." + key + " requires left and right indices");
+                    for (int i : *indices) {
+                        if (i < 0 || static_cast<size_t>(i) >= used.size() || used[i])
+                            throw std::invalid_argument("Invalid or duplicate joint in " + tracking);
+                        used[i] = true;
+                    }
+                    return std::array<int, 2>{indices->front(), indices->back()};
+                };
+                bfm.straight_tracking = Config::BfmZeroConfig::StraightTracking{
+                    pair("hip_pitch"), pair("knee"), pair("hip_yaw")};
+            }
+        }
         const auto catalog = yaml.Read<std::string>(
             adapter_base + ".catalog");
         if (config.planners.Enabled() && (!catalog || catalog->empty())) {
             throw std::runtime_error("[policy_adapter] " + adapter_base +
                 ".planners 需要同时配置 catalog 提供待命参考");
         }
-        if ((config.type == "sonic" || config.type == "supermimic") &&
+        if ((config.type == "sonic" || config.type == "supermimic" || config.type == "bfm_zero") &&
             catalog && !catalog->empty()) {
             const std::string catalog_base = *catalog;
             auto &motion_catalog = config.reference_motion_catalog;
@@ -2697,7 +2684,7 @@ Config LoadConfig(const std::string &yaml_path,
                 catalog_base + ".loop").value_or(config.loop);
             const double default_loop_pause = yaml.Read<double>(
                 catalog_base + ".loop_pause").value_or(config.loop_pause);
-            const auto action_names = yaml.Read<std::vector<std::string>>(
+            auto action_names = yaml.Read<std::vector<std::string>>(
                 catalog_base + ".action_names")
                     .value_or(std::vector<std::string>{});
             if (action_names.empty()) {
@@ -2711,6 +2698,10 @@ Config LoadConfig(const std::string &yaml_path,
                         catalog_base + ".default_action")
                             .value_or(action_names.front()));
             const auto standby_path = catalog_base + ".actions." + motion_catalog.default_action + ".enabled_in";
+            // The operator menu need not offer the internal goal used on reset and cancel.
+            if (config.type == "bfm_zero" && std::find(action_names.begin(), action_names.end(),
+                    motion_catalog.default_action) == action_names.end())
+                action_names.push_back(motion_catalog.default_action);
             if (!robot_base::EnvironmentSet::FromYaml(yaml, standby_path).Covers(
                     robot_base::EnvironmentSet::FromYaml(yaml, policy_base + ".enabled_in"))) {
                 throw std::runtime_error(standby_path + " must cover every environment of " + policy_name);
@@ -2738,6 +2729,12 @@ Config LoadConfig(const std::string &yaml_path,
                         default_loop_pause);
                 action.cancel_transition_duration = yaml.Read<double>(
                     action_base + ".cancel_transition_duration");
+                if (config.type == "bfm_zero" && yaml.Contains(action_base + ".hold_duration_s")) {
+                    action.hold_duration_s = yaml.Read<double>(action_base + ".hold_duration_s").value_or(-1);
+                    if (!std::isfinite(action.hold_duration_s) || action.hold_duration_s <= 0 ||
+                        action.name == motion_catalog.default_action)
+                        throw std::invalid_argument("Invalid " + action_base + ".hold_duration_s");
+                }
                 if (action.name == motion_catalog.default_action) {
                     config.reference_file = action.file;
                 }
@@ -2822,6 +2819,7 @@ static std::unique_ptr<PolicyAdapter> CreateBehavior(const Config &config,
     if (config.type == "supermimic") {
         return std::make_unique<SupermimicPolicyAdapter>(config, policy_config);
     }
+    if (config.type == "bfm_zero") return CreateBfmZeroAdapter(config, policy_config);
     if (config.type == "stance_motion") {
         return CreateStanceMotionPolicyAdapter(config, policy_config);
     }

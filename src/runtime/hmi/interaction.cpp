@@ -23,7 +23,7 @@ InteractionActionMap LoadInteractionActions(
         const std::string type = yaml.Read<std::string>(
             adapter_base + ".type").value_or("");
         if (type != "joint_trajectory" && type != "sonic" && type != "supermimic" &&
-            type != "stance_motion") {
+            type != "stance_motion" && type != "bfm_zero") {
             continue;
         }
         const auto configured_catalog = yaml.Read<std::string>(

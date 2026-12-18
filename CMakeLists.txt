@@ -282,6 +282,8 @@ if(BUILD_RL)
         src/behavior_manager/policy_adapter/joint_trajectory_policy_adapter.cpp
         src/behavior_manager/policy_adapter/stance_motion_policy_adapter.cpp
         src/behavior_manager/policy_adapter/history_actor_policy_adapter.cpp
+        src/behavior_manager/policy_adapter/bfm_zero_policy_adapter.cpp
+        src/behavior_manager/policy_adapter/bfm_reference_encoder.cpp
         src/behavior_manager/states/state_power_off.cpp
         src/behavior_manager/states/state_damp.cpp
         src/behavior_manager/states/state_home.cpp

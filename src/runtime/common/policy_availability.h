@@ -56,7 +56,7 @@ inline std::string PolicyActionCatalog(
         (type == "stance_motion" ? ".joint_trajectory.catalog" : ".catalog"));
     if (type == "joint_trajectory") return configured.value_or(adapter);
     if ((type == "sonic" || type == "supermimic" || type == "stance_motion" ||
-            type == "history_actor") && configured && !configured->empty()) {
+            type == "history_actor" || type == "bfm_zero") && configured && !configured->empty()) {
         return *configured;
     }
     return {};

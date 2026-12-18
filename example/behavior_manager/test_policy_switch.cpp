@@ -50,6 +50,7 @@ public:
             "  kp: [1, 1, 1]\n"
             "  kd: [0.1, 0.1, 0.1]\n"
             "behavior_manager:\n"
+            "  safety: {max_roll: 0.7, max_pitch: 0.7}\n"
             "  damp_kd: [0.1, 0.1, 0.1]\n"
             "  home: {gain_ramp_duration: 0.01, move_duration: 0.01}\n"
             "  zero: {move_duration: 0.01, settle_duration: 0.01}\n"
@@ -88,6 +89,8 @@ public:
             if (name == "chain") {
                 yaml << "        prerequisite: {policy: good, duration: 0.1}\n";
             }
+            if (name == "other")
+                yaml << "        sim_use_policy_attitude_limits: true\n        max_roll: 2.0\n        max_pitch: 1.5\n";
             if (name == "finite") {
                 yaml << "        motion_length: 0.1\n        return_policy: good\n";
             }
@@ -383,6 +386,31 @@ void TestPolicyActions() {
     probe.Key(-1, State::POWER_OFF);
 }
 
+void TestSimAttitudeLimits() {
+    using Environment = robot_base::RuntimeEnvironment;
+    const auto check = [](const char *policy, Environment environment, bool rl, double pitch, bool allowed) {
+        Fixture fixture(policy);
+        Probe probe(fixture.Path());
+        probe.sensor.environment = environment;
+        if (rl) probe.EnterRl();
+        else probe.Key(1, State::DAMP);
+        probe.sensor.rpy[1] = pitch;
+        probe.manager.SetSensorData(probe.sensor);
+        probe.manager.SetCommand({});
+        probe.manager.Step(0.001F, 0.02F);
+        const auto fault = probe.manager.CurrentFault();
+        Require(allowed ? !fault.latched :
+            fault.latched && fault.source == robot_base::FaultSource::SAFETY_MONITOR,
+            "wrong attitude envelope for state, policy or environment");
+    };
+    check("other", Environment::SIMULATION, true, 1.2, true);
+    check("other", Environment::SIMULATION, true, 1.55, false);
+    check("good", Environment::SIMULATION, true, 0.8, false);
+    check("other", Environment::SIMULATION, false, 0.8, false);
+    check("other", Environment::REAL, true, 0.8, false);
+    check("other", Environment::UNKNOWN, true, 0.8, false);
+}
+
 void TestEnvironmentAvailability() {
     using ActionPhase = robot_base::InteractionStatus::Phase;
     using Environment = robot_base::RuntimeEnvironment;
@@ -499,6 +527,7 @@ int main() {
         TestLiveSwitch();
         TestPolicyActions();
         TestEnvironmentAvailability();
+        TestSimAttitudeLimits();
         TestPlannerRequestsWithoutPlanner();
         std::cout << "policy switch regression: PASS\n";
         return 0;

@@ -221,6 +221,7 @@ public:
     robot_base::InteractionStatus policy_action_status;
     // enabled_in：策略及其动作可用的运行环境；动作表以策略名为键，独立 TRAJECTORY 状态用空键
     std::unordered_map<std::string, robot_base::EnvironmentSet> policy_environments;
+    std::unordered_map<std::string, std::array<double, 2>> sim_attitude_limits;
     std::unordered_map<std::string, runtime_config::ActionEnvironmentMap> action_environments;
     uint64_t blocked_action_sequence = 0;  // 最近一次因环境不可用而未下发的动作请求
     std::string blocked_action;
@@ -721,10 +722,17 @@ public:
 
         const StateName state = fsm.CurrentState();
         if (state != StateName::POWER_OFF && !fixed_base) {
-            if ((safety_monitor.max_roll > 0.0 &&
-                    std::abs(sensor.rpy[0]) > safety_monitor.max_roll) ||
-                (safety_monitor.max_pitch > 0.0 &&
-                    std::abs(sensor.rpy[1]) > safety_monitor.max_pitch)) {
+            double roll_limit = safety_monitor.max_roll;
+            double pitch_limit = safety_monitor.max_pitch;
+            if (state == StateName::RL && sensor.environment == robot_base::RuntimeEnvironment::SIMULATION) {
+                const auto it = sim_attitude_limits.find(active_policy);
+                if (it != sim_attitude_limits.end()) {
+                    roll_limit = it->second[0];
+                    pitch_limit = it->second[1];
+                }
+            }
+            if ((roll_limit > 0.0 && std::abs(sensor.rpy[0]) > roll_limit) ||
+                (pitch_limit > 0.0 && std::abs(sensor.rpy[1]) > pitch_limit)) {
                 std::ostringstream detail;
                 detail << "body attitude exceeded limit: roll=" << sensor.rpy[0]
                     << ", pitch=" << sensor.rpy[1];
@@ -1043,6 +1051,14 @@ public:
                     input_recovery[pname] = {recovery["balance_policy"].as<std::string>(),
                         recovery["timeout_s"].as<double>(), recovery["slow_after_s"].as<double>(),
                         recovery["ramp_s"].as<double>()};
+                }
+                const auto policy = node.second;
+                if (policy["sim_use_policy_attitude_limits"].as<bool>(false)) {
+                    const double roll = policy["max_roll"].as<double>();
+                    const double pitch = policy["max_pitch"].as<double>();
+                    if (!std::isfinite(roll) || !std::isfinite(pitch) || roll <= 0 || pitch <= 0)
+                        throw std::runtime_error(pname + ": expected positive finite max_roll/max_pitch");
+                    sim_attitude_limits.emplace(pname, std::array<double, 2>{roll, pitch});
                 }
                 switch_groups[pname] = yaml_file.Read<std::string>(
                     "rl_policy.onnx_infer.policies." + pname + ".switch_group").value_or("");

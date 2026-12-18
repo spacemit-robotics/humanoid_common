@@ -635,6 +635,8 @@ policy_adapter:
   `rl_default_pos` 与必填的 `reference_height` 生成静止直立目标。
   多动作配置用 `catalog`，目录格式与 SONIC 相同，每个 `file` 指向一个 NPZ。
 
+- BFM-Zero 的 `catalog` 提供待命目标和目录动作。`default_action` 可独立于菜单 `action_names`。单帧目标默认保持，设置正数 `hold_duration_s` 后按秒计时并报告进度。多帧片段逐帧播放。到时、播完或取消均回到待命目标。配置 `planners` 和 `encoder` 后，后台线程将实时规划器的全身轨迹转换为行为向量。模型输入的排列、历史和维度由机型 YAML 的观测段定义。
+
 SuperMimic 单模型使用 `obs_hist` 和 `goal` 两个输入。观测为十帧 term-major 历史：
 关节角减默认值、关节速度、机体角速度、机体重力、上一帧原始 action；首次观测填满历史。
 `goal` 按时间拼接当前及后九个目标，相邻目标间隔 20 ms。每个目标依次包含

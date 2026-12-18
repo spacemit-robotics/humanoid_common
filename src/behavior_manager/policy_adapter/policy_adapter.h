@@ -75,6 +75,8 @@ struct ReferenceMotionConfig {
     double loop_pause = 0.0;
     // SuperMimic: return-to-standby duration; absent uses the catalog transition duration.
     std::optional<double> cancel_transition_duration;
+    // BFM single-frame goals only. Zero holds the goal until cancellation.
+    double hold_duration_s = 0.0;
 };
 
 /**
@@ -121,6 +123,18 @@ struct Config {
 
         bool Enabled() const { return !model_path.empty(); }
     } encoder;
+
+    struct BfmZeroConfig {
+        struct StraightTracking {
+            std::array<int, 2> hip_pitch, knee, hip_yaw;  // Left, right in robot order.
+        };
+        std::optional<StraightTracking> straight_tracking;
+        std::string latent_term, previous_action_term;
+        std::string skeleton;
+        int frames = 0, window = 0;
+        double action_multiplier = 0;
+        double handoff_max_tilt = 0, handoff_max_gyro = 0, handoff_settle_s = 0;
+    } bfm_zero;
 
     // Used for a stationary goal when reference_file is not configured.
     struct SupermimicConfig {

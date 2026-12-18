@@ -80,10 +80,15 @@ SONIC 的 `exposed_outputs` 可声明模型的附加输出，供诊断读取，�
 | `prepare_time` | `0` | 加载并完成首次启动的预计耗时 (s)，只用于估计准备进度；`0` 表示未知 |
 | `thread` | `motion_planner` | `robot_base.threads` 下的线程配置名，加载规划器前应用到后台线程，规划器在加载时创建的线程继承其核心范围和调度 |
 
-规划器名不超过 63 字节。当前 `sonic` 和 `supermimic` 跟踪 adapter 支持
+规划器名不超过 63 字节。当前 `sonic`、`supermimic` 和 `bfm_zero` 跟踪 adapter 支持
 `policy_adapter.planners`，且必须配置 `catalog`；这里的限制针对负责目录动作播放的
 跟踪策略，不限制规划器类型是否依赖模型。`auto_planner` 须是 `planners` 中列出的实时
 规划器。旧的 `policy_adapter.planner` 写法不再支持，加载时报错并提示迁移方式。
+
+`bfm_zero` 接受带根位姿和关节位置的实时连续轨迹。第 0 帧供速度差分，
+随后至少需要 `encoder.frames` 帧，帧率与 `motion_fps` 一致。每次发布在后台
+批量编码。推理线程按轨迹起点取样，连续发布直接替换，进入和退出时按
+`transition_duration` 平滑过渡。具名动作仍由手动目录播放。
 
 ## 代码驱动动作选择器
 

@@ -130,7 +130,7 @@ cd ~/spacemit_robot
 - SuperMimic 动作目录的 `actions.<动作>.cancel_transition_duration` 可单独设置取消及模式交接时返回待命的时长；省略时使用目录的 `transition_duration`，不改变该动作的入场时长。播放中的取消保留原参考的推进，逐渐减小其权重并回到待命，关节速度包含原参考速度与过渡曲线导数。播放参考时，目标窗口从下一拍开始取未来 10 拍；静态待命不推进参考。
 - `rl_policy.onnx_infer.policies.<name>.policy_adapter.encoder`（SONIC 可选）：配置独立 encoder 的 `model_path`、`runtime`、`latent_dim` 和 `observation_term`。每拍先编码参考，再将 latent 写入 decoder 的同名自定义观测项；decoder 的第一段放当前 latent，第二段放本体历史，不将 latent 混入历史。encoder 的接口为 `obs_dict` → `encoded_tokens`，decoder 仍由普通 `PolicyExecutor` 执行。未配置 encoder 时兼容合并模型。
 - SONIC encoder 和 `sonic_planner` 规划器的 `runtime` 与策略执行器共用推理配置。CPU ONNX 可用 `worker_sched`、`worker_priority` 显式指定模型工作线程的调度，`affinity` 指定工作线程核心；调用线程仍由 `robot_base.threads` 配置。后台加载模型时，工作线程不会自动继承后来启动的 RL 调用线程的优先级。
-- `rl_policy.onnx_infer.policies.<name>.policy_adapter.planners`（SONIC / SuperMimic 可选，需同时配置 `catalog`）：该策略可用的参考动作规划器，名字对应 YAML 根节点 `motion_planners` 下的登记。进入 RL 后由操作端启动、停止；`policy_adapter.auto_planner` 可指定进入 RL 后自动启动的实时规划器。未启动规划器时策略按 `catalog` 的待命参考和目录动作运行。规划器的类别、登记字段、运行阶段和新增规划器类型的方法见 [`motion_planner/README.md`](motion_planner/README.md)。旧的 `policy_adapter.planner` 写法加载时报错并提示迁移方式。
+- `rl_policy.onnx_infer.policies.<name>.policy_adapter.planners`（SONIC / SuperMimic / BFM-Zero 可选，需同时配置 `catalog`）：该策略可用的参考动作规划器，名字对应 YAML 根节点 `motion_planners` 下的登记。进入 RL 后由操作端启动、停止；`policy_adapter.auto_planner` 可指定进入 RL 后自动启动的实时规划器。未启动规划器时策略按 `catalog` 的待命参考和目录动作运行。规划器的类别、登记字段、运行阶段和新增规划器类型的方法见 [`motion_planner/README.md`](motion_planner/README.md)。旧的 `policy_adapter.planner` 写法加载时报错并提示迁移方式。
 - `motion_planners.<name>`（`type: sonic_planner`）：SONIC kinematic planner，把速度指令转换为 tracker 参考。`model_path`、`runtime`、规划周期 `replan_interval`、提前量 `lookahead` 和输出帧率 `output_fps` 均由 YAML 配置。按 `check_interval`（默认 0.1 s）检查是否需要规划，期间的指令变化合并为最新值；推理超时跳过错过的检查拍，不补跑积压请求。`lookahead` 默认 0.04 s；指令不变时，行走按 `replan_interval`（默认 1 s）重规划，跑步按 `running_replan_interval`（0.1 s），爬行按 `crawling_replan_interval`（0.2 s），静止不定时重规划。这些间隔包含推理耗时，不是单次推理耗时。`allowed_pred_num_tokens` 默认开放 9–11 个 token。新轨迹从其起点（请求时刻加 `lookahead`）和发布时刻中较晚的一个开始，与正在跟踪的参考做 8 帧过渡；剩余时长不足时延长末帧以完成过渡。已过期的结果不发布，沿用旧参考并重新规划，停止时也等待有效的停步参考完成过渡。每次规划完成在 `control_sonic_planner.csv` 记录请求/完成时间、推理耗时、迟到量、参考停滞量和实际过渡帧数，`expired=1` 表示结果已丢弃；迟到或运动参考已播完（静止规划停在末帧属正常，不计入）时，每 10 秒最多在 `events.log` 警告一次。
 - `robot_base.threads.motion_planner`（可选）：规划器后台线程的 `cpu_id/cpu_affinity`、`sched`、`priority`、`lock_memory` 配置，在加载规划器前应用；CPU 推理线程池随之继承调度与核心范围，`sonic_planner` 的 `runtime.affinity` 可另把推理 worker 固定到指定 CPU。`motion_planners.<name>.thread` 可改用 `robot_base.threads` 下的其他配置名。规划模型默认在操作端首次启动规划器时于后台加载，并用站立、行走输入各预热一次，期间 tracker 保持待命参考；加载失败时规划器进入 FAILED，RL 继续运行。`preload: true` 改为在策略准备阶段加载，此时加载失败使该策略准备失败、不能切入。`events.log` 的 `SONIC planner model ready` 记录加载、预热耗时及 worker 实际落核。tracker 通过尝试加锁读取快照；锁忙时沿用上次快照并跳过状态更新，下一拍重试，不等待 planner 释放锁。planner 可配置为 `sched: idle` 等低于 tracker worker 的调度。未配置时使用普通后台调度和进程启动时的核心范围，不继承 control 的实时优先级或单核绑定。规划轨迹在锁外生成、拼接，以只读快照发布；tracker 只在快照更新时重新整理参考帧。
 - `rl_policy.onnx_infer.policies.<name>.command.limits`（可选）：应用层声明该策略接受的 `min_vx/max_vx/min_vy/max_vy/min_wz/max_wz`；未配置 `min_*` 时默认为对应的 `-max_*`，整个 limits 未配置时 HMI 和 Control 均拒绝速度命令
@@ -205,6 +205,10 @@ HMI 的 `x` 才能清除锁存。重复收到同一条已确认的恢复状态�
 - **目标位置限位：** `StateRL` 在关节映射和入场插值后按可选的逐关节上下限裁剪最终目标，配置错误会阻止策略加载。此限位不修改模型的 `last_action` 或动作平滑历史；`clip_actions` 另用于模型输出裁剪
 - **通用模型 I/O：** `PolicyExecutorConfig` 整体透传给 RL 组件；多输入输出、feedback、external 等拓扑由策略 YAML `model_io` 声明，common 无需复制底层字段
 - **策略协议适配：** `policy_adapter` 是 behavior_manager 的私有子模块；机器人自由度、关节映射和自定义观测维度由机型 YAML 透传，common 不固定具体机型维度
+- **仿真策略倾角：** 策略可设置 `sim_use_policy_attitude_limits: true`，在仿真 RL 控制期间将该策略的 `max_roll/max_pitch` 同时用于整机倾角检查。其他状态、实机和后端未知时仍使用整机门限；角速度和超时保护不变。
+- **BFM-Zero：** 适配器按目录提供行为向量 `latent_term`，并把裁剪、缩放后的上次动作写入 `previous_action_term`。执行器按 YAML 组装当前帧与历史。交接先请求待命目标，机身倾角与角速度持续低于配置阈值方可切出。接入实时规划器时，`encoder.skeleton` 提供父节点、固定变换和关节轴，按机器人关节顺序计算参考姿态和速度。`encoder.model_path` 指向带窗口平滑的编码器，输入为 `frames` 帧拼接的 `reference`，输出 `z` 包含 `frames - window_size + 1` 组行为向量。编码在规划器后台执行，推理线程按轨迹时间取样。
+  - 目录的 `action_names` 只列操作端可见的动作。`default_action` 需在 `actions` 定义，可以不在菜单中。单帧目标可设置正数 `hold_duration_s`，从请求被接受时开始计时，结束或取消时切回待命目标。未设置时保持至停止。待命和多帧片段不支持这个参数。
+  - 可选的 `policy_adapter.straight_tracking` 需要可靠的世界系基座平面位置和航向。`hip_pitch`、`knee`、`hip_yaw` 各填左右两个关节索引，按机器人顺序编号。纯前进时根据起步直线的横向偏差和航向误差，按两脚前后位置调整送入编码器的髋偏航角，不修改共享步态库。松杆或改向时解除。
 - **交互动作接管：** `joint_trajectory` adapter 在 RL 状态内部合并选择性关节轨迹，最终 applied action 回写策略观测；不会创建与 RL 并列的 FSM 状态
 - **SONIC 多动作：** 多个参考目录在进入 RL 前统一校验并加载；进入 RL 后保持默认参考首帧，HMI 选择动作时平滑切换参考输入，全身 action 始终由同一个 SONIC 模型输出
 - **动态策略切换：** POWER_OFF / DAMP 允许选择策略；HOME / ZERO 锁定当前策略。RL 内同组切换时先清零速度、后台准备目标，旧策略持续控制；准备成功后由当前适配器完成退出并交接。加载失败保留旧策略，状态切换或故障取消待处理交接
@@ -245,8 +249,8 @@ motion:
 | 内置 `ref_motion_phase` 的有限动作 | `motion_length` 结束 |
 | `joint_trajectory` | 当前轨迹收回完成 |
 | `mjlab` / `protomotions` 参考动作 | 待播放首帧，或当前动作末帧；循环动作等到本轮末帧 |
-| 带动作目录的 `sonic` / `supermimic` | 当前动作收回到待命参考 |
-| 规划器运行中的 `sonic` / `supermimic` | 规划器收到零速度并回到静止，参考过渡回待命 |
+| 带动作目录的 `sonic` / `supermimic` / `bfm_zero` | 当前动作收回到待命参考 |
+| 规划器运行中的 `sonic` / `supermimic` / `bfm_zero` | 规划器收到零速度并回到静止，参考过渡回待命 |
 | `stance_motion` / `history_actor` | 退出交互、返回站立或待命分支 |
 
 有限动作可通过 `return_policy` 自动返回另一策略；返回模型准备失败时保留当前控制，

@@ -151,6 +151,10 @@ ZeroTransitionConfig LoadZeroTransitionConfig(
 struct ActionReference {
     std::string file;
     std::array<double, 2> sim_tilt{};
+
+    bool operator!=(const ActionReference &other) const {
+        return file != other.file || sim_tilt != other.sim_tilt;
+    }
 };
 
 struct PreparedPolicyStates {
@@ -306,7 +310,7 @@ public:
     std::optional<PreparedPolicyStates> prepared_policy;
     std::vector<std::future<void>> retired_policies;
     std::string preparing_policy;
-    std::string preparing_reference;
+    ActionReference preparing_reference;
     bool policy_prepare_active = false;
     bool policy_prepare_failed = false;
     bool policy_runtime_ready = false;
@@ -486,7 +490,7 @@ public:
         const auto entry = input_recovery.find(policy_name);
         const std::string balance = entry == input_recovery.end() ? "" : entry->second.balance;
         preparing_policy = policy_name;
-        preparing_reference = reference.file;
+        preparing_reference = reference;
         policy_prepare_failed = false;
         policy_prepare_active = true;
         std::cout << "[BehaviorManager] 后台准备 RL 策略: "
@@ -603,7 +607,7 @@ public:
         if (!retired_policies.empty()) return;
         if (prepared_policy) {
             if (prepared_policy->policy_name != pending_policy ||
-                prepared_policy->reference.file != RequestedReference(pending_policy).file) {
+                prepared_policy->reference != RequestedReference(pending_policy)) {
                 RetirePolicy(std::move(prepared_policy->rl), std::move(prepared_policy->reserve));
                 prepared_policy.reset();
                 return;
@@ -636,7 +640,7 @@ public:
         }
 
         const std::string completed_policy = preparing_policy;
-        const std::string completed_reference = std::move(preparing_reference);
+        const auto completed_reference = std::move(preparing_reference);
         policy_prepare_active = false;
         preparing_policy.clear();
         try {
@@ -652,7 +656,7 @@ public:
                 RetirePolicy(std::move(states.rl), std::move(states.reserve));
                 return;
             }
-            if (states.policy_name != pending_policy || states.reference.file != RequestedReference(pending_policy).file) {
+            if (states.policy_name != pending_policy || states.reference != RequestedReference(pending_policy)) {
                 std::cout << "[BehaviorManager] 丢弃已过期的策略准备结果: "
                     << states.policy_name << std::endl;
                 RetirePolicy(std::move(states.rl), std::move(states.reserve));
@@ -667,7 +671,7 @@ public:
                     ": " + error.what(),
                 false);
             // A newer request may have replaced the failed asynchronous load.
-            if (completed_policy != pending_policy || completed_reference != RequestedReference(pending_policy).file) return;
+            if (completed_policy != pending_policy || completed_reference != RequestedReference(pending_policy)) return;
             if (policy_switch_status.phase == robot_base::PolicySwitchStatus::Phase::PREPARING) {
                 policy_switch_status.phase = robot_base::PolicySwitchStatus::Phase::FAILED;
                 policy_switch_status.detail = error.what();
@@ -1118,10 +1122,12 @@ public:
                     for (const auto &name : catalog["action_names"].as<std::vector<std::string>>()) {
                         const auto target = catalog["actions"][name]["policy"].as<std::string>();
                         const auto entry = catalog["actions"][name];
-                        if (entry["reference_file"]) {
+                        if (entry["reference_file"] || entry["sim_attitude_limits"]) {
                             ActionReference ref;
-                            ref.file = policy_adapter::ResolveActionReference(
-                                robot_dir, entry["reference_file"].as<std::string>());
+                            if (entry["reference_file"]) {
+                                ref.file = policy_adapter::ResolveActionReference(
+                                    robot_dir, entry["reference_file"].as<std::string>());
+                            }
                             if (entry["sim_attitude_limits"]) {
                                 ref.sim_tilt = entry["sim_attitude_limits"].as<std::array<double, 2>>();
                                 for (double v : ref.sim_tilt)

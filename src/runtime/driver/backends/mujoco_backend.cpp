@@ -18,6 +18,7 @@
 #endif
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -49,12 +50,19 @@ class SceneSensors {
 public:
     explicit SceneSensors(const std::string &yaml_path) {
         const auto yaml_file = robot_base::YamlFile::Load(yaml_path);
+        // Validate all bindings before any publisher starts its worker.
+        std::vector<std::pair<std::string, perception::SimDepthConfig>> bindings;
+        std::set<std::string> endpoints;
         auto add_depth = [&](const std::string &source, const std::string &endpoint,
                 const std::string &base, const std::string &preview_key) {
             perception::SimDepthConfig config;
             config.profile = perception::depth::LoadProfile(yaml_file, source);
             config.robot_root = yaml_file.Read<std::string>(source + ".robot_root").value();
             config.preview_endpoint = yaml_file.Read<std::string>(preview_key).value_or("");
+            if (endpoint.empty() || !endpoints.insert(endpoint).second)
+                throw std::runtime_error("empty or duplicate simulation depth endpoint: " + endpoint);
+            if (!config.preview_endpoint.empty() && !endpoints.insert(config.preview_endpoint).second)
+                throw std::runtime_error("duplicate simulation depth preview endpoint: " + config.preview_endpoint);
             config.fps = yaml_file.Read<double>(base + "fps").value_or(config.fps);
             config.latency_s = yaml_file.Read<double>(base + "latency_s").value_or(config.latency_s);
             const std::string defects = base + "degradation.";
@@ -73,8 +81,7 @@ public:
             config.hold_frames = yaml_file.Read<int>(defects + "hold_frames").value_or(config.hold_frames);
             config.noise_std_m = yaml_file.Read<double>(defects + "noise_std_m").value_or(config.noise_std_m);
             config.Validate();
-            depths_.push_back(std::make_unique<perception::MujocoDepthPublisher>(
-                endpoint, config));
+            bindings.emplace_back(endpoint, std::move(config));
         };
         const auto primary = yaml_file.Read<std::string>("simulation.mujoco.depth_stream").value_or("perception.depth");
         const auto endpoint = yaml_file.Read<std::string>("simulation.mujoco.depth_endpoint");
@@ -82,12 +89,17 @@ public:
             add_depth(primary, endpoint.value_or(yaml_file.Read<std::string>(primary + ".endpoint")
                 .value_or("tcp://127.0.0.1:5560")), "simulation.mujoco.depth.", "simulation.mujoco.preview_endpoint");
         const std::string extras = "simulation.mujoco.additional_depth_streams";
+        std::set<std::string> streams{primary};
         for (std::size_t i = 0; yaml_file.Contains(extras + "[" + std::to_string(i) + "]"); ++i) {
             const auto key = extras + "[" + std::to_string(i) + "].";
-            const auto stream = yaml_file.Read<std::string>(key + "stream").value();
-            add_depth(stream, yaml_file.Read<std::string>(stream + ".sim_endpoint").value(),
+            const auto stream = yaml_file.Read<std::string>(key + "stream").value_or("");
+            if (stream.empty() || !streams.insert(stream).second)
+                throw std::runtime_error("empty or duplicate simulation depth stream at " + key + "stream: " + stream);
+            add_depth(stream, yaml_file.Read<std::string>(stream + ".sim_endpoint").value_or(""),
                 key, key + "preview_endpoint");
         }
+        for (const auto &[address, config] : bindings)
+            depths_.push_back(std::make_unique<perception::MujocoDepthPublisher>(address, config));
         prepare_depth_ = !depths_.empty();
         for (auto &camera : perception::LoadSimCameras(yaml_file))
             colors_.push_back(std::make_unique<perception::MujocoCameraPublisher>(std::move(camera)));

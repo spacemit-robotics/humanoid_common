@@ -480,6 +480,7 @@ void TestStartupModes() {
     for (bool seat : {false, true}) {
         Config config;
         config.token = "seat-test";
+        config.policies.push_back({"stand", false, {-0.2, 0, -1}, {0.7, 0, 1}, {}});
         config.seat_environments = {seat, seat};
         const auto signal = std::filesystem::temp_directory_path() /
             ("sim_startup_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -526,11 +527,22 @@ void TestStartupModes() {
         assert(!call("startup", {{"mode", "invalid"}}).at("ok"));
         status.mode = Mode::DAMP;
         service.UpdateStatus(status, {});
-        if (seat) assert(!call("state", home).at("ok"));
+        if (seat) {
+            using Phase = robot_base::PolicySwitchStatus::Phase;
+            assert(call("policy", {{"policy", "stand"}}).at("ok"));
+            status.policy_switch = {service.Command().policy_request_sequence, Phase::PREPARING, "stand", {}};
+            service.UpdateStatus(status, {});
+            assert(!call("state", home).at("ok"));
+            status.policy_switch.phase = Phase::READY;
+            service.UpdateStatus(status, {});
+            assert(!call("state", home).at("ok"));  // Still waiting for posture.
+        }
         assert(!call("startup", seated).at("ok"));
         status.seat_ready = seat;
         service.UpdateStatus(status, {});
+        assert(service.Command().key == 0);  // No delayed execution of an earlier request.
         assert(call("state", home).at("ok"));
+        assert(service.Command().key == 4);
         status.mode = Mode::HOME;
         status.seat_ready = false;
         status.interaction.progress = 0;

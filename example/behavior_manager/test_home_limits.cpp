@@ -9,6 +9,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "behavior_fsm.h"
@@ -21,7 +22,19 @@ void Require(bool value) {
 }
 
 void TestSeatPosture() {
-    const behavior_manager::SeatPosture posture{{0, 2}, {1, 3}};
+    const std::vector<std::string> joints{"lh", "lk", "rh", "rk"};
+    auto config = YAML::Load("hip_pitch_joints: [lh, rh]\nknee_joints: [lk, rk]");
+    const auto posture = behavior_manager::LoadSeatPosture(config, joints);
+    for (const char *knees : {"[lh, rk]", "[lk, lh]", "[rh, rk]", "[lk, rh]", "[lk, lk]"}) {
+        config["knee_joints"] = YAML::Load(knees);
+        bool rejected = false;
+        try {
+            behavior_manager::LoadSeatPosture(config, joints);
+        } catch (const std::runtime_error &error) {
+            rejected = std::string(error.what()).find("duplicate seat joint") != std::string::npos;
+        }
+        Require(rejected);
+    }
     auto s = robot_base::RobotData::Create(4);
     // Hardware has joint and IMU feedback but no seat or world position measurement.
     for (double offset : {0.0, 2.5, -4.0}) {

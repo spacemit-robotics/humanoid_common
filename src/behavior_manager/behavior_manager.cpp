@@ -1063,10 +1063,10 @@ public:
                 !yaml_file.Contains("behavior_manager.seat.enabled_in"))
                 throw std::runtime_error("seat requires floating-base RL and explicit enabled_in");
             seat_environments = robot_base::EnvironmentSet::FromYaml(yaml_file, "behavior_manager.seat.enabled_in");
-            const auto file = robot_dir + "/" + *profile;
-            seat = LoadSeatPosture(file, zero_transition_config.joint_names);
-            alternate_home = CreateSeatState(file, *seat, false, home_lower, home_upper);
-            alternate_zero = CreateSeatState(file, *seat, true, home_lower, home_upper);
+            const auto config = YAML::LoadFile(robot_dir + "/" + *profile);
+            seat = LoadSeatPosture(config, zero_transition_config.joint_names);
+            alternate_home = CreateSeatState(config, *seat, false, home_lower, home_upper);
+            alternate_zero = CreateSeatState(config, *seat, true, home_lower, home_upper);
         }
         fsm.AddState(StateName::HOME,
             CreateStateHome(default_joint_pos, home_gain_ramp_duration,

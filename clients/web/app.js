@@ -391,8 +391,11 @@ function render() {
     const progress = Math.round(status.interaction.progress * 100);
     const detail = {
       POWER_OFF:status.environment === "sim" ? "坐姿启动 · 等待阻尼（复位时自动松手）" : "请扶稳上身 · 等待阻尼",
-      DAMP:status.policy !== "stand" ? "请先选择常规运控（LocoMode）" : waitingForPosture ? (status.environment === "sim" ? "等待双腿屈曲并停稳 · 已滑落请按 Backspace" :
-        "请扶稳上身，等待双腿屈曲并停稳") : "下一步 · 坐姿复位",
+      DAMP:busy && status.request.operation === "policy" ? "等待策略切换完成" :
+        status.policy !== "stand" ? "请先选择常规运控（LocoMode）" :
+        !waitingForPosture ? "下一步 · 坐姿复位" :
+        status.environment === "sim" ? "等待常规运控就绪、双腿屈曲并停稳 · 已滑落请按 Backspace" :
+        "请扶稳上身，等待常规运控就绪、双腿屈曲并停稳",
       HOME:sittingReady ? "坐姿保持" : "坐姿调整 " + progress + "%",
       ZERO:status.zero_ready ? "站稳 · 坐下前请确认凳子位置" : "起身 " + progress + "%",
       RL:status.policy !== "stand" ? "回座前请切换常规运控（LocoMode）" :

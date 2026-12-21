@@ -43,8 +43,7 @@ bool SeatPosture::Still(const robot_base::RobotData &s) {
         std::all_of(s.gyro.begin(), s.gyro.end(), slow);
 }
 
-SeatPosture LoadSeatPosture(const std::string &profile, const std::vector<std::string> &joint_names) {
-    const auto config = YAML::LoadFile(profile);
+SeatPosture LoadSeatPosture(const YAML::Node &config, const std::vector<std::string> &joint_names) {
     auto indices = [&](const char *key) {
         const auto names = config[key].as<std::array<std::string, 2>>();
         std::array<size_t, 2> result{};
@@ -56,7 +55,12 @@ SeatPosture LoadSeatPosture(const std::string &profile, const std::vector<std::s
         if (result[0] == result[1]) throw std::runtime_error("duplicate seat joint");
         return result;
     };
-    return {indices("hip_pitch_joints"), indices("knee_joints")};
+    const SeatPosture posture{indices("hip_pitch_joints"), indices("knee_joints")};
+    for (const auto hip : posture.hips) {
+        if (hip == posture.knees[0] || hip == posture.knees[1])
+            throw std::runtime_error("duplicate seat joint in hip and knee mappings: " + joint_names[hip]);
+    }
+    return posture;
 }
 
 namespace {
@@ -69,10 +73,9 @@ double Smooth(double u) {
 
 class SeatState final : public State {
 public:
-    SeatState(const std::string &path, const SeatPosture &posture, bool rise,
+    SeatState(const YAML::Node &config, const SeatPosture &posture, bool rise,
         const Vector &lower, const Vector &upper)
         : posture_(posture), rise_(rise), lower_(lower), upper_(upper) {
-        auto config = YAML::LoadFile(path);
         if (lower.empty() || upper.size() != lower.size()) throw std::runtime_error("seat requires joint limits");
         auto read = [&](const char *key, bool gains) {
             auto v = config[key].as<Vector>();
@@ -193,7 +196,7 @@ private:
 };
 }  // namespace
 
-std::unique_ptr<State> CreateSeatState(const std::string &profile, const SeatPosture &posture, bool rise,
+std::unique_ptr<State> CreateSeatState(const YAML::Node &profile, const SeatPosture &posture, bool rise,
         const std::vector<double> &lower, const std::vector<double> &upper) {
     return std::make_unique<SeatState>(profile, posture, rise, lower, upper);
 }

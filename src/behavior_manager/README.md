@@ -208,6 +208,8 @@ HMI 的 `x` 才能清除锁存。重复收到同一条已确认的恢复状态�
 - **仿真策略倾角：** 策略可设置 `sim_use_policy_attitude_limits: true`，在仿真 RL 控制期间将该策略的 `max_roll/max_pitch` 同时用于整机倾角检查。其他状态、实机和后端未知时仍使用整机门限；角速度和超时保护不变。
 - **BFM-Zero：** 适配器按目录提供行为向量 `latent_term`，并把裁剪、缩放后的上次动作写入 `previous_action_term`。执行器按 YAML 组装当前帧与历史。交接先请求待命目标，机身倾角与角速度持续低于配置阈值方可切出。接入实时规划器时，`encoder.skeleton` 提供父节点、固定变换和关节轴，按机器人关节顺序计算参考姿态和速度。`encoder.model_path` 指向带窗口平滑的编码器，输入为 `frames` 帧拼接的 `reference`，输出 `z` 包含 `frames - window_size + 1` 组行为向量。编码在规划器后台执行，推理线程按轨迹时间取样。
   - 目录的 `action_names` 只列操作端可见的动作。`default_action` 需在 `actions` 定义，可以不在菜单中。单帧目标可设置正数 `hold_duration_s`，从请求被接受时开始计时，结束或取消时切回待命目标。未设置时保持至停止。待命和多帧片段不支持这个参数。
+  - 可选的 `policy_adapter.sim_only_action_limits` 只对显式标记 `enabled_in: [sim]` 的非待命动作生效。仅在仿真中，整机和策略检查会随已应用的目标同步使用其中的 `max_roll` 和 `max_pitch`。保持动作停止后，起身期间显示 BLEND_OUT，站稳或达到 `recovery_timeout_s` 后恢复普通限制。起身时不接受新动作和规划器接管。三个参数都须是有限正数。不能同时设置 `sim_use_policy_attitude_limits: true`。
+  - 可选的 `policy_adapter.velocity_smoothing_joint` 指定 `robot_base.joint_names` 中的一个关节，省略时关闭。仅在 BFM-Zero 推理副本中对该关节速度做三帧加权平均（从旧到新为 1/4、1/2、1/4），当前观测与历史使用同一个值。进入策略、设备时间回退或采样间隔超过 1.5 个推理周期时重新开始，第一帧直通，第二帧取两帧均值。驱动和规划器仍使用原始反馈。
   - 可选的 `policy_adapter.straight_tracking` 需要可靠的世界系基座平面位置和航向。`hip_pitch`、`knee`、`hip_yaw` 各填左右两个关节索引，按机器人顺序编号。纯前进时根据起步直线的横向偏差和航向误差，按两脚前后位置调整送入编码器的髋偏航角，不修改共享步态库。松杆或改向时解除。
 - **交互动作接管：** `joint_trajectory` adapter 在 RL 状态内部合并选择性关节轨迹，最终 applied action 回写策略观测；不会创建与 RL 并列的 FSM 状态
 - **SONIC 多动作：** 多个参考目录在进入 RL 前统一校验并加载；进入 RL 后保持默认参考首帧，HMI 选择动作时平滑切换参考输入，全身 action 始终由同一个 SONIC 模型输出

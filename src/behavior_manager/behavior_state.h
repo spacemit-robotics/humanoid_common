@@ -12,6 +12,9 @@
 #ifndef BEHAVIOR_STATE_H
 #define BEHAVIOR_STATE_H
 
+#include <array>
+#include <optional>
+
 #include "../include/behavior_manager.h"
 
 namespace behavior_manager {
@@ -42,6 +45,7 @@ public:
     virtual void EnableInputFallback() {}
     virtual robot_base::PolicyInputStatus InputStatus() const { return {}; }
     virtual bool PolicyFinished() const { return false; }
+    virtual std::optional<std::array<double, 2>> SimulationActionLimits() const { return std::nullopt; }
     virtual void OnPolicyHandoff() { OnEnter(); }
     // 当前状态是否已满足进入 RL 的前置条件（仅 ZERO 覆盖）
     virtual bool ReadyForRl() const { return false; }

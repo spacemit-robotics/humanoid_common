@@ -50,6 +50,7 @@ public:
                 throw std::invalid_argument("invalid gait standby posture");
             standby_ = Eigen::Map<const Eigen::VectorXf>(ctx.standby_joint_pos.data(), joints_);
         }
+        stand_height_ = static_cast<float>(yaml.Read<double>(ctx.config_base + ".stand_height").value_or(0.0));
         durations_.assign(joints_, .24F);
         for (int j : yaml.Read<std::vector<int>>(ctx.config_base + ".arm_joints").value_or(std::vector<int>{})) {
             if (j < 0 || j >= joints_) throw std::invalid_argument("invalid gait arm joint");
@@ -94,7 +95,11 @@ public:
     void Start(const robot_base::RobotData &r, double time) override {
         if (standby_.size()) home_ = standby_;
         else home_ = Eigen::Map<const Eigen::VectorXd>(r.joint_pos.data(), joints_).cast<float>();
-        height_ = r.base_pos[2];
+        // Whole-body hardware reports zero for unavailable base position. Blending that
+        // zero into mocap height creates a spurious vertical velocity at every start/stop.
+        height_ = r.base_pos[2] > 0.0 ? static_cast<float>(r.base_pos[2]) : stand_height_;
+        if (!std::isfinite(height_) || height_ <= 0.F)
+            throw std::invalid_argument("gait planner needs a positive stand_height without base height");
         heading_ = r.rpy[2];
         last_time_ = time;
         switch_time_ = time;
@@ -306,6 +311,7 @@ private:
     std::vector<std::vector<float>> clips_;
     std::vector<Vec> typical_;
     Eigen::VectorXf home_, standby_;
+    float stand_height_ = 0;
     float height_ = 0;
     Choice source_;
     float heading_ = 0;

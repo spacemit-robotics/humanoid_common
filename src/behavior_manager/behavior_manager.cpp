@@ -758,7 +758,10 @@ public:
             double roll_limit = safety_monitor.max_roll;
             double pitch_limit = safety_monitor.max_pitch;
             if (state == StateName::RL && sensor.environment == robot_base::RuntimeEnvironment::SIMULATION) {
-                if (active_reference.sim_tilt[0] > 0) {
+                if (const auto limits = fsm.SimulationActionLimits()) {
+                    roll_limit = (*limits)[0];
+                    pitch_limit = (*limits)[1];
+                } else if (active_reference.sim_tilt[0] > 0) {
                     roll_limit = active_reference.sim_tilt[0];
                     pitch_limit = active_reference.sim_tilt[1];
                 } else if (const auto it = sim_attitude_limits.find(active_policy); it != sim_attitude_limits.end()) {
@@ -1089,6 +1092,8 @@ public:
                 }
                 const auto policy = node.second;
                 if (policy["sim_use_policy_attitude_limits"].as<bool>(false)) {
+                    if (policy["policy_adapter"] && policy["policy_adapter"]["sim_only_action_limits"])
+                        throw std::runtime_error(pname + ": conflicting simulation attitude limits");
                     const double roll = policy["max_roll"].as<double>();
                     const double pitch = policy["max_pitch"].as<double>();
                     if (!std::isfinite(roll) || !std::isfinite(pitch) || roll <= 0 || pitch <= 0)

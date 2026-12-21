@@ -377,6 +377,51 @@ rl_policy::PolicyExecutorConfig MakeSonicProbePolicyConfig(
     return config;
 }
 
+void TestBfmVelocitySmoothing() {
+    const TempReference latent("bfm_stand", std::string(sizeof(float), '\0'));
+    Config config;
+    config.type = "bfm_zero";
+    config.reference_motion_catalog.default_action = "stand";
+    auto &entry = config.reference_motion_catalog.actions.emplace_back();
+    entry.name = "stand";
+    entry.file = latent.Path().string();
+    auto &bfm = config.bfm_zero;
+    bfm.latent_term = "z";
+    bfm.previous_action_term = "previous";
+    bfm.action_multiplier = 1;
+    bfm.handoff_max_tilt = bfm.handoff_max_gyro = bfm.handoff_settle_s = 0.5;
+    rl_policy::PolicyExecutorConfig policy;
+    policy.action_joint_index = {1, 0};
+    policy.action_blend_ratio = 1;
+    policy.clip_actions = {1};
+    policy.custom_array_dims = {{"z", 1}, {"previous", 2}};
+    auto adapter = Create(config, policy);
+    const auto robot = robot_base::RobotData::Create(2);
+    auto check = [&](double time, double raw, double expected) {
+        std::vector<double> velocity{3, raw};
+        adapter->FilterObservationVelocity(time, 0.02, velocity);
+        Require(velocity[0] == 3 && velocity[1] == expected, "Incorrect BFM velocity observation");
+    };
+    adapter->Reset(robot);
+    check(0, 4, 4);
+    check(0.02, -4, -4);  // No opt-in.
+    bfm.velocity_smoothing_joint = 1;
+    adapter = Create(config, policy);
+    adapter->Reset(robot);
+    check(0, 4, 4);
+    check(0.02, -4, 0);
+    check(0.04, 4, 0);
+    check(0.06, -4, 0);
+    check(0.08, 0, -1);
+    check(0.12, 6, 6);  // Missed a sample.
+    check(0.14, 2, 4);
+    check(0.16, 2, 3);
+    check(0.18, 2, 2);
+    adapter->Reset(robot);
+    check(0.20, -8, -8);
+    check(0.10, 1, 1);  // Device clock restarted.
+}
+
 void TestHistoryActorCommands() {
     const TempSonicOnnx gait_model(
         "CAg6cQoXCgNjbWQSBmFjdGlvbiIISWRlbnRpdHkSDWNvbW1hbmRfcHJvYmVaFQoDY21kEg4K"
@@ -2585,6 +2630,7 @@ int main(int argc, char **argv) {
             return 2;
         }
         fake_planners::Register();
+        TestBfmVelocitySmoothing();
         TestHistoryActorCommands();
         TestProtomotionsDynamicDimensions();
         TestMjlabZip64AndUnicodeMetadata();

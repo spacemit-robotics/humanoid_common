@@ -503,6 +503,15 @@ void TestSeatSimulation() {
         status.zero_ready = false;
         service.UpdateStatus(status, {});
         assert(service.Catalog().at("seat_sim") == seat && !call("state", home).at("ok"));
+        status.mode = Mode::DAMP;
+        service.UpdateStatus(status, {});
+        if (seat) assert(!call("state", home).at("ok"));
+        status.interaction.progress = seat ? 1.0f : 0.0f;
+        service.UpdateStatus(status, {});
+        assert(call("state", home).at("ok"));
+        status.mode = Mode::HOME;
+        status.interaction.progress = 0;
+        service.UpdateStatus(status, {});
         status.mode = Mode::RL;
         service.UpdateStatus(status, {});
         assert(!call("state", home).at("ok"));

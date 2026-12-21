@@ -365,6 +365,7 @@ function render() {
   const seated = seat && status.state === "HOME";
   const aligned = returning && status.policy === "stand" && status.interaction.phase === "IDLE" &&
     status.interaction.progress >= 1;
+  const outsideSeat = seat && status.state === "DAMP" && status.interaction.progress < 1;
   const sittingReady = seated && status.interaction.progress >= 1;
   document.querySelector('[data-state="HOME"] strong').textContent =
     returning ? "坐回凳子" : seat ? "坐姿复位" : "复位";
@@ -372,7 +373,8 @@ function render() {
   if (seat) {
     const progress = Math.round(status.interaction.progress * 100);
     const detail = {
-      POWER_OFF:"启动凳 · 等待阻尼", DAMP:"下一步 · 坐姿复位",
+      POWER_OFF:"启动凳 · 等待阻尼",
+      DAMP:outsideSeat ? "未在凳上停稳 · 已滑落请在仿真窗口按 Backspace" : "下一步 · 坐姿复位",
       HOME:sittingReady ? "坐稳待命" : "坐姿调整 " + progress + "%",
       ZERO:status.zero_ready ? "站稳 · 可坐回或进入运控" : "起身 " + progress + "%",
       RL:status.policy !== "stand" ? "回座前请切换常规运控（LocoMode）" :
@@ -392,6 +394,7 @@ function render() {
     b.classList.toggle("active", status?.state === target);
     if (target === 'POWER_OFF') b.disabled = !owns;
     else if (target === 'DAMP') b.disabled = !owns || status.state === 'DAMP' || status.state === 'SAFETY';
+    else if (target === "HOME" && outsideSeat) b.disabled = true;
     else if (target === "HOME" && returning)
       b.disabled = !owns || busy || fault?.latched || (status.state === "ZERO" ? !status.zero_ready : !aligned);
     else if (target === "ZERO" && seated) b.disabled = !owns || busy || fault?.latched || !sittingReady;

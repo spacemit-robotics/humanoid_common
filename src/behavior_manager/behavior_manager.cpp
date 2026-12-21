@@ -1679,7 +1679,9 @@ robot_base::FaultStatus BehaviorManagerClass::CurrentFault() const {
 robot_base::InteractionStatus
 BehaviorManagerClass::CurrentInteractionStatus() const {
     auto status = impl_->MergedInteractionStatus();
-    // The seat scene uses idle progress for the alignment dwell, without changing the wire format.
+    // In the seat scene, idle progress reports whether the corresponding HOME request can start.
+    if (impl_->seat_sim && impl_->fsm.CurrentState() == StateName::DAMP)
+        status.progress = SeatAlignment::Matches(impl_->sensor, impl_->seat_sim->seated) ? 1.0f : 0.0f;
     if (impl_->seat_sim && impl_->fsm.CurrentState() == StateName::RL &&
         status.phase == robot_base::InteractionStatus::Phase::IDLE && impl_->active_policy == "stand")
         status.progress = static_cast<float>(std::min(1.0, impl_->seat_aligned_s / 0.4));

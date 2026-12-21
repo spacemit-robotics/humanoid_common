@@ -130,6 +130,10 @@ async function main() {
         assert.equal(h.element("fault-detail").textContent, fault.detail);
         h.status({state: "POWER_OFF", environment: "sim"});
         assert.match(h.element("fsm-note").textContent, /等待阻尼/);
+        h.status({state: "DAMP", environment: "sim", interaction: {progress: 0}});
+        assert.match(h.element("fsm-note").textContent, /Backspace/);
+        h.status({state: "DAMP", environment: "sim", interaction: {progress: 1}});
+        assert.match(h.element("fsm-note").textContent, /坐姿复位/);
     }
     {
         const h = harness(), socket = await h.ready();

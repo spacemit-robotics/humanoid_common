@@ -1070,7 +1070,8 @@ Json Service::Handle(uint64_t session, const Json &request) {
             int key = 0;
             if (target == "POWER_OFF") key = -1;
             if (target == "DAMP" && mode != M::SAFETY) key = 1;
-            if (target == "HOME" && mode == M::DAMP) key = 4;
+            if (target == "HOME" && mode == M::DAMP &&
+                (!config_.seat_sim || status_.interaction.progress >= 1)) key = 4;
             if (target == "HOME" && config_.seat_sim &&
                 status_.environment == robot_base::RuntimeEnvironment::SIMULATION &&
                 ((mode == M::ZERO && status_.zero_ready) ||

@@ -817,6 +817,7 @@ TUI、Web、Android 共用此目录，不需要为机型编写新界面。
 - **sim2sim 模式**：`control_sim2sim_runtime` 始终发 `ControlMode::RL`
 - 常规 MuJoCo 启动在进入 `RL` 时取消悬挂，进入 `POWER_OFF` 或 `DAMP` 时启用悬挂。
 - 坐姿仿真（`start_seated`）关闭悬挂。场景应提供名为 `startup_support` 的初始躯干约束，模拟操作员扶稳上身。首次坐姿复位 4 秒后或提前退出复位时释放。只有重置场景才重新启用。
+  缺少 `Simulator::ReleaseEquality` 接口的旧版 `mujoco_sim` 仍可用于普通仿真，坐姿仿真会在加载前报错。请先更新并编译 MuJoCo 组件，再重新编译 humanoid_common。
 - **whole_body driver**：转换为整机控制模式，并由组件本地安全门控与 watchdog 约束
 
 设计原则：跨层接口字段必须用通用语义，禁止携带某一具体后端（mujoco 悬挂等）的私有概念。

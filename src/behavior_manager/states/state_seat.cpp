@@ -106,6 +106,13 @@ public:
                     throw std::runtime_error("seat target outside joint limits");
             }
         }
+        // Check nominal leg targets at neutral attitude. Completion still requires measured feedback.
+        robot_base::RobotData target;
+        target.joint_pos = hold_;
+        if (!posture_.Seated(target)) throw std::runtime_error("seat hold requires seated leg targets");
+        target.joint_pos.assign(frames_.back().begin() + 1, frames_.back().end());
+        if (rise_ && !posture_.Standing(target)) throw std::runtime_error("seat rise must end standing");
+        if (!rise_ && !posture_.Seated(target)) throw std::runtime_error("seat sit must end seated");
     }
 
     std::string EntryError(const robot_base::RobotData &s) const override {

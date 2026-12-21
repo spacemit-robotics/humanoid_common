@@ -132,6 +132,7 @@ private:
     bool PolicyEnabled(const std::string &policy) const;
     bool ActionEnabled(const std::string &policy, const std::string &action) const;
     bool SeatEnabled() const;
+    bool CanSitDown() const;
     bool restarting_ = false;
     std::string EnvironmentMessage(const std::string &item) const;
     Config config_;

@@ -480,6 +480,8 @@ void TestStartupModes() {
     for (bool seat : {false, true}) {
         Config config;
         config.token = "seat-test";
+        config.status_timeout = 2;
+        config.lease_ms = 3000;
         config.policies.push_back({"stand", false, {-0.2, 0, -1}, {0.7, 0, 1}, {}});
         config.seat_environments = {seat, seat};
         const auto signal = std::filesystem::temp_directory_path() /
@@ -560,9 +562,20 @@ void TestStartupModes() {
         assert(call("state", sit).at("ok") == seat);
         if (!seat) continue;
         assert(service.Command().key == robot_base::kCommandSitDown);
+        assert(call("velocity", {{"vx", 0.1}, {"vy", 0}, {"wz", 0}}).at("ok"));
+        assert(service.Snapshot().request.phase == "cancelled" && service.Command().key == 0);
+        assert(call("velocity", {{"vx", 0}, {"vy", 0}, {"wz", 0}}).at("ok"));
+        assert(call("state", sit).at("ok"));
+        service.MarkCommandSent();
+        // A delayed acknowledgement can arrive after 500 ms with feedback and control still valid.
+        std::this_thread::sleep_for(std::chrono::milliseconds(550));
+        service.Tick();
+        assert(service.Snapshot().request.phase == "accepted");
+        assert(service.Command().key == robot_base::kCommandSitDown);
         status.mode = Mode::HOME;
         status.interaction.progress = 0.9f;
         service.UpdateStatus(status, {});
+        assert(service.Snapshot().request.phase == "completed" && service.Command().key == 0);
         assert(!call("state", {{"state", "ZERO"}}).at("ok"));
         status.interaction.progress = 1;
         status.seat_ready = false;
@@ -576,6 +589,13 @@ void TestStartupModes() {
         status.zero_ready = true;
         service.UpdateStatus(status, {});
         assert(!call("state", home).at("ok"));
+        assert(call("state", sit).at("ok"));
+        status.seat_ready = false;
+        service.UpdateStatus(status, {});
+        assert(service.Snapshot().request.phase == "cancelled" && service.Command().key == 0);
+        status.seat_ready = true;
+        service.UpdateStatus(status, {});
+        assert(service.Command().key == 0);
         assert(call("state", sit).at("ok"));
         status.mode = Mode::HOME;
         service.UpdateStatus(status, {});

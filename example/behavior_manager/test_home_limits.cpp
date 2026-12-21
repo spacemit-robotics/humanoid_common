@@ -55,6 +55,41 @@ void TestSeatPosture() {
     Require(!posture.Standing(s));
 }
 
+void TestSeatTargets() {
+    using Vector = std::vector<double>;
+    const behavior_manager::SeatPosture posture{{0, 2}, {1, 3}};
+    const Vector seated{-1.2, 1.7, -1.2, 1.7}, standing{-0.3, 0.5, -0.3, 0.5};
+    auto profile = YAML::Load("rl_entry_duration: 0.1");
+    for (const auto *key : {"kp", "kd", "hold_kp", "hold_kd"}) profile[key] = Vector(4, 1);
+    profile["hold"] = seated;
+    for (bool rise : {false, true}) {
+        const char *key = rise ? "rise" : "sit";
+        Vector start = rise ? seated : standing, end = rise ? standing : seated;
+        start.insert(start.begin(), 0);
+        end.insert(end.begin(), 1);
+        profile[key] = std::vector<Vector>{start, end};
+        auto load = [&] {
+            return behavior_manager::CreateSeatState(profile, posture, rise, Vector(4, -2), Vector(4, 2));
+        };
+        Require(load() != nullptr);
+        auto reject = [&](const std::string &field) {
+            try {
+                load();
+            } catch (const std::runtime_error &error) {
+                Require(std::string(error.what()).find(field) != std::string::npos);
+                return;
+            }
+            Require(false);
+        };
+        profile[key][1][rise ? 4 : 1] = rise ? 1.0 : -0.8;  // In limits but at the wrong posture boundary.
+        reject(key);
+        profile[key][1] = end;
+        profile["hold"] = standing;
+        reject("hold");
+        profile["hold"] = seated;
+    }
+}
+
 void TestEntry(bool bounded) {
     auto sensor = robot_base::RobotData::Create(2);
     sensor.joint_pos = {0.269196, -0.266339};
@@ -87,6 +122,7 @@ void TestEntry(bool bounded) {
 
 int main() {
     TestSeatPosture();
+    TestSeatTargets();
     TestEntry(true);
     TestEntry(false);
     const double nan = std::numeric_limits<double>::quiet_NaN();

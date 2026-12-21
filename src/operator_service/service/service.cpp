@@ -483,6 +483,16 @@ bool Service::SeatEnabled() const {
     return status_.environment != robot_base::RuntimeEnvironment::UNKNOWN &&
         config_.seat_environments.Allows(status_.environment);
 }
+bool Service::CanSitDown() const {
+    using M = robot_base::ControlMode;
+    if (!SeatEnabled() || !status_.seat_ready || !status_.hmi_connected || fault_.active || fault_.latched)
+        return false;
+    if (status_.mode == M::ZERO) return status_.seated_startup && status_.zero_ready;
+    return status_.mode == M::RL && (status_.seated_startup ||
+        status_.environment == robot_base::RuntimeEnvironment::REAL) && status_.active_policy == "stand" &&
+        status_.interaction.phase == robot_base::InteractionStatus::Phase::IDLE &&
+        command_.vx == 0 && command_.vy == 0 && command_.wz == 0;
+}
 std::string Service::EnvironmentMessage(const std::string &item) const {
     return item + " is not enabled in the " + robot_base::RuntimeEnvironmentName(status_.environment) +
         " environment";
@@ -692,6 +702,8 @@ void Service::UpdateStatus(const robot_base::ControlStatus &status, const robot_
         if (pending_target_ == StateName(status.mode) && (status.mode != source_mode_ || command_sent_))
             Finish("completed", "control entered requested state");
         else if (status.mode != source_mode_) Finish("rejected", "control entered a different state");
+        else if (command_.key == robot_base::kCommandSitDown && !CanSitDown())
+            Finish("cancelled", "seat return prerequisites changed");
     } else if (result_.operation == "policy" &&
         status.policy_switch.sequence == command_.policy_request_sequence &&
         status.policy_switch.policy == pending_target_) {
@@ -1049,6 +1061,8 @@ Json Service::Handle(uint64_t session, const Json &request) {
                 return fail("bad_request", "invalid velocity or validity period");
             if (result_.phase == "accepted" && result_.operation == "policy")
                 return ReplyTo(id, true, "ok", "stopping for policy switch");
+            if (command_.key == robot_base::kCommandSitDown && (vx != 0 || vy != 0 || wz != 0))
+                Finish("cancelled", "motion input cancelled pending seat return");
             if (motion_rearm_sequence_ != 0) {
                 // Only an explicit neutral input from the current owner confirms this episode.
                 // Neither automatic zeroing nor clamping a nonzero request to zero is a confirmation.
@@ -1115,12 +1129,7 @@ Json Service::Handle(uint64_t session, const Json &request) {
             // A generic HOME shortcut (e.g. from a gamepad) must never start a descent.
             if (target == "HOME" && !sit_down && mode == M::DAMP &&
                 (!status_.seated_startup || (SeatEnabled() && status_.seat_ready))) key = 4;
-            if (sit_down && SeatEnabled() && status_.seat_ready &&
-                ((mode == M::ZERO && status_.seated_startup && status_.zero_ready) ||
-                (mode == M::RL && (status_.seated_startup || status_.environment == robot_base::RuntimeEnvironment::REAL) &&
-                    status_.active_policy == "stand" &&
-                    status_.interaction.phase == robot_base::InteractionStatus::Phase::IDLE &&
-                    command_.vx == 0 && command_.vy == 0 && command_.wz == 0))) {
+            if (sit_down && CanSitDown()) {
                 ClearVelocity(true);
                 key = robot_base::kCommandSitDown;
             }
@@ -1242,8 +1251,11 @@ Json Service::Handle(uint64_t session, const Json &request) {
         }
         result_ = {result_.sequence + 1, op, op == "reference_start" ? "sent" : "accepted", "request sent to control"};
         command_sent_ = false;
-        const bool seat_return = command_.key == robot_base::kCommandSitDown;
-        request_until_ = Now() + (seat_return ? 0.5 : config_.request_timeout);
+        // Allow one in-flight source status and the next confirmation. Never queue a
+        // descent for the full policy loading timeout when feedback remains healthy.
+        const double timeout = command_.key == robot_base::kCommandSitDown ?
+            std::min(config_.request_timeout, 2 * config_.status_timeout) : config_.request_timeout;
+        request_until_ = Now() + timeout;
         runtime_logging::Log(runtime_logging::Level::kInfo,
             "operator request #" + std::to_string(result_.sequence) + " " + op + " session=" + std::to_string(session) +
                 (pending_target_.empty() ? "" : " target=" + pending_target_));

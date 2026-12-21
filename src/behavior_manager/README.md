@@ -302,6 +302,8 @@ mathematical default base pose is not an IMU measurement. Operator clients use
 the same interaction/cancel requests in RL and TRAJECTORY; locomotion velocity
 and policy selection are unavailable in the standalone trajectory profile.
 
-同一个动作跟踪策略可以由多个菜单动作复用：每个动作在 `policy_actions.actions` 中分别填写 `policy` 和相对机型目录的 `reference_file`。如动作需要翻滚，仿真动作可单独指定 `sim_attitude_limits: [roll, pitch]`（弧度）；只在该动作运行时生效，不改变其他运控或实机保护。
+单独播放一个 InstinctMJ 动作时，在 `policy_adapter.reference_file` 中填写相对机型目录的 NPZ 路径，无需配置 `catalog`。使用规划器时仍需通过 `catalog` 提供待命参考。
+
+同一个动作跟踪策略可以由多个菜单动作复用。此时可省略策略级路径，在 `policy_actions.actions` 中为每个动作分别填写 `policy` 和相对机型目录的 `reference_file`。如动作需要翻滚，仿真动作可单独指定 `sim_attitude_limits: [roll, pitch]`（弧度），只在该动作运行时生效，不改变其他运控或实机保护。
 
 InstinctMJ 的实时行走使用通用步态规划器。规划器输出 50 Hz 世界系骨盆轨迹和 SDK 关节序列，适配器在规划线程按 `waist_yaw_roll_pitch` 和 `waist_offset`（腰部 roll 坐标系中骨盆到躯干原点的偏移，单位米）转换为躯干轨迹，再按模型关节顺序和 `joint_signs` 映射位置和速度。每次更新沿用规划器的时间和朝向。InstinctMJ 用模型的 `rl_default_pos` 作为规划器待命姿势，避免把落地时的姿势当成站姿。未提供待命姿势的策略继续使用规划器启动时的关节状态。单次动作按起始骨盆朝向对齐，片尾预览保持末帧姿态、速度归零，动作仍按原时长结束并检查站稳状态。

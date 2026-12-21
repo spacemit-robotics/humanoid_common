@@ -71,6 +71,8 @@ public:
     }
 private:
     static std::vector<float> LoadClip(const std::string &file) {
+        if (file.empty())
+            throw std::runtime_error("InstinctMJ requires a reference_file from the adapter, catalog or selected action");
         const auto data = cnpy::npz_load(file, "reference");
         if (data.shape.size() != 2 || data.shape[1] != 65 || data.shape[0] < 2 || data.fortran_order ||
             data.word_size != sizeof(float))

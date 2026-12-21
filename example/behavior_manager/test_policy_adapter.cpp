@@ -918,6 +918,33 @@ bool LoadConfigRejected(const std::string &name, const std::string &yaml, const 
     return false;
 }
 
+void TestInstinctMJReferenceConfig() {
+    const std::string yaml =
+        "depth: {endpoint: \"tcp://127.0.0.1:5564\", clock: sim, timeout_s: 0.2}\n"
+        "rl_policy:\n"
+        "  rl_dt: 0.02\n"
+        "  onnx_infer:\n"
+        "    policies:\n"
+        "      tracker:\n"
+        "        perception_input: {stream: depth, frequency_hz: 50}\n"
+        "        policy_adapter:\n"
+        "          type: instinctmj\n"
+        "          joint_signs: [-1, -1, -1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]\n"
+        "          waist_yaw_roll_pitch: [12, 13, 14]\n"
+        "          handoff: {knees: [3, 9], max_tilt: 0.55, max_knee: 1.5, min_height: 0.52,\n"
+        "                    max_gyro: 1.0, settle_s: 0.2, timeout_s: 2.0}\n";
+    const auto robot_dir = fs::temp_directory_path();
+    const TempReference direct("instinct_direct", yaml + "          reference_file: policy/vault.npz\n");
+    Require(LoadConfig(direct.Path().string(), "tracker", robot_dir.string()).reference_file ==
+            (robot_dir / "policy/vault.npz").string(),
+        "InstinctMJ must resolve a standalone reference relative to the robot directory");
+    const TempReference deferred("instinct_deferred", yaml);
+    Require(LoadConfig(deferred.Path().string(), "tracker", robot_dir.string()).reference_file.empty(),
+        "InstinctMJ must allow a menu action to supply its reference at switch time");
+    Require(LoadConfigRejected("instinct_empty", yaml + "          reference_file: ''\n"),
+        "InstinctMJ must reject an explicitly empty reference");
+}
+
 void TestSonicPlannerConfig() {
     using behavior_manager::motion_planner::Category;
     using behavior_manager::policy_adapter::LoadSonicPlannerConfig;
@@ -2543,6 +2570,7 @@ int main(int argc, char **argv) {
         TestMjlabReferenceActionYaml();
         TestManualReferencePlayback();
         TestSonicReferenceAndConfig();
+        TestInstinctMJReferenceConfig();
         TestSonicPlannerConfig();
         TestSonicPlannerCheckCadence();
         TestSonicPlannerScheduling(PlannerPlacement::kInherit);

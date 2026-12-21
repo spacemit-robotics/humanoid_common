@@ -2525,7 +2525,6 @@ Config LoadConfig(const std::string &yaml_path,
             const auto dt = yaml.Read<double>("rl_policy.rl_dt").value() *
                 yaml.Read<int>(policy_base + ".infer_decimation").value_or(1);
             if (std::abs(dt - .02) > 1e-8) throw std::runtime_error("InstinctMJ requires 50 Hz");
-            if (!yaml.Contains(adapter_base + ".catalog")) return config;
         }
         if (config.type == "supermimic") {
             config.supermimic = LoadSupermimicConfig(yaml_path, adapter_base);
@@ -2770,8 +2769,9 @@ Config LoadConfig(const std::string &yaml_path,
                     "[policy_adapter] default_action 不在动作目录中: " +
                     motion_catalog.default_action);
             }
-        } else if (config.type != "supermimic" ||
+        } else if ((config.type != "supermimic" && config.type != "instinctmj") ||
             yaml.Read<std::string>(adapter_base + ".reference_file")) {
+            // InstinctMJ may receive its reference from a menu action at switch time.
             config.reference_file =
                 ReadReferenceField(yaml, adapter_base, robot_dir);
         }

@@ -378,7 +378,10 @@ function render() {
       RL:status.policy !== "stand" ? "回座前请切换常规运控（LocoMode）" :
         aligned ? "已对位 · 可坐回凳子" : "请在凳前对正并停稳"
     };
-    $("fsm-note").textContent = detail[status.state] || "";
+    const attitudeFault = fault?.latched && fault.source === "safety_monitor" &&
+      fault.code === "limit_exceeded" && fault.detail?.includes("body attitude");
+    $("fsm-note").textContent = attitudeFault ? "倾角超限 · 请重置场景" : detail[status.state] || "";
+    if (attitudeFault) $("fault-detail").textContent += "。请在 MuJoCo 窗口按 Backspace 重新坐回启动凳。确认故障不会复位姿态。";
     $("state-label").textContent = seated ? (sittingReady ? "坐姿保持" : "调整坐姿") :
       status.state === "ZERO" ? (status.zero_ready ? "站立保持" : "正在起身") : stateLabels[status.state];
     if (seated) $("ready").textContent = sittingReady ? "已坐稳" : "调整中";

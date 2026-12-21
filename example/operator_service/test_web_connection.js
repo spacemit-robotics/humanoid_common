@@ -118,6 +118,20 @@ function harness() {
 
 async function main() {
     {
+        const h = harness();
+        await h.ready();
+        h.run("catalog = {...catalog, seat_sim: true}");
+        const fault = {latched: true, source: "safety_monitor", code: "limit_exceeded",
+            detail: "body attitude exceeded limit: roll=2.61, pitch=1.21"};
+        h.status({state: "POWER_OFF", environment: "sim", fault});
+        assert.match(h.element("fault-detail").textContent, /roll=2.61.*Backspace/);
+        assert.doesNotMatch(h.element("fsm-note").textContent, /等待阻尼/);
+        h.status({state: "POWER_OFF", environment: "real", fault});
+        assert.equal(h.element("fault-detail").textContent, fault.detail);
+        h.status({state: "POWER_OFF", environment: "sim"});
+        assert.match(h.element("fsm-note").textContent, /等待阻尼/);
+    }
+    {
         const h = harness(), socket = await h.ready();
         const initialRequests = socket.sent.length;
         assert.equal(h.element("owner").textContent, "无人持有");

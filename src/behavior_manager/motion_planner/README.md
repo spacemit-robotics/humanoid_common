@@ -51,7 +51,7 @@ motion_planners:
     command:
       limits: {min_vx: -0.3, max_vx: 0.8, max_vy: 0.5, max_wz: 0.8}
     prepare_time: 20
-    model_path: policy/sonic/planner_sonic.onnx   # 其余字段由该类型读取
+    model_path: policy/sonic/planner/planner.onnx   # 其余字段由该类型读取
 
 rl_policy:
   onnx_infer:

@@ -522,7 +522,7 @@ motion_planners:
     category: realtime
     command:
       limits: {min_vx: -0.3, max_vx: 0.8, max_vy: 0.5, max_wz: 0.8}
-    model_path: policy/sonic/planner_sonic.onnx
+    model_path: policy/sonic/planner/planner.onnx
 
 rl_policy:
   onnx_infer:
@@ -712,8 +712,8 @@ sonic_actions:
   default_action: gesture_a
   transition_duration: 1.0
   actions:
-    gesture_a: {file: policy/sonic/gesture_a, display_name: "动作 A"}
-    gesture_b: {file: policy/sonic/gesture_b, display_name: "动作 B"}
+    gesture_a: {file: policy/sonic/references/gesture_a, display_name: "动作 A"}
+    gesture_b: {file: policy/sonic/references/gesture_b, display_name: "动作 B"}
 
 rl_policy:
   onnx_infer:

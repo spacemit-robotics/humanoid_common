@@ -918,6 +918,29 @@ bool LoadConfigRejected(const std::string &name, const std::string &yaml, const 
     return false;
 }
 
+void TestActionReferencePaths() {
+    using behavior_manager::policy_adapter::ResolveActionReference;
+    const TempSonicReference robot(2);
+    const TempNpzReference outside;
+    const auto root = robot.Path().string();
+    const auto file = fs::canonical(robot.Path() / "joint_pos.csv").string();
+    Require(ResolveActionReference(root, "./joint_pos.csv") == file &&
+            ResolveActionReference(root, file) == file,
+        "menu references must resolve relative and absolute paths inside the robot directory");
+    fs::create_symlink(outside.Path(), robot.Path() / "external.npz");
+    auto rejected = [&](const std::string &path) {
+        try {
+            ResolveActionReference(root, path);
+            return false;
+        } catch (const std::runtime_error &) {
+            return true;
+        }
+    };
+    Require(rejected("") && rejected(".") && rejected("../outside.npz") &&
+            rejected(outside.Path().string()) && rejected("external.npz"),
+        "invalid or out-of-tree menu references must be rejected");
+}
+
 void TestInstinctMJReferenceConfig() {
     const std::string yaml =
         "depth: {endpoint: \"tcp://127.0.0.1:5564\", clock: sim, timeout_s: 0.2}\n"
@@ -2570,6 +2593,7 @@ int main(int argc, char **argv) {
         TestMjlabReferenceActionYaml();
         TestManualReferencePlayback();
         TestSonicReferenceAndConfig();
+        TestActionReferencePaths();
         TestInstinctMJReferenceConfig();
         TestSonicPlannerConfig();
         TestSonicPlannerCheckCadence();

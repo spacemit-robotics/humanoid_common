@@ -2464,6 +2464,18 @@ std::string ReadReferenceField(const robot_base::YamlFile &yaml,
 
 }  // namespace
 
+std::string ResolveActionReference(const std::string &robot_dir, const std::string &file) {
+    const auto root = fs::weakly_canonical(fs::absolute(robot_dir));
+    const auto path = ResolvePath(root.string(), file);
+    const auto relative = path.lexically_relative(root);
+    if (file.empty() || relative.empty() || relative == "." || *relative.begin() == "..")
+        throw std::runtime_error("action reference_file must be inside the robot directory: " + file);
+    // A simulation-only policy may not be installed on the hardware profile.
+    if (fs::exists(path) && !fs::is_regular_file(path))
+        throw std::runtime_error("action reference_file is not a regular file: " + file);
+    return path.string();
+}
+
 Config LoadConfig(const std::string &yaml_path,
     const std::string &policy_name,
     const std::string &robot_dir) {

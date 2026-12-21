@@ -35,6 +35,7 @@
 
 #include "behavior_fsm.h"      // 内部实现，位于 src/
 #include "planner_catalog.h"
+#include "policy_adapter/policy_adapter.h"
 #include "policy_availability.h"
 #include "runtime_logger.h"
 #include "state_factory.h"     // 内部实现，位于 src/
@@ -1119,7 +1120,8 @@ public:
                         const auto entry = catalog["actions"][name];
                         if (entry["reference_file"]) {
                             ActionReference ref;
-                            ref.file = robot_dir + "/" + entry["reference_file"].as<std::string>();
+                            ref.file = policy_adapter::ResolveActionReference(
+                                robot_dir, entry["reference_file"].as<std::string>());
                             if (entry["sim_attitude_limits"]) {
                                 ref.sim_tilt = entry["sim_attitude_limits"].as<std::array<double, 2>>();
                                 for (double v : ref.sim_tilt)

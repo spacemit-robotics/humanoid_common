@@ -209,6 +209,9 @@ struct Config {
     bool Enabled() const { return !type.empty() || HasPerception(); }
 };
 
+/** @brief Resolve a menu reference inside the robot directory, including existing symlinks. */
+std::string ResolveActionReference(const std::string &robot_dir, const std::string &file);
+
 /**
  * @brief 从机型 YAML 加载指定策略的 policy_adapter 配置
  */

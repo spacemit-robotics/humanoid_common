@@ -98,7 +98,11 @@ private:
             Vector::UnitZ()).toRotationMatrix();
         return {};
     }
-    void FollowStandby(double time) override { FollowAction(idle_, time); }
+    void FollowStandby(double time) override {
+        // Re-anchor the first standby frame to the live torso yaw on every return.
+        const auto error = FollowAction(idle_, time);
+        if (!error.empty()) throw std::runtime_error(error);
+    }
     motion_planner::PlaybackState Playback(double) const override {
         return {true, progress_, finished_};
     }
@@ -206,6 +210,8 @@ public:
         if (!pelvis.coeffs().allFinite() || pelvis.norm() < 1e-8)
             throw std::runtime_error("InstinctMJ invalid pelvis quaternion");
         const Matrix torso = pelvis.normalized().toRotationMatrix() * waist;
+        // Express the yaw, roll and pitch axes in the pelvis frame before rotating
+        // the sum into the torso frame used by the training model.
         const Vector gyro =
             waist.transpose() *
             (Vector(r.gyro[0], r.gyro[1], r.gyro[2]) + Vector::UnitZ() * r.joint_vel[handoff_.waist[0]] +
@@ -215,7 +221,7 @@ public:
         if (first_) {
             entry_ = r.time;
             if (planner_) {
-                FollowAction(idle_, elapsed);
+                FollowStandby(elapsed);
             } else {
                 // A route marker points along the initial pelvis, even when the
                 // motion starts with a twisted torso. Align once at handoff.

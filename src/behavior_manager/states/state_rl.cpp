@@ -780,7 +780,8 @@ private:
         }
         motion_finished_.store(finished, std::memory_order_release);
         switch_ready_.store(switching && (adapter_ready ||
-            cancel_playback_.load(std::memory_order_acquire)) &&
+            (cancel_playback_.load(std::memory_order_acquire) &&
+                (!policy_adapter_ || policy_adapter_->CanCancelPlayback()))) &&
             std::abs(cmd_vx) < 1.0e-6 && std::abs(cmd_vy) < 1.0e-6 && std::abs(cmd_wz) < 1.0e-6,
             std::memory_order_release);
 

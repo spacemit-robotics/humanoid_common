@@ -1045,6 +1045,24 @@ int main(int argc, char **argv) {
     assert(service.Command().key == 0 && service.Command().vx == 0);
     assert(DecodeStatus(Encode(service.Snapshot())).state == "RL");
     {
+        Config cameras = config;
+        cameras.preview_paths = {{"walk", "preview_walk"}, {"climb", "preview_climb"}};
+        Service camera_service(cameras);
+        robot_base::ControlStatus live;
+        for (const auto &policy : {"walk", "climb", "stand"}) {
+            const auto revision = camera_service.CatalogRevision();
+            live.active_policy = policy;
+            camera_service.UpdateStatus(live, {});
+            assert(camera_service.CatalogRevision() == revision + 1);
+            const auto catalog = camera_service.Catalog();
+            const auto expected = cameras.preview_paths.count(policy) ? policy : "";
+            assert(catalog.at("preview_policy") == expected);
+            assert(catalog.at("preview_paths").size() == 2);
+            camera_service.UpdateStatus(live, {});
+            assert(camera_service.CatalogRevision() == revision + 1);
+        }
+    }
+    {
         Config live_config = config;
         live_config.policies[0].switch_group = "compatible";
         auto peer = live_config.policies[0];

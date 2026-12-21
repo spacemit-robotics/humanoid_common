@@ -294,7 +294,8 @@ if(BUILD_RL)
     )
 
     if(HUMANOID_ENABLE_PERCEPTION)
-        target_sources(behavior_manager PRIVATE src/behavior_manager/policy_adapter/perceptive_policy_adapter.cpp)
+        target_sources(behavior_manager PRIVATE src/behavior_manager/policy_adapter/perceptive_policy_adapter.cpp
+            src/behavior_manager/policy_adapter/instinctmj_policy_adapter.cpp)
         target_link_libraries(behavior_manager PRIVATE perception_input OpenSSL::Crypto)
         target_compile_definitions(behavior_manager PRIVATE HAS_PERCEPTIVE_POLICY)
     endif()

@@ -239,19 +239,24 @@ function controlOwnerLabel(owner, owns) {
 // Only WebRTC negotiation goes through HTTP. The receive-only video track is independent of teleop.
 let previewSession = null;
 function updatePreview(active) {
-  if (!!previewSession === !!active) return;
+  if ((previewSession?.source || false) === (active || false)) return;
+  if (previewSession) {
+    previewSession.replaced = !!active;
+    previewSession.abort();
+    previewSession = null;
+  }
   const panel = $("camera-preview"), video = $("camera-frame"), note = $("camera-note");
   panel.hidden = !active;
   if (!active) {
-    previewSession.abort(); previewSession = null;
     video.srcObject = null; video.hidden = true;
     return;
   }
   const session = new AbortController(), ticket = previewTicket;
+  session.source = active;
   previewSession = session;
   const headers = {Authorization:'Bearer ' + ticket, 'Content-Type':'application/sdp'};
   session.signal.addEventListener('abort', () => {
-    fetch('/api/v1/camera', {method:'DELETE', headers, keepalive:true}).catch(() => {});
+    if (!session.replaced) fetch('/api/v1/camera', {method:'DELETE', headers, keepalive:true}).catch(() => {});
   }, {once:true});
   const connectVideo = async () => {
     if (session.signal.aborted) return;
@@ -318,7 +323,7 @@ function render() {
   const owns = online && admin && status.owns_control;
   updatePreview(online && admin && previewTicket && !suspended && !document.hidden &&
     document.body.dataset.mode === 'control' && ['real','sim'].includes(status.environment) && status.state === 'RL' &&
-    !status.fault?.latched && catalog?.preview_policy && status.policy === catalog.preview_policy);
+    !status.fault?.latched && catalog?.preview_paths?.[status.policy]);
   const fault = status?.fault;
   const busy = status?.request.phase === "accepted";
   const environment = {sim:"仿真", real:"实机"}[status?.environment];

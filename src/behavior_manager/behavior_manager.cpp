@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <future>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -146,7 +147,13 @@ ZeroTransitionConfig LoadZeroTransitionConfig(
     return config;
 }
 
+struct ActionReference {
+    std::string file;
+    std::array<double, 2> sim_tilt{};
+};
+
 struct PreparedPolicyStates {
+    ActionReference reference;
     std::string policy_name;
     std::string model_path;
     std::unique_ptr<State> zero;
@@ -163,7 +170,7 @@ PreparedPolicyStates PreparePolicyStates(
         const ZeroTransitionConfig &zero_transition_config,
         const std::vector<double> &zero_kp,
         const std::vector<double> &zero_kd,
-        std::atomic<double> *rl_freq_hz) {
+        std::atomic<double> *rl_freq_hz, const ActionReference &reference = {}) {
     RLConfig config = LoadRLStateConfig(config_path, policy_name, robot_dir);
     if (config.policy_adapter.HasPerception() && environment == robot_base::RuntimeEnvironment::SIMULATION) {
         const auto yaml = robot_base::YamlFile::Load(config_path);
@@ -175,6 +182,11 @@ PreparedPolicyStates PreparePolicyStates(
             config.policy_adapter.perceptive.clock = "sim";
         }
     }
+    if (!reference.file.empty()) config.policy_adapter.reference_file = reference.file;
+    if (environment == robot_base::RuntimeEnvironment::SIMULATION && reference.sim_tilt[0] > 0) {
+        config.max_roll = reference.sim_tilt[0];
+        config.max_pitch = reference.sim_tilt[1];
+    }
     config.infer_thread_cfg = infer_thread_cfg;
     config.rl_freq_hz = rl_freq_hz;
 
@@ -184,6 +196,7 @@ PreparedPolicyStates PreparePolicyStates(
     const auto &effective_zero_kd = zero_kd.empty() ? config.kd : zero_kd;
 
     PreparedPolicyStates result;
+    result.reference = reference;
     result.policy_name = policy_name;
     result.model_path = config.policy.model_path;
     result.zero = CreateStateZero(effective_zero_pos,
@@ -214,6 +227,15 @@ public:
     std::unordered_set<std::string> selectable_policies;
     using ActionCatalog = std::unordered_map<std::string, std::string>;
     std::unordered_map<std::string, ActionCatalog> policy_actions;
+    std::map<std::pair<std::string, std::string>, ActionReference> action_references;
+    ActionReference active_reference;
+
+    const ActionReference &RequestedReference(const std::string &policy) const {
+        static const ActionReference empty;
+        if (policy != action_target || action_target.empty()) return empty;
+        const auto it = action_references.find({action_owner, policy_action_status.action});
+        return it == action_references.end() ? empty : it->second;
+    }
     std::string action_owner;
     std::string action_target;
     bool action_returning = false;
@@ -283,6 +305,7 @@ public:
     std::optional<PreparedPolicyStates> prepared_policy;
     std::vector<std::future<void>> retired_policies;
     std::string preparing_policy;
+    std::string preparing_reference;
     bool policy_prepare_active = false;
     bool policy_prepare_failed = false;
     bool policy_runtime_ready = false;
@@ -458,9 +481,11 @@ public:
         const std::vector<double> kd = zero_kd;
         std::atomic<double> *frequency = &rl_freq_hz;
 
+        const auto reference = RequestedReference(policy_name);
         const auto entry = input_recovery.find(policy_name);
         const std::string balance = entry == input_recovery.end() ? "" : entry->second.balance;
         preparing_policy = policy_name;
+        preparing_reference = reference.file;
         policy_prepare_failed = false;
         policy_prepare_active = true;
         std::cout << "[BehaviorManager] 后台准备 RL 策略: "
@@ -470,10 +495,10 @@ public:
         try {
             policy_prepare_future = std::async(std::launch::async,
                 [path, policy_name, directory, environment = sensor.environment, thread_config,
-                    transition_config, kp, kd, frequency, balance] {
+                    transition_config, kp, kd, frequency, reference, balance] {
                     robot_base::ThreadLoop::Background("policy_prepare").Apply();
                     auto states = PreparePolicyStates(path, policy_name, directory,
-                        environment, thread_config, transition_config, kp, kd, frequency);
+                        environment, thread_config, transition_config, kp, kd, frequency, reference);
                     if (!balance.empty()) {
                         states.reserve = std::make_unique<PreparedPolicyStates>(PreparePolicyStates(
                             path, balance, directory, environment, thread_config, transition_config, kp, kd, frequency));
@@ -504,6 +529,7 @@ public:
         input_warning = false;
         input_speed_scale = 1;
         active_policy = states.policy_name;
+        active_reference = std::move(states.reference);
         if (active_policy == action_owner) {
             if (!action_target.empty() || action_returning) FinishPolicyAction(true);
         } else if (!action_target.empty() && active_policy == action_target && !action_returning) {
@@ -575,7 +601,8 @@ public:
         }), retired_policies.end());
         if (!retired_policies.empty()) return;
         if (prepared_policy) {
-            if (prepared_policy->policy_name != pending_policy) {
+            if (prepared_policy->policy_name != pending_policy ||
+                prepared_policy->reference.file != RequestedReference(pending_policy).file) {
                 RetirePolicy(std::move(prepared_policy->rl), std::move(prepared_policy->reserve));
                 prepared_policy.reset();
                 return;
@@ -608,6 +635,7 @@ public:
         }
 
         const std::string completed_policy = preparing_policy;
+        const std::string completed_reference = std::move(preparing_reference);
         policy_prepare_active = false;
         preparing_policy.clear();
         try {
@@ -623,7 +651,7 @@ public:
                 RetirePolicy(std::move(states.rl), std::move(states.reserve));
                 return;
             }
-            if (states.policy_name != pending_policy) {
+            if (states.policy_name != pending_policy || states.reference.file != RequestedReference(pending_policy).file) {
                 std::cout << "[BehaviorManager] 丢弃已过期的策略准备结果: "
                     << states.policy_name << std::endl;
                 RetirePolicy(std::move(states.rl), std::move(states.reserve));
@@ -638,7 +666,7 @@ public:
                     ": " + error.what(),
                 false);
             // A newer request may have replaced the failed asynchronous load.
-            if (completed_policy != pending_policy) return;
+            if (completed_policy != pending_policy || completed_reference != RequestedReference(pending_policy).file) return;
             if (policy_switch_status.phase == robot_base::PolicySwitchStatus::Phase::PREPARING) {
                 policy_switch_status.phase = robot_base::PolicySwitchStatus::Phase::FAILED;
                 policy_switch_status.detail = error.what();
@@ -725,8 +753,10 @@ public:
             double roll_limit = safety_monitor.max_roll;
             double pitch_limit = safety_monitor.max_pitch;
             if (state == StateName::RL && sensor.environment == robot_base::RuntimeEnvironment::SIMULATION) {
-                const auto it = sim_attitude_limits.find(active_policy);
-                if (it != sim_attitude_limits.end()) {
+                if (active_reference.sim_tilt[0] > 0) {
+                    roll_limit = active_reference.sim_tilt[0];
+                    pitch_limit = active_reference.sim_tilt[1];
+                } else if (const auto it = sim_attitude_limits.find(active_policy); it != sim_attitude_limits.end()) {
                     roll_limit = it->second[0];
                     pitch_limit = it->second[1];
                 }
@@ -1086,6 +1116,18 @@ public:
                     auto &actions = policy_actions[pname];
                     for (const auto &name : catalog["action_names"].as<std::vector<std::string>>()) {
                         const auto target = catalog["actions"][name]["policy"].as<std::string>();
+                        const auto entry = catalog["actions"][name];
+                        if (entry["reference_file"]) {
+                            ActionReference ref;
+                            ref.file = robot_dir + "/" + entry["reference_file"].as<std::string>();
+                            if (entry["sim_attitude_limits"]) {
+                                ref.sim_tilt = entry["sim_attitude_limits"].as<std::array<double, 2>>();
+                                for (double v : ref.sim_tilt)
+                                    if (!(v > 0 && v <= 3.15))
+                                        throw std::runtime_error("invalid simulation action tilt limit");
+                            }
+                            action_references[{pname, name}] = std::move(ref);
+                        }
                         if (name.empty() || target.empty() || !actions.emplace(name, target).second)
                             throw std::runtime_error("policy_actions contains an empty or duplicate action");
                     }

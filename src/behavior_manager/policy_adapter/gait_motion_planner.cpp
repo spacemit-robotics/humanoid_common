@@ -45,6 +45,11 @@ public:
         const auto yaml = robot_base::YamlFile::Load(ctx.yaml_path);
         const auto file = yaml.Read<std::string>(ctx.config_base + ".gait_library");
         if (!file || file->empty()) throw std::invalid_argument("missing gait_library");
+        if (!ctx.standby_joint_pos.empty()) {
+            if (ctx.standby_joint_pos.size() != static_cast<size_t>(joints_))
+                throw std::invalid_argument("invalid gait standby posture");
+            standby_ = Eigen::Map<const Eigen::VectorXf>(ctx.standby_joint_pos.data(), joints_);
+        }
         durations_.assign(joints_, .24F);
         for (int j : yaml.Read<std::vector<int>>(ctx.config_base + ".arm_joints").value_or(std::vector<int>{})) {
             if (j < 0 || j >= joints_) throw std::invalid_argument("invalid gait arm joint");
@@ -87,7 +92,8 @@ private:
 
 public:
     void Start(const robot_base::RobotData &r, double time) override {
-        home_ = Eigen::Map<const Eigen::VectorXd>(r.joint_pos.data(), joints_).cast<float>();
+        if (standby_.size()) home_ = standby_;
+        else home_ = Eigen::Map<const Eigen::VectorXd>(r.joint_pos.data(), joints_).cast<float>();
         height_ = r.base_pos[2];
         heading_ = r.rpy[2];
         last_time_ = time;
@@ -299,7 +305,7 @@ private:
     int joints_, stride_;
     std::vector<std::vector<float>> clips_;
     std::vector<Vec> typical_;
-    Eigen::VectorXf home_;
+    Eigen::VectorXf home_, standby_;
     float height_ = 0;
     Choice source_;
     float heading_ = 0;

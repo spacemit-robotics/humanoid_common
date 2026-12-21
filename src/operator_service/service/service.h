@@ -43,7 +43,7 @@ struct Config {
     std::string credential_file;
     std::string qr_file;
     std::string web_root;
-    std::string preview_policy;
+    std::map<std::string, std::string> preview_paths;
     uint16_t preview_port = 0;
     int voice_chat_port = 0;  // >0 时网页显示「语音对话」，链到同一主机这个端口的 http 入口
     double heartbeat_hz = 20;
@@ -91,7 +91,7 @@ public:
     uint64_t AcknowledgeSequence() const { return acknowledge_sequence_; }
     bool Authenticated(uint64_t session) const;
     bool PreviewAuthorized(const std::string &ticket) const;
-    bool PreviewActive() const;
+    std::string PreviewPath() const;
     std::optional<std::string> TakeBoothNarration(const std::string &ticket);
     bool TakeAudioTicket(const std::string &ticket, const std::string &kind);
     const Config &Configuration() const { return config_; }

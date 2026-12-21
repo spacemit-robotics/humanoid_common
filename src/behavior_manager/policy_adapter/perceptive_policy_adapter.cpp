@@ -311,6 +311,7 @@ public:
     }
     std::string ActiveModelName() const override { return behavior_ ? behavior_->ActiveModelName() : std::string{}; }
     void PreparePolicySwitch(bool b, double t) override { if (behavior_) behavior_->PreparePolicySwitch(b, t); }
+    bool CanCancelPlayback() const override { return !behavior_ || behavior_->CanCancelPlayback(); }
     bool PlaybackFinished() const override { return behavior_ && behavior_->PlaybackFinished(); }
     bool StartPlayback(double t) override { return behavior_ && behavior_->StartPlayback(t); }
     double InteractionWeight() const override { return behavior_ ? behavior_->InteractionWeight() : 0.; }

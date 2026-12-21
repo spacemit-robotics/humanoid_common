@@ -194,6 +194,13 @@ struct Config {
         int interaction_release_frames = 0;
     } stance_motion;
 
+    struct InstinctConfig {
+        std::vector<float> signs;
+        std::vector<int> waist, knees;
+        std::vector<double> waist_offset;
+        double tilt = 0, knee = 0, height = 0, gyro = 0, settle = 0, timeout = 0;
+    } instinct;
+
     struct PerceptiveConfig {
         std::string config_path, adapter_base, robot_dir, stream, endpoint, clock;
         double timeout_s = 0, dt = 0;
@@ -251,6 +258,8 @@ public:
         (void)elapsed_s;
     }
 
+    /** @brief Whether cancellation may hand control back to the standby policy now. */
+    virtual bool CanCancelPlayback() const { return true; }
     /** @brief A finite reference has reached its end; continuous policies return false. */
     virtual bool PlaybackFinished() const { return false; }
 

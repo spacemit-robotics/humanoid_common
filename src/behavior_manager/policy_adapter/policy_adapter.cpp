@@ -8,6 +8,7 @@
 
 #include "policy_adapter.h"
 #include "perceptive_policy_adapter.h"
+#include "instinctmj_policy_adapter.h"
 
 #include "joint_trajectory_policy_adapter.h"
 #include "stance_motion_policy_adapter.h"
@@ -2495,11 +2496,36 @@ Config LoadConfig(const std::string &yaml_path,
     }
     if (type) {
         config.type = *type;
-        if (config.type != "sonic" && config.type != "supermimic" && config.type != "bfm_zero" &&
+        const bool tracking_adapter = config.type == "sonic" || config.type == "supermimic" ||
+            config.type == "bfm_zero" || config.type == "instinctmj";
+        if (!tracking_adapter &&
             (yaml.Read<std::vector<std::string>>(adapter_base + ".planners") ||
                 yaml.Read<std::string>(adapter_base + ".auto_planner"))) {
             throw std::runtime_error("[policy_adapter] " + adapter_base +
-                ".planners 只用于跟踪类 adapter（sonic、supermimic、bfm_zero）");
+                ".planners 只用于跟踪类 adapter（sonic、supermimic、bfm_zero、instinctmj）");
+        }
+        if (config.type == "instinctmj") {
+            auto &cfg = config.instinct;
+            if (!config.HasPerception()) throw std::runtime_error("InstinctMJ requires perception_input");
+            const auto signs = yaml.Read<std::vector<double>>(adapter_base + ".joint_signs").value();
+            cfg.signs.assign(signs.begin(), signs.end());
+            cfg.waist = yaml.Read<std::vector<int>>(adapter_base + ".waist_yaw_roll_pitch").value();
+            if (yaml.Contains(adapter_base + ".planners"))
+                cfg.waist_offset = yaml.Read<std::vector<double>>(adapter_base + ".waist_offset").value();
+            const auto gate = adapter_base + ".handoff.";
+            cfg.knees = yaml.Read<std::vector<int>>(gate + "knees").value();
+            cfg.tilt = yaml.Read<double>(gate + "max_tilt").value();
+            cfg.knee = yaml.Read<double>(gate + "max_knee").value();
+            cfg.height = yaml.Read<double>(gate + "min_height").value();
+            cfg.gyro = yaml.Read<double>(gate + "max_gyro").value();
+            cfg.settle = yaml.Read<double>(gate + "settle_s").value();
+            cfg.timeout = yaml.Read<double>(gate + "timeout_s").value();
+            for (double v : {cfg.tilt, cfg.knee, cfg.height, cfg.gyro, cfg.settle, cfg.timeout})
+                if (!std::isfinite(v) || v <= 0) throw std::runtime_error("invalid handoff parameters");
+            const auto dt = yaml.Read<double>("rl_policy.rl_dt").value() *
+                yaml.Read<int>(policy_base + ".infer_decimation").value_or(1);
+            if (std::abs(dt - .02) > 1e-8) throw std::runtime_error("InstinctMJ requires 50 Hz");
+            if (!yaml.Contains(adapter_base + ".catalog")) return config;
         }
         if (config.type == "supermimic") {
             config.supermimic = LoadSupermimicConfig(yaml_path, adapter_base);
@@ -2666,8 +2692,7 @@ Config LoadConfig(const std::string &yaml_path,
             throw std::runtime_error("[policy_adapter] " + adapter_base +
                 ".planners 需要同时配置 catalog 提供待命参考");
         }
-        if ((config.type == "sonic" || config.type == "supermimic" || config.type == "bfm_zero") &&
-            catalog && !catalog->empty()) {
+        if (tracking_adapter && catalog && !catalog->empty()) {
             const std::string catalog_base = *catalog;
             auto &motion_catalog = config.reference_motion_catalog;
             motion_catalog.transition_duration = yaml.Read<double>(
@@ -2816,6 +2841,13 @@ Config LoadConfig(const std::string &yaml_path,
 static std::unique_ptr<PolicyAdapter> CreateBehavior(const Config &config,
     const rl_policy::PolicyExecutorConfig &policy_config) {
     if (config.type.empty()) return nullptr;
+    if (config.type == "instinctmj") {
+#ifdef HAS_PERCEPTIVE_POLICY
+        return CreateInstinctMJPolicyAdapter(config, policy_config);
+#else
+        throw std::runtime_error("InstinctMJ requires perception support");
+#endif
+    }
     if (config.type == "supermimic") {
         return std::make_unique<SupermimicPolicyAdapter>(config, policy_config);
     }

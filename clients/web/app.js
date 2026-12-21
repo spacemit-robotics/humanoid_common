@@ -390,7 +390,7 @@ function render() {
   if (seat || returning) {
     const progress = Math.round(status.interaction.progress * 100);
     const detail = {
-      POWER_OFF:"启动凳 · 等待阻尼",
+      POWER_OFF:status.environment === "sim" ? "坐姿启动 · 等待阻尼（复位时自动松手）" : "请扶稳上身 · 等待阻尼",
       DAMP:status.policy !== "stand" ? "请先选择常规运控（LocoMode）" : waitingForPosture ? (status.environment === "sim" ? "等待双腿屈曲并停稳 · 已滑落请按 Backspace" :
         "请扶稳上身，等待双腿屈曲并停稳") : "下一步 · 坐姿复位",
       HOME:sittingReady ? "坐姿保持" : "坐姿调整 " + progress + "%",
@@ -401,7 +401,7 @@ function render() {
     const attitudeFault = status.environment === "sim" && fault?.latched && fault.source === "safety_monitor" &&
       fault.code === "limit_exceeded" && fault.detail?.includes("body attitude");
     $("fsm-note").textContent = attitudeFault ? "倾角超限 · 请重置场景" : detail[status.state] || "";
-    if (attitudeFault) $("fault-detail").textContent += "。请在 MuJoCo 窗口按 Backspace 重新坐回启动凳。确认故障不会复位姿态。";
+    if (attitudeFault) $("fault-detail").textContent += "。请在 MuJoCo 窗口按 Backspace 重置坐姿。确认故障不会复位姿态。";
     $("state-label").textContent = seated ? (sittingReady ? "坐姿保持" : "调整坐姿") :
       status.state === "ZERO" ? (status.zero_ready ? "站立保持" : "正在起身") : stateLabels[status.state];
     if (seated) $("ready").textContent = sittingReady ? "姿态稳定" : "调整中";

@@ -269,6 +269,7 @@ public:
             const ReceiveCommandCallback &receive_command,
             const ContinueCallback &should_continue) override {
         auto last_mode = robot_base::ControlMode::POWER_OFF;
+        std::optional<double> release_at;
         simulator_->Run(
             [&](const mujoco_sim::SimState &sim_state) -> std::optional<mujoco_sim::SimControl> {
 #ifdef HAS_SIM_DEPTH
@@ -311,6 +312,14 @@ public:
                     }
                 }
 
+                // Only the initial scene weld can hold the torso. Never reattach on return or power-off.
+                if (seat_ && last_mode == robot_base::ControlMode::DAMP &&
+                    command->mode == robot_base::ControlMode::HOME)
+                    release_at = sim_state.time + 4.0;  // Release before the 4.7 s seated recovery finishes.
+                if (release_at && (sim_state.time >= *release_at || command->mode != robot_base::ControlMode::HOME)) {
+                    simulator_->ReleaseEquality("startup_support");
+                    release_at.reset();
+                }
                 if (command->mode != last_mode) {
                     if (command->mode == robot_base::ControlMode::RL)
                         simulator_->SetAssistEnabled(false);

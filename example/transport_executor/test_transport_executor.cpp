@@ -338,6 +338,10 @@ bool TestPacketValidation() {
     if (!transport::ValidHmiCmdPacket(hmi)) return false;
     hmi.key = robot_base::kCommandStartReference;
     if (!transport::ValidHmiCmdPacket(hmi)) return false;
+    for (int key = robot_base::kCommandSuspendedStartup; key <= robot_base::kCommandSitDown; ++key) {
+        hmi.key = key;
+        if (!transport::ValidHmiCmdPacket(hmi)) return false;
+    }
     hmi.key += 1;
     if (transport::ValidHmiCmdPacket(hmi)) return false;
     hmi.key = 0;
@@ -385,6 +389,9 @@ bool TestPacketValidation() {
     }
     status.control_mode = 0;
     if (!transport::ValidControlStatusPacket(status)) return false;
+    status.readiness = 8;
+    if (transport::ValidControlStatusPacket(status)) return false;
+    status.readiness = 0;
     status.hmi_connected = 2;
     if (transport::ValidControlStatusPacket(status)) return false;
     status.hmi_connected = 0;
@@ -807,6 +814,8 @@ int main(int argc, char *argv[]) {
     robot_base::ControlStatus status;
     status.mode = robot_base::ControlMode::RL;
     status.zero_ready = false;
+    status.seated_startup = true;
+    status.seat_ready = true;
     status.hmi_connected = true;
     status.environment = robot_base::RuntimeEnvironment::REAL;
     status.vx = 0.3f;
@@ -861,6 +870,7 @@ int main(int argc, char *argv[]) {
         std::cerr << "[test] Control 状态接收失败\n";
         return 1;
     }
+    if (!recv_status.seated_startup || !recv_status.seat_ready || recv_status.zero_ready) return 1;
     robot_base::RobotFeedback latest{}, sample{};
     while (hmi->RecvFeedback(sample)) latest = sample;
     const auto yaml = robot_base::YamlFile::Load(yaml_path);

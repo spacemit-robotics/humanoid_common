@@ -118,6 +118,8 @@ public:
      * @brief ZERO 回零是否完成、当前是否可请求进入 RL
      */
     bool IsZeroReady() const;
+    bool SeatedStartup() const;
+    bool SeatReady() const;
 
     /**
      * @brief 获取当前生效策略名

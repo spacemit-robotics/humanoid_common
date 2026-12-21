@@ -195,7 +195,9 @@ struct RobotFeedbackPacket {
 struct ControlStatusPacket {
     PacketHeader header{};
     int8_t control_mode = 0;
-    uint8_t zero_ready = 0;
+    // Preserve v8 layout and bit 0 for ordinary startup. Older receivers reject extended flags.
+    static constexpr uint8_t kZeroReady = 1, kSeatedStartup = 2, kSeatReady = 4;
+    uint8_t readiness = 0;
     uint8_t hmi_connected = 0;
     uint8_t environment = 0;  ///< robot_base::RuntimeEnvironment
     float vx = 0.0f;
@@ -363,7 +365,7 @@ inline bool ValidEnvironmentValue(uint8_t value) {
 }
 
 inline bool ValidCommandKey(int32_t key) {
-    return key == -1 || (key >= 0 && key <= robot_base::kCommandStartReference);
+    return key == -1 || (key >= 0 && key <= robot_base::kCommandSitDown);
 }
 
 inline bool ValidInteractionOperationValue(uint8_t value) {
@@ -750,7 +752,7 @@ inline bool ValidPlannerStatusPacket(const PlannerStatusPacket &packet) {
 
 inline bool ValidControlStatusPacket(const ControlStatusPacket &packet) {
     return ValidHeader(packet.header, MsgType::CONTROL_STATUS) &&
-        ValidControlModeValue(packet.control_mode) && packet.zero_ready <= 1 &&
+        ValidControlModeValue(packet.control_mode) && packet.readiness <= 7 &&
         packet.hmi_connected <= 1 && ValidEnvironmentValue(packet.environment) &&
         std::isfinite(packet.vx) && std::isfinite(packet.vy) &&
         std::isfinite(packet.wz) && std::isfinite(packet.rl_frequency_hz) &&

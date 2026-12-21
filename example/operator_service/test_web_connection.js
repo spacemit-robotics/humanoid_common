@@ -125,30 +125,43 @@ async function main() {
     {
         const h = harness();
         await h.ready();
-        h.run("catalog = {...catalog, seat_sim: true}");
+        const power = {state: "POWER_OFF", environment: "sim", startup: "suspended", startup_switchable: true};
+        h.status(power);
+        assert.equal(h.element("startup-seated").disabled, true);
+        h.status({...power, owns_control: true});
+        assert.equal(h.element("startup-suspended").disabled, true);
+        assert.equal(h.element("startup-seated").disabled, false);
+        h.element("startup-seated").onclick();
+        const selection = h.sockets.at(-1).sent.at(-1);
+        assert.equal(selection.op, "startup");
+        assert.equal(selection.args.mode, "seated");
+        const seat = {...power, startup: "seated", owns_control: true, policy: "stand"};
         const fault = {latched: true, source: "safety_monitor", code: "limit_exceeded",
             detail: "body attitude exceeded limit: roll=2.61, pitch=1.21"};
-        h.status({state: "POWER_OFF", environment: "sim", fault});
+        h.status({...seat, fault});
         assert.match(h.element("fault-detail").textContent, /roll=2.61.*Backspace/);
         assert.doesNotMatch(h.element("fsm-note").textContent, /等待阻尼/);
-        h.status({state: "POWER_OFF", environment: "real", fault});
+        h.status({...seat, environment: "real", fault});
         assert.equal(h.element("fault-detail").textContent, fault.detail);
-        h.status({state: "POWER_OFF", environment: "sim"});
+        h.status(seat);
         assert.match(h.element("fsm-note").textContent, /等待阻尼/);
-        h.status({state: "DAMP", environment: "sim", interaction: {progress: 0}});
+        h.status({...seat, state: "DAMP", seat_ready: false});
+        assert.equal(h.element("startup-suspended").disabled, true);
         assert.match(h.element("fsm-note").textContent, /Backspace/);
-        h.status({state: "DAMP", environment: "sim", interaction: {progress: 1}});
+        h.status({...seat, state: "DAMP", seat_ready: true});
         assert.match(h.element("fsm-note").textContent, /坐姿复位/);
         const home = h.element('[data-state="HOME"]');
-        const stand = {state: "RL", environment: "sim", policy: "stand", owns_control: true};
+        const stand = {...seat, state: "RL", policy: "stand"};
         h.status({...stand, interaction: {phase: "IDLE", progress: 0}});
         assert.equal(home.disabled, true);
         assert.match(h.element("fsm-note").textContent, /松开摇杆/);
-        h.status({...stand, interaction: {phase: "IDLE", progress: 1}});
+        h.status({...stand, seat_ready: true, interaction: {phase: "IDLE", progress: 0}});
         assert.equal(home.disabled, false);
+        home.onclick();
+        assert.equal(h.sockets.at(-1).sent.at(-1).args.sit_down, true);
         assert.match(h.element("fsm-note").textContent, /确认凳子位置/);
         assert.doesNotMatch(h.element("fsm-note").textContent, /已对位/);
-        h.status({...stand, fault, interaction: {phase: "IDLE", progress: 1}});
+        h.status({...stand, fault, seat_ready: true, interaction: {phase: "IDLE", progress: 1}});
         assert.equal(home.disabled, true);
     }
     {

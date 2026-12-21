@@ -53,7 +53,8 @@ struct Config {
     Velocity velocity_step{0.1, 0.1, 0.1};
     TeleopConfig teleop;
     std::vector<Policy> policies;
-    bool seat_sim = false;
+    robot_base::EnvironmentSet seat_environments{false, false};
+    std::string sim_startup_file;
     bool trajectory_enabled = false;
     std::vector<Action> actions;
     // enabled_in of policies and of their actions, keyed by policy name; the
@@ -130,6 +131,8 @@ private:
     bool PlannerEnabled(const std::string &planner) const;
     bool PolicyEnabled(const std::string &policy) const;
     bool ActionEnabled(const std::string &policy, const std::string &action) const;
+    bool SeatEnabled() const;
+    bool restarting_ = false;
     std::string EnvironmentMessage(const std::string &item) const;
     Config config_;
     std::map<std::string, Policy> planner_profiles_;  // Planner velocity settings, as a Policy.

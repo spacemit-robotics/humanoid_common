@@ -49,6 +49,8 @@ public:
     virtual void OnPolicyHandoff() { OnEnter(); }
     // 当前状态是否已满足进入 RL 的前置条件（仅 ZERO 覆盖）
     virtual bool ReadyForRl() const { return false; }
+    // A preparation trajectory can request its own blend into the policy.
+    virtual std::optional<double> RlEntryDuration() const { return std::nullopt; }
     // 当前状态内部产生的安全故障（仅故障状态覆盖）
     virtual robot_base::FaultStatus CurrentFault() const { return {}; }
     // 当前 RL 内部交互动作状态（其余状态返回 IDLE）
@@ -65,6 +67,7 @@ protected:
     robot_base::Command *command_ = nullptr;   // 命令数据指针
     ControlOutput *output_ = nullptr;          // 控制输出指针
 
+    std::optional<double> entry_duration_;
     friend class FSM;  // FSM 负责注入数据指针
 };
 

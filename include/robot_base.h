@@ -334,9 +334,12 @@ struct PlannerRequest {
  * 统一的行为控制指令，用于 HMI → control → behavior_manager 全链路传递。
  */
 constexpr int kCommandStartReference = 5;
+constexpr int kCommandSuspendedStartup = 6;
+constexpr int kCommandSeatedStartup = 7;
+constexpr int kCommandSitDown = 8;
 
 struct Command {
-    int key = 0;  ///< 按键指令（1-4/-1 切换状态，5 开始手动参考动作）
+    int key = 0;  ///< 按键指令（1-4/-1 切换状态，5 开始手动参考动作，6/7 选择启动方式，8 坐下）
     float vx = 0.0f;            ///< 前进速度 (m/s)
     float vy = 0.0f;            ///< 横向速度 (m/s)
     float wz = 0.0f;            ///< 旋转角速度 (rad/s)
@@ -468,6 +471,8 @@ struct RobotFeedback {
  * 该结构中的真实 FSM、实际生效策略和经过 control 限幅后的速度为准。
  */
 struct ControlStatus {
+    bool seated_startup = false;  ///< HOME/ZERO 当前执行坐姿流程
+    bool seat_ready = false;      ///< 允许坐姿复位或返座，不表示检测到凳子
     ControlMode mode = ControlMode::POWER_OFF;  ///< 当前真实 FSM 状态
     bool zero_ready = false;                    ///< ZERO 已完成，可请求进入 RL 或 TRAJECTORY
     bool hmi_connected = false;                 ///< Control 在超时内收到过 HMI 心跳

@@ -2,13 +2,14 @@
  * Copyright (C) 2026 SpacemiT (Hangzhou) Technology Co. Ltd.
  * SPDX-License-Identifier: Apache-2.0
  * @file state_seat.cpp
- * @brief Simulation-only seated HOME and standing ZERO using time-indexed PD targets.
+ * @brief Seated HOME and standing ZERO using time-indexed PD targets.
  */
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -24,7 +25,7 @@ bool SeatPosture::Seated(const robot_base::RobotData &s) const {
         if (hips[i] >= s.joint_pos.size() || knees[i] >= s.joint_pos.size() ||
             !(s.joint_pos[hips[i]] < -0.8 && s.joint_pos[knees[i]] > 1.0)) return false;
     }
-    return true;
+    return std::abs(s.rpy[0]) < 0.35 && std::abs(s.rpy[1]) < 0.65;
 }
 
 bool SeatPosture::Standing(const robot_base::RobotData &s) const {
@@ -37,7 +38,8 @@ bool SeatPosture::Standing(const robot_base::RobotData &s) const {
 
 bool SeatPosture::Still(const robot_base::RobotData &s) {
     const auto slow = [](double v) { return std::abs(v) < 0.25; };
-    return !s.joint_vel.empty() && std::all_of(s.joint_vel.begin(), s.joint_vel.end(), slow) &&
+    return !s.joint_vel.empty() && s.joint_vel.size() == s.joint_pos.size() &&
+        std::all_of(s.joint_vel.begin(), s.joint_vel.end(), slow) &&
         std::all_of(s.gyro.begin(), s.gyro.end(), slow);
 }
 
@@ -81,6 +83,9 @@ public:
             }
             return v;
         };
+        entry_blend_ = config["rl_entry_duration"].as<double>();
+        if (!std::isfinite(entry_blend_) || entry_blend_ <= 0)
+            throw std::runtime_error("invalid seat RL entry duration");
         hold_ = read("hold", false);
         hold_kp_ = read("hold_kp", true);
         hold_kd_ = read("hold_kd", true);
@@ -101,8 +106,9 @@ public:
     }
 
     std::string EntryError(const robot_base::RobotData &s) const override {
-        if (s.environment != robot_base::RuntimeEnvironment::SIMULATION || s.joint_pos.size() != hold_.size())
-            return "seat requires simulated feedback";
+        if (s.environment == robot_base::RuntimeEnvironment::UNKNOWN || s.joint_pos.size() != hold_.size() ||
+            s.joint_vel.size() != hold_.size() || !std::isfinite(s.time))
+            return "seat requires valid driver feedback";
         if (!SeatPosture::Still(s)) return "waiting for joints and IMU to settle";
         if (posture_.Seated(s) || (!rise_ && posture_.Standing(s))) return {};
         return "unexpected leg posture for seat motion";
@@ -161,7 +167,7 @@ public:
         if (stable_ >= 0.3) {
             if (!rise_ && command_->key == 2) return StateName::ZERO;
             if (rise_ && command_->key == 3) return StateName::RL;
-            if (rise_ && command_->key == 4) return StateName::HOME;
+            if (rise_ && command_->key == robot_base::kCommandSitDown) return StateName::HOME;
         }
         return name;
     }
@@ -172,13 +178,14 @@ public:
         return status;
     }
 
+    std::optional<double> RlEntryDuration() const override { return entry_blend_; }
     bool ReadyForRl() const override { return rise_ && stable_ >= 0.3; }
     void OnExit() override {}
 
 private:
     SeatPosture posture_;
     bool rise_, recovering_ = false;
-    double start_ = 0, stable_ = 0, progress_ = 0;
+    double start_ = 0, stable_ = 0, progress_ = 0, entry_blend_ = 0;
     size_t cursor_ = 1;
     Vector lower_, upper_, hold_, hold_kp_, hold_kd_, kp_, kd_, initial_;
     std::vector<Vector> frames_;

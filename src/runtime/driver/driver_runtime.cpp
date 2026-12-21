@@ -66,9 +66,9 @@ int main(int argc, char *argv[]) {
         const auto backend_setting = backend_override ? backend_override :
             yaml_file.Read<std::string>("driver.backend");
         const auto backend_kind = driver_runtime::ParseBackendKind(backend_setting);
-        if (yaml_file.Contains("simulation.mujoco.seat_profile") &&
+        if (yaml_file.Read<bool>("simulation.mujoco.start_seated").value_or(false) &&
             backend_kind != driver_runtime::BackendKind::MUJOCO)
-            throw std::runtime_error("seat startup is simulation-only");
+            throw std::runtime_error("simulated initial posture cannot be used with a hardware driver");
         if (!driver_runtime::BackendIsCompiled(backend_kind)) {
             throw std::runtime_error("selected driver backend is unavailable in this build");
         }

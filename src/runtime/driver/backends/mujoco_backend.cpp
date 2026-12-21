@@ -212,7 +212,7 @@ public:
             yaml_file.Read<std::string>("simulation.mujoco.scene_xml").value_or("scene.xml") : scene_override;
         const std::string scene_path = robot_dir + "/resources/xml/" + scene;
         runtime_logging::RecordArtifact("simulation_model", "scene", scene_path);
-        seat_ = yaml_file.Contains("simulation.mujoco.seat_profile");
+        seat_ = yaml_file.Read<bool>("simulation.mujoco.start_seated").value_or(false);
         if (seat_ && !scene_override.empty() &&
             scene != yaml_file.Read<std::string>("simulation.mujoco.scene_xml").value())
             throw std::runtime_error("seat startup requires its configured scene");

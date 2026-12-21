@@ -228,7 +228,9 @@ bool TransportPacketImpl::SendStatusV2(const robot_base::ControlStatus &status,
     p.header.type = static_cast<uint16_t>(MsgType::CONTROL_STATUS);
     p.header.seq = status_seq_ + 1;
     p.control_mode = static_cast<int8_t>(status.mode);
-    p.zero_ready = status.zero_ready ? 1 : 0;
+    p.readiness = (status.zero_ready ? ControlStatusPacket::kZeroReady : 0) |
+        (status.seated_startup ? ControlStatusPacket::kSeatedStartup : 0) |
+        (status.seat_ready ? ControlStatusPacket::kSeatReady : 0);
     p.hmi_connected = status.hmi_connected ? 1 : 0;
     p.environment = static_cast<uint8_t>(status.environment);
     p.vx = status.vx;
@@ -267,7 +269,9 @@ bool TransportPacketImpl::RecvStatusV2(robot_base::ControlStatus &status,
     }
 
     status.mode = static_cast<robot_base::ControlMode>(p.control_mode);
-    status.zero_ready = (p.zero_ready != 0);
+    status.zero_ready = p.readiness & ControlStatusPacket::kZeroReady;
+    status.seated_startup = p.readiness & ControlStatusPacket::kSeatedStartup;
+    status.seat_ready = p.readiness & ControlStatusPacket::kSeatReady;
     status.hmi_connected = (p.hmi_connected != 0);
     status.environment = static_cast<robot_base::RuntimeEnvironment>(p.environment);
     status.vx = p.vx;

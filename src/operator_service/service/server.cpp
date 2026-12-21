@@ -219,7 +219,9 @@ public:
         robot_base::RobotFeedback feedback;
         for (int i = 0; i < 32 && transport->RecvFeedback(feedback); ++i) service.UpdateFeedback(feedback);
         service.Tick();
-        preview.Sweep([this](const auto &ticket) { return service.PreviewActive() && service.PreviewAuthorized(ticket); });
+        preview.Sweep([this](const auto &ticket, const auto &source) {
+            return service.PreviewPath() == source && service.PreviewAuthorized(ticket);
+        });
         const bool sent = transport->SendCommandV2(service.Command(), service.AcknowledgeSequence());
         if (sent) service.MarkCommandSent();
         if (!sent && !send_failed)
@@ -322,7 +324,7 @@ void Session::ReadHttp() {
                 return;
             }
             self->id_ = self->server_.service.Open(
-                self->server_.service.Configuration().preview_policy.empty() ? "" : Secret());
+                self->server_.service.Configuration().preview_paths.empty() ? "" : Secret());
             if (!self->id_) {
                 self->Stop();
                 return;
@@ -450,10 +452,11 @@ void Session::Preview() {
         server_.preview.Close(auth.substr(7));
         return ReplyPreview(http::status::no_content);
     }
-    if (!server_.service.PreviewActive()) return ReplyPreview(http::status::not_found);
+    const auto source = server_.service.PreviewPath();
+    if (source.empty()) return ReplyPreview(http::status::not_found);
     if (request_[http::field::content_type] != "application/sdp" || request_.body().empty())
         return ReplyPreview(http::status::bad_request);
-    server_.preview.Open(auth.substr(7), std::move(request_.body()),
+    server_.preview.Open(auth.substr(7), source, std::move(request_.body()),
         [self = shared_from_this()](bool ok, std::string sdp) {
             self->ReplyPreview(ok ? http::status::created : http::status::service_unavailable, std::move(sdp));
         });

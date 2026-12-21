@@ -196,6 +196,7 @@ struct PlannerContext {
     double reference_fps = 50.0;  ///< 跟踪策略取用参考的帧率
     robot_base::ThreadLoop thread =
         robot_base::ThreadLoop::Background("motion_planner");  ///< 规划器工作线程配置
+    std::vector<float> standby_joint_pos;  ///< 可选的 SDK 顺序站姿，留空时步态规划器沿用启动姿态
     std::function<void()> on_warmup;  ///< 可选：模型加载完成、开始预热时调用，用于上报进度
 };
 

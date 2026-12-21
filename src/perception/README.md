@@ -6,6 +6,7 @@
 - MuJoCo 在 `simulation.mujoco.cameras` 列表中配置彩色相机，每项指定 `name`（流名）、`camera`（场景相机）、`endpoint`，可选 `width`、`height`、`fps`。没有订阅者时不渲染；实机发布端可用 `EncodeCameraFrame` 发送同格式数据。
 
 - `depth/`：单位米的光轴深度。相机分辨率、坐标系、视场、安装位姿和线上 profile 标识由机型 YAML 的数据源配置指定。仿真发布端和策略接收端校验同一份标定。
+- MuJoCo 用 `simulation.mujoco.depth_stream` 指定主深度源，用 `additional_depth_streams` 逐项指定其他深度源的 `stream`。附加流使用各自的 `sim_endpoint`。流名不可重复，各路深度与预览的发布端点须互不相同。
 - `height_map/`：在指定坐标系中，行沿 +X、列沿 +Y，值是 +Z 高度（米），未知格为 NaN。发送端和接收端需约定网格大小、分辨率和原点。
 
 在机型 YAML 中为数据源设置 `type`、`endpoint`、`clock` 和 `timeout_s`。在策略的 `perception_input` 下用 `stream` 引用该数据源，`term` 指定 RL 观测名。同一种传感器的不同策略可以选不同的处理参数：

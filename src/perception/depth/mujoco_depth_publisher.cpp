@@ -299,7 +299,7 @@ class MujocoDepthPublisher::Impl {
                 eglDestroyContext(display, gl);
             if (surface != EGL_NO_SURFACE)
                 eglDestroySurface(display, surface);
-            eglTerminate(display);
+            // Other camera renderers in this process share the EGL display.
         }
     }
 };

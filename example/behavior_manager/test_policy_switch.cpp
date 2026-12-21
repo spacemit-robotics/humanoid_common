@@ -65,9 +65,10 @@ public:
             "        switch_group: locomotion\n"
             "        policy_actions:\n"
             "          idle_policy: good\n"
-            "          action_names: [motion, broken]\n"
+            "          action_names: [motion, tilted, broken]\n"
             "          actions:\n"
             << "            motion: {policy: clip" << (restricted ? ", enabled_in: [sim]" : "") << "}\n"
+            "            tilted: {policy: clip, sim_attitude_limits: [1.3, 1.2]}\n"
             "            broken: {policy: clip_missing}\n";
         for (const std::string name : {"good", "missing", "other", "chain", "finite", "clip", "clip_missing"}) {
             yaml << "      " << name << ":\n"
@@ -386,6 +387,34 @@ void TestPolicyActions() {
     probe.Key(-1, State::POWER_OFF);
 }
 
+void TestActionAttitudeLimits() {
+    using Environment = robot_base::RuntimeEnvironment;
+    for (auto environment : {Environment::SIMULATION, Environment::REAL}) {
+        Fixture fixture("catalog");
+        Probe probe(fixture.Path());
+        probe.sensor.environment = environment;
+        probe.EnterRl();
+        probe.command.interaction = {1, robot_base::InteractionRequest::Operation::START, "tilted"};
+        for (int i = 0; i < 5000 && probe.manager.CurrentPolicyName() != "clip"; ++i) probe.Tick(1);
+        Require(probe.manager.CurrentPolicyName() == "clip", "tilt-only action did not start");
+        const auto tilt = [&]() {
+            probe.sensor.rpy[1] = 1.0;
+            probe.manager.SetSensorData(probe.sensor);
+            probe.manager.Step(0.001F, 0.02F);
+            return probe.manager.CurrentFault().latched;
+        };
+        if (environment == Environment::REAL) {
+            Require(tilt(), "action override changed the hardware attitude limit");
+            continue;
+        }
+        Require(!tilt(), "action without reference_file ignored its simulation attitude limits");
+        probe.sensor.rpy[1] = 0.0;
+        for (int i = 0; i < 5000 && probe.manager.CurrentPolicyName() != "catalog"; ++i) probe.Tick(1);
+        Require(probe.manager.CurrentPolicyName() == "catalog" && tilt(),
+            "action attitude limits leaked into standby");
+    }
+}
+
 void TestSimAttitudeLimits() {
     using Environment = robot_base::RuntimeEnvironment;
     const auto check = [](const char *policy, Environment environment, bool rl, double pitch, bool allowed) {
@@ -528,6 +557,7 @@ int main() {
         TestPolicyActions();
         TestEnvironmentAvailability();
         TestSimAttitudeLimits();
+        TestActionAttitudeLimits();
         TestPlannerRequestsWithoutPlanner();
         std::cout << "policy switch regression: PASS\n";
         return 0;

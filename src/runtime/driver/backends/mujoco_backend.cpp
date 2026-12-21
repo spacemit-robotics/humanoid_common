@@ -18,6 +18,7 @@
 #endif
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -49,14 +50,19 @@ class SceneSensors {
 public:
     explicit SceneSensors(const std::string &yaml_path) {
         const auto yaml_file = robot_base::YamlFile::Load(yaml_path);
-        const auto sim_depth = yaml_file.Read<std::string>("simulation.mujoco.depth_endpoint");
-        const auto source = yaml_file.Read<std::string>("simulation.mujoco.depth_stream").value_or("perception.depth");
-        if (sim_depth || yaml_file.Read<bool>(source + ".publish_sim").value_or(false)) {
+        // Validate all bindings before any publisher starts its worker.
+        std::vector<std::pair<std::string, perception::SimDepthConfig>> bindings;
+        std::set<std::string> endpoints;
+        auto add_depth = [&](const std::string &source, const std::string &endpoint,
+                const std::string &base, const std::string &preview_key) {
             perception::SimDepthConfig config;
             config.profile = perception::depth::LoadProfile(yaml_file, source);
             config.robot_root = yaml_file.Read<std::string>(source + ".robot_root").value();
-            config.preview_endpoint = yaml_file.Read<std::string>("simulation.mujoco.preview_endpoint").value_or("");
-            const std::string base = "simulation.mujoco.depth.";
+            config.preview_endpoint = yaml_file.Read<std::string>(preview_key).value_or("");
+            if (endpoint.empty() || !endpoints.insert(endpoint).second)
+                throw std::runtime_error("empty or duplicate simulation depth endpoint: " + endpoint);
+            if (!config.preview_endpoint.empty() && !endpoints.insert(config.preview_endpoint).second)
+                throw std::runtime_error("duplicate simulation depth preview endpoint: " + config.preview_endpoint);
             config.fps = yaml_file.Read<double>(base + "fps").value_or(config.fps);
             config.latency_s = yaml_file.Read<double>(base + "latency_s").value_or(config.latency_s);
             const std::string defects = base + "degradation.";
@@ -75,18 +81,33 @@ public:
             config.hold_frames = yaml_file.Read<int>(defects + "hold_frames").value_or(config.hold_frames);
             config.noise_std_m = yaml_file.Read<double>(defects + "noise_std_m").value_or(config.noise_std_m);
             config.Validate();
-            depth_ = std::make_unique<perception::MujocoDepthPublisher>(
-                sim_depth.value_or(yaml_file.Read<std::string>(source + ".endpoint")
-                    .value_or("tcp://127.0.0.1:5560")), config);
-            prepare_depth_ = true;
+            bindings.emplace_back(endpoint, std::move(config));
+        };
+        const auto primary = yaml_file.Read<std::string>("simulation.mujoco.depth_stream").value_or("perception.depth");
+        const auto endpoint = yaml_file.Read<std::string>("simulation.mujoco.depth_endpoint");
+        if (endpoint || yaml_file.Read<bool>(primary + ".publish_sim").value_or(false))
+            add_depth(primary, endpoint.value_or(yaml_file.Read<std::string>(primary + ".endpoint")
+                .value_or("tcp://127.0.0.1:5560")), "simulation.mujoco.depth.", "simulation.mujoco.preview_endpoint");
+        const std::string extras = "simulation.mujoco.additional_depth_streams";
+        std::set<std::string> streams{primary};
+        for (std::size_t i = 0; yaml_file.Contains(extras + "[" + std::to_string(i) + "]"); ++i) {
+            const auto key = extras + "[" + std::to_string(i) + "].";
+            const auto stream = yaml_file.Read<std::string>(key + "stream").value_or("");
+            if (stream.empty() || !streams.insert(stream).second)
+                throw std::runtime_error("empty or duplicate simulation depth stream at " + key + "stream: " + stream);
+            add_depth(stream, yaml_file.Read<std::string>(stream + ".sim_endpoint").value_or(""),
+                key, key + "preview_endpoint");
         }
+        for (const auto &[address, config] : bindings)
+            depths_.push_back(std::make_unique<perception::MujocoDepthPublisher>(address, config));
+        prepare_depth_ = !depths_.empty();
         for (auto &camera : perception::LoadSimCameras(yaml_file))
             colors_.push_back(std::make_unique<perception::MujocoCameraPublisher>(std::move(camera)));
     }
-    bool HasCameras() const { return depth_ || !colors_.empty(); }
+    bool HasCameras() const { return !depths_.empty() || !colors_.empty(); }
     void Prepare(const void *model) {
         if (prepare_depth_) {
-            depth_->Prepare(model);
+            for (const auto &depth : depths_) depth->Prepare(model);
             prepare_depth_ = false;
         }
         for (const auto &color : colors_) color->Prepare(model);
@@ -96,14 +117,14 @@ public:
     }
     void Observe(const mujoco_sim::SimState &state, const mujoco_sim::ObserveFrame &frame) {
         if (prepare_depth_) {
-            depth_->Prepare(frame.model);
+            for (const auto &depth : depths_) depth->Prepare(frame.model);
             prepare_depth_ = false;
         }
-        if (depth_) depth_->Observe(state.time, frame.data);
+        for (const auto &depth : depths_) depth->Observe(state.time, frame.data);
         for (const auto &color : colors_) color->Observe(state.time, frame.model, frame.data);
     }
 private:
-    std::unique_ptr<perception::MujocoDepthPublisher> depth_;
+    std::vector<std::unique_ptr<perception::MujocoDepthPublisher>> depths_;
     bool prepare_depth_ = false;
     std::vector<std::unique_ptr<perception::MujocoCameraPublisher>> colors_;
 };
@@ -213,6 +234,7 @@ public:
         simulator_->SetSceneChangedCallback([this](const auto &path) { inputs_->Switch(path); });
 #else
         if (yaml_file.Contains("simulation.mujoco.cameras") || yaml_file.Contains("simulation.mujoco.depth_endpoint") ||
+            yaml_file.Contains("simulation.mujoco.additional_depth_streams") ||
             yaml_file.Read<bool>("perception.depth.publish_sim").value_or(false)) {
             runtime_logging::Log(runtime_logging::Level::kWarning, "Simulation camera output unavailable in this build", false);
         }

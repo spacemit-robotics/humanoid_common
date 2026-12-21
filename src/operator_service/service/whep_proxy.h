@@ -31,26 +31,26 @@ public:
     template<typename Allowed>
     void Sweep(Allowed allowed) {
         for (auto it = readers_.begin(); it != readers_.end();) {
-            if (allowed(it->first)) { ++it; continue; }
+            if (allowed(it->first, it->second.source)) { ++it; continue; }
             Drop(it->second.path);
             it = readers_.erase(it);
         }
     }
 
-    void Open(const std::string &ticket, std::string offer, Callback reply) {
+    void Open(const std::string &ticket, const std::string &source, std::string offer, Callback reply) {
         if (!port_ || pending_ >= 3 || (!readers_.count(ticket) && readers_.size() >= 3))
             return reply(false, {});
         auto &reader = readers_[ticket];
         Drop(reader.path);
         const auto generation = ++generation_;
-        reader = {generation, {}};
+        reader = {generation, source, {}};
         ++pending_;
-        Request(boost::beast::http::verb::post, "/preview/whep", std::move(offer),
-            [this, ticket, generation, reply = std::move(reply)](auto &response, bool ok) {
+        Request(boost::beast::http::verb::post, "/" + source + "/whep", std::move(offer),
+            [this, ticket, generation, source, reply = std::move(reply)](auto &response, bool ok) {
                 --pending_;
                 auto it = readers_.find(ticket);
                 const std::string path(response[boost::beast::http::field::location]);
-                const bool created = ok && response.result_int() == 201 && ValidPath(path);
+                const bool created = ok && response.result_int() == 201 && ValidPath(path, source);
                 if (it == readers_.end() || it->second.generation != generation) {
                     if (created) Drop(path);
                     return reply(false, {});
@@ -65,14 +65,14 @@ public:
     }
 
 private:
-    struct Reader { uint64_t generation; std::string path; };
+    struct Reader { uint64_t generation; std::string source, path; };
     using HttpResponse = boost::beast::http::response<boost::beast::http::string_body>;
     using Done = std::function<void(HttpResponse &, bool)>;
 
-    static bool ValidPath(const std::string &path) {
-        constexpr char prefix[] = "/preview/whep/";
-        return path.rfind(prefix, 0) == 0 && path.size() == sizeof(prefix) - 1 + 36 &&
-            path.find_first_not_of("0123456789abcdefABCDEF-", sizeof(prefix) - 1) == std::string::npos;
+    static bool ValidPath(const std::string &path, const std::string &source) {
+        const auto prefix = "/" + source + "/whep/";
+        return path.rfind(prefix, 0) == 0 && path.size() == prefix.size() + 36 &&
+            path.find_first_not_of("0123456789abcdefABCDEF-", prefix.size()) == std::string::npos;
     }
     void Drop(const std::string &path) {
         if (!path.empty()) Request(boost::beast::http::verb::delete_, path, {}, [](auto &, bool) {});

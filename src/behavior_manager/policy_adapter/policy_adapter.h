@@ -194,6 +194,13 @@ struct Config {
         int interaction_release_frames = 0;
     } stance_motion;
 
+    struct InstinctConfig {
+        std::vector<float> signs;
+        std::vector<int> waist, knees;
+        std::vector<double> waist_offset;
+        double tilt = 0, knee = 0, height = 0, gyro = 0, settle = 0, timeout = 0;
+    } instinct;
+
     struct PerceptiveConfig {
         std::string config_path, adapter_base, robot_dir, stream, endpoint, clock;
         double timeout_s = 0, dt = 0;
@@ -201,6 +208,9 @@ struct Config {
     bool HasPerception() const { return !perceptive.stream.empty(); }
     bool Enabled() const { return !type.empty() || HasPerception(); }
 };
+
+/** @brief Resolve a menu reference inside the robot directory, including existing symlinks. */
+std::string ResolveActionReference(const std::string &robot_dir, const std::string &file);
 
 /**
  * @brief 从机型 YAML 加载指定策略的 policy_adapter 配置
@@ -251,6 +261,8 @@ public:
         (void)elapsed_s;
     }
 
+    /** @brief Whether cancellation may hand control back to the standby policy now. */
+    virtual bool CanCancelPlayback() const { return true; }
     /** @brief A finite reference has reached its end; continuous policies return false. */
     virtual bool PlaybackFinished() const { return false; }
 

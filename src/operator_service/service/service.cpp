@@ -239,8 +239,17 @@ Config LoadConfig(const std::string &path) {
     if (port < 1 || port > 65535) throw std::runtime_error("invalid operator port");
     c.port = static_cast<uint16_t>(port);
     c.public_url = yaml.Read<std::string>("operator_service.public_url").value_or("");
-    c.preview_policy = yaml.Read<std::string>("operator_service.camera_preview.policy").value_or("");
-    if (!c.preview_policy.empty()) {
+    const std::string preview = "operator_service.camera_preview.";
+    if (auto legacy = yaml.Read<std::string>(preview + "policy"); legacy && !legacy->empty())
+        c.preview_paths.emplace(*legacy, "preview");
+    for (size_t i = 0; yaml.Contains(preview + "sources[" + std::to_string(i) + "]"); ++i) {
+        const auto key = preview + "sources[" + std::to_string(i) + "].";
+        const auto policy = yaml.Read<std::string>(key + "policy").value();
+        if (policy.empty() || policy.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+                != std::string::npos || !c.preview_paths.emplace(policy, "preview_" + policy).second)
+            throw std::runtime_error("invalid or duplicate camera preview policy");
+    }
+    if (!c.preview_paths.empty()) {
         const int preview_port = yaml.Read<int>("operator_service.camera_preview.port").value_or(0);
         if (preview_port <= 0 || preview_port > 65535)
             throw std::runtime_error("camera_preview requires a valid local signaling port");
@@ -632,7 +641,9 @@ void Service::UpdateStatus(const robot_base::ControlStatus &status, const robot_
         const auto *planner = ActivePlanner(command_.planner.planner);
         if (planner && !planner->presets.empty()) planner_preset_argument_ = command_.planner.argument;
     }
-    if (status.environment != status_.environment) ++catalog_revision_;
+    const bool preview_changed = config_.preview_paths.size() > 1 && status.active_policy != status_.active_policy &&
+        (config_.preview_paths.count(status.active_policy) || config_.preview_paths.count(status_.active_policy));
+    if (status.environment != status_.environment || preview_changed) ++catalog_revision_;
     status_ = status;
     auto &detail = status_.policy_switch.detail;
     waiting_for_input_ = detail.rfind(robot_base::kWaitingForPolicyInput, 0) == 0;
@@ -769,10 +780,11 @@ bool Service::PreviewAuthorized(const std::string &ticket) const {
         return item.second.authenticated && item.second.admin && TokenEqual(ticket, item.second.preview_ticket);
     });
 }
-bool Service::PreviewActive() const {
-    return !config_.terminal_only && !config_.preview_policy.empty() && Online() && !fault_.latched &&
-        status_.environment != robot_base::RuntimeEnvironment::UNKNOWN && status_.mode == robot_base::ControlMode::RL &&
-        status_.active_policy == config_.preview_policy;
+std::string Service::PreviewPath() const {
+    const auto source = config_.preview_paths.find(status_.active_policy);
+    if (config_.terminal_only || !Online() || fault_.latched || status_.environment == robot_base::RuntimeEnvironment::UNKNOWN ||
+        status_.mode != robot_base::ControlMode::RL || source == config_.preview_paths.end()) return {};
+    return source->second;
 }
 Status Service::Snapshot(uint64_t session) const {
     Status s;
@@ -851,12 +863,16 @@ Json Service::Catalog() const {
         {"deceleration", Encode(config_.teleop.deceleration)}};
     if (config_.teleop.slow_limits) teleop["slow_limits"] = Encode(*config_.teleop.slow_limits);
     if (config_.teleop.fast_limits) teleop["fast_limits"] = Encode(*config_.teleop.fast_limits);
+    // Open pages from the single-source UI still match the active policy against this field.
+    const std::string legacy_preview = config_.preview_paths.size() == 1 ? config_.preview_paths.begin()->first :
+        (config_.preview_paths.count(status_.active_policy) ? status_.active_policy : "");
     return {{"robot", config_.robot}, {"policies", policies}, {"lease_ms", config_.lease_ms},
         {"velocity_step", Encode(config_.velocity_step)}, {"trajectory_enabled", config_.trajectory_enabled},
         {"full_audio", config_.full_audio && !config_.trajectory_enabled},
         {"booth", {{"title", config_.booth_title}, {"steps", steps}}}, {"actions", actions}, {"teleop", teleop}, {"voice_chat_port", config_.voice_chat_port},
         {"admin_required", !config_.admin_password_hash.empty()},
-        {"preview_policy", config_.preview_policy},
+        {"preview_paths", config_.preview_paths},
+        {"preview_policy", legacy_preview},
         {"environment", robot_base::RuntimeEnvironmentName(status_.environment)}};
 }
 Json Service::ReplyTo(

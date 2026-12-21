@@ -20,6 +20,28 @@ void Require(bool value) {
     if (!value) throw std::runtime_error("HOME limits regression failed");
 }
 
+void TestSeatPosture() {
+    const behavior_manager::SeatPosture posture{{0, 2}, {1, 3}};
+    auto s = robot_base::RobotData::Create(4);
+    // Hardware has joint and IMU feedback but no seat or world position measurement.
+    for (double offset : {0.0, 2.5, -4.0}) {
+        s.base_pos = {offset, offset, offset};
+        s.base_vel[0] = offset;
+        s.rpy[2] = offset;
+        s.joint_pos = {-1.6, 2.0, -1.6, 2.0};
+        Require(posture.Seated(s) && !posture.Standing(s));
+        s.joint_pos = {-0.30, 0.52, -0.30, 0.52};
+        Require(!posture.Seated(s) && posture.Standing(s) && posture.Still(s));
+    }
+    s.gyro[2] = 0.8;
+    Require(!posture.Still(s));
+    s.gyro[2] = 0;
+    s.joint_vel[1] = 1.0;
+    Require(!posture.Still(s));
+    s.rpy[1] = 0.6;
+    Require(!posture.Standing(s));
+}
+
 void TestEntry(bool bounded) {
     auto sensor = robot_base::RobotData::Create(2);
     sensor.joint_pos = {0.269196, -0.266339};
@@ -51,6 +73,7 @@ void TestEntry(bool bounded) {
 }  // namespace
 
 int main() {
+    TestSeatPosture();
     TestEntry(true);
     TestEntry(false);
     const double nan = std::numeric_limits<double>::quiet_NaN();

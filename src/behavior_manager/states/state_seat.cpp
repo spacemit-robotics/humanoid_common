@@ -5,7 +5,9 @@
  * @brief Simulation-only seated HOME and standing ZERO using time-indexed PD targets.
  */
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstddef>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -16,25 +18,43 @@
 #include "state_factory.h"
 
 namespace behavior_manager {
-bool SeatAlignment::Matches(const robot_base::RobotData &s, const Window &window) {
-    if (s.environment != robot_base::RuntimeEnvironment::SIMULATION) return false;
-    for (size_t i = 0; i < 3; ++i) {
-        if (!(std::abs(s.base_pos[i] - window[i]) < window[i + 3])) return false;
+// Distinguish bent legs from a standing posture. The operator confirms seat placement.
+bool SeatPosture::Seated(const robot_base::RobotData &s) const {
+    for (size_t i = 0; i < hips.size(); ++i) {
+        if (hips[i] >= s.joint_pos.size() || knees[i] >= s.joint_pos.size() ||
+            !(s.joint_pos[hips[i]] < -0.8 && s.joint_pos[knees[i]] > 1.0)) return false;
     }
-    return std::abs(s.rpy[2]) < 0.10 && std::hypot(s.base_vel[0], s.base_vel[1]) < 0.10;
+    return true;
 }
 
-SeatAlignment LoadSeatAlignment(const std::string &profile) {
+bool SeatPosture::Standing(const robot_base::RobotData &s) const {
+    for (size_t i = 0; i < hips.size(); ++i) {
+        if (hips[i] >= s.joint_pos.size() || knees[i] >= s.joint_pos.size() ||
+            !(std::abs(s.joint_pos[hips[i]]) < 0.8 && std::abs(s.joint_pos[knees[i]]) < 1.0)) return false;
+    }
+    return std::abs(s.rpy[0]) < 0.35 && std::abs(s.rpy[1]) < 0.35;
+}
+
+bool SeatPosture::Still(const robot_base::RobotData &s) {
+    const auto slow = [](double v) { return std::abs(v) < 0.25; };
+    return !s.joint_vel.empty() && std::all_of(s.joint_vel.begin(), s.joint_vel.end(), slow) &&
+        std::all_of(s.gyro.begin(), s.gyro.end(), slow);
+}
+
+SeatPosture LoadSeatPosture(const std::string &profile, const std::vector<std::string> &joint_names) {
     const auto config = YAML::LoadFile(profile);
-    auto read = [&](const char *key) {
-        auto window = config[key].as<SeatAlignment::Window>();
-        for (size_t i = 0; i < window.size(); ++i) {
-            if (!std::isfinite(window[i]) || (i >= 3 && window[i] <= 0))
-                throw std::runtime_error("invalid seat alignment window");
+    auto indices = [&](const char *key) {
+        const auto names = config[key].as<std::array<std::string, 2>>();
+        std::array<size_t, 2> result{};
+        for (size_t i = 0; i < names.size(); ++i) {
+            const auto it = std::find(joint_names.begin(), joint_names.end(), names[i]);
+            if (it == joint_names.end()) throw std::runtime_error("unknown seat joint: " + names[i]);
+            result[i] = static_cast<size_t>(it - joint_names.begin());
         }
-        return window;
+        if (result[0] == result[1]) throw std::runtime_error("duplicate seat joint");
+        return result;
     };
-    return {read("seated"), read("standing"), read("return_from_rl")};
+    return {indices("hip_pitch_joints"), indices("knee_joints")};
 }
 
 namespace {
@@ -47,9 +67,9 @@ double Smooth(double u) {
 
 class SeatState final : public State {
 public:
-    SeatState(const std::string &path, const SeatAlignment &alignment, bool rise,
+    SeatState(const std::string &path, const SeatPosture &posture, bool rise,
         const Vector &lower, const Vector &upper)
-        : alignment_(alignment), rise_(rise), lower_(lower), upper_(upper) {
+        : posture_(posture), rise_(rise), lower_(lower), upper_(upper) {
         auto config = YAML::LoadFile(path);
         if (lower.empty() || upper.size() != lower.size()) throw std::runtime_error("seat requires joint limits");
         auto read = [&](const char *key, bool gains) {
@@ -83,16 +103,16 @@ public:
     std::string EntryError(const robot_base::RobotData &s) const override {
         if (s.environment != robot_base::RuntimeEnvironment::SIMULATION || s.joint_pos.size() != hold_.size())
             return "seat requires simulated feedback";
-        if (Seated(s)) return {};
-        if (!rise_ && (Standing(s) || SeatAlignment::Matches(s, alignment_.return_from_rl))) return {};
-        return "outside seat alignment window";
+        if (!SeatPosture::Still(s)) return "waiting for joints and IMU to settle";
+        if (posture_.Seated(s) || (!rise_ && posture_.Standing(s))) return {};
+        return "unexpected leg posture for seat motion";
     }
 
     void OnEnter() override {
         start_ = sensor_->time;
         stable_ = progress_ = 0;
         cursor_ = 1;
-        recovering_ = !rise_ && Seated(*sensor_);
+        recovering_ = !rise_ && posture_.Seated(*sensor_);
         previous_ = *output_;
         initial_ = sensor_->joint_pos;
         for (size_t i = 0; i < initial_.size(); ++i)
@@ -130,9 +150,8 @@ public:
             }
         }
         progress_ = std::clamp(recovering_ ? elapsed / 4.7 : elapsed / (duration + frames_.back()[0]), 0.0, 0.99);
-        bool settled = (recovering_ ? elapsed >= 4.7 : t >= frames_.back()[0]) &&
-            (rise_ ? Standing(*sensor_) : Seated(*sensor_));
-        for (double v : sensor_->joint_vel) settled = settled && std::abs(v) < 0.25;
+        const bool settled = (recovering_ ? elapsed >= 4.7 : t >= frames_.back()[0]) &&
+            (rise_ ? posture_.Standing(*sensor_) : posture_.Seated(*sensor_)) && SeatPosture::Still(*sensor_);
         stable_ = settled ? stable_ + dt : 0;
     }
 
@@ -157,9 +176,7 @@ public:
     void OnExit() override {}
 
 private:
-    bool Seated(const robot_base::RobotData &s) const { return SeatAlignment::Matches(s, alignment_.seated); }
-    bool Standing(const robot_base::RobotData &s) const { return SeatAlignment::Matches(s, alignment_.standing); }
-    SeatAlignment alignment_;
+    SeatPosture posture_;
     bool rise_, recovering_ = false;
     double start_ = 0, stable_ = 0, progress_ = 0;
     size_t cursor_ = 1;
@@ -169,8 +186,8 @@ private:
 };
 }  // namespace
 
-std::unique_ptr<State> CreateSeatState(const std::string &profile, const SeatAlignment &alignment, bool rise,
+std::unique_ptr<State> CreateSeatState(const std::string &profile, const SeatPosture &posture, bool rise,
         const std::vector<double> &lower, const std::vector<double> &upper) {
-    return std::make_unique<SeatState>(profile, alignment, rise, lower, upper);
+    return std::make_unique<SeatState>(profile, posture, rise, lower, upper);
 }
 }  // namespace behavior_manager

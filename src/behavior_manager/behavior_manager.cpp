@@ -275,8 +275,8 @@ public:
     bool sensor_received = false;
     std::atomic<double> rl_freq_hz{0.0};      // RL 实时推理频率（Hz）
     robot_base::ThreadLoop infer_thread_cfg;  // 推理线程配置（robot_base.threads.rl_infer）
-    std::optional<SeatAlignment> seat_sim;
-    double seat_aligned_s = 0;
+    std::optional<SeatPosture> seat_sim;
+    double seat_still_s = 0;
     SafetyMonitorConfig safety_monitor;
     double safety_release_duration = 1.0;
     robot_base::FaultStatus fault;
@@ -1040,7 +1040,7 @@ public:
         fsm.AddState(StateName::POWER_OFF, CreateStatePowerOff());
         fsm.AddState(StateName::DAMP, CreateStateDamp(damp_kd));
         const auto seat = yaml_file.Read<std::string>("simulation.mujoco.seat_profile");
-        if (seat) seat_sim = LoadSeatAlignment(*seat);
+        if (seat) seat_sim = LoadSeatPosture(*seat, zero_transition_config.joint_names);
         if (seat_sim && (fixed_base || !yaml_file.Contains("rl_policy.type") ||
             yaml_file.Read<std::string>("driver.backend").value_or("") != "mujoco"))
             throw std::runtime_error("seat profile requires a floating-base MuJoCo configuration");
@@ -1388,17 +1388,18 @@ void BehaviorManagerClass::Step(float control_dt, float rl_dt) {
 
     if (impl_->seat_sim) {
         const auto &seat = *impl_->seat_sim;
-        const bool aligned = current == StateName::RL && impl_->active_policy == "stand" &&
+        const bool still = current == StateName::RL && impl_->active_policy == "stand" &&
             impl_->RequestedPolicyReady() && !impl_->hot_switch_requested && !impl_->fault.latched &&
-            SeatAlignment::Matches(impl_->sensor, seat.return_from_rl);
-        impl_->seat_aligned_s = aligned ? impl_->seat_aligned_s + control_dt : 0;
+            impl_->command.vx == 0 && impl_->command.vy == 0 && impl_->command.wz == 0 &&
+            seat.Standing(impl_->sensor) && SeatPosture::Still(impl_->sensor);
+        impl_->seat_still_s = still ? impl_->seat_still_s + control_dt : 0;
         if (current == StateName::DAMP && impl_->command.key == 4 &&
-            !SeatAlignment::Matches(impl_->sensor, seat.seated)) impl_->command.key = 0;
+            (!seat.Seated(impl_->sensor) || !SeatPosture::Still(impl_->sensor))) impl_->command.key = 0;
         if (current == StateName::HOME && impl_->command.key == 2 && !impl_->RequestedPolicyReady())
             impl_->command.key = 0;
         if (current == StateName::RL && impl_->command.key == 4) {
             impl_->command.key = 0;
-            if (impl_->seat_aligned_s >= 0.4) {
+            if (impl_->seat_still_s >= 0.4) {
                 impl_->fsm.ForceSwitch(StateName::HOME, "simulation seat return");
                 current = impl_->fsm.CurrentState();
             }
@@ -1681,10 +1682,10 @@ BehaviorManagerClass::CurrentInteractionStatus() const {
     auto status = impl_->MergedInteractionStatus();
     // In the seat scene, idle progress reports whether the corresponding HOME request can start.
     if (impl_->seat_sim && impl_->fsm.CurrentState() == StateName::DAMP)
-        status.progress = SeatAlignment::Matches(impl_->sensor, impl_->seat_sim->seated) ? 1.0f : 0.0f;
+        status.progress = impl_->seat_sim->Seated(impl_->sensor) && SeatPosture::Still(impl_->sensor) ? 1.0f : 0.0f;
     if (impl_->seat_sim && impl_->fsm.CurrentState() == StateName::RL &&
         status.phase == robot_base::InteractionStatus::Phase::IDLE && impl_->active_policy == "stand")
-        status.progress = static_cast<float>(std::min(1.0, impl_->seat_aligned_s / 0.4));
+        status.progress = static_cast<float>(std::min(1.0, impl_->seat_still_s / 0.4));
     return status;
 }
 

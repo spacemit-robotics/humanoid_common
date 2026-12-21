@@ -61,6 +61,11 @@ function harness() {
     const context = vm.createContext({
         document: {body: element("body"), getElementById: element, hidden: false,
             querySelector: element, querySelectorAll: selector => {
+            if (selector === '[data-state]') {
+                const home = element('[data-state="HOME"]');
+                home.dataset.state = "HOME";
+                return [home];
+            }
             if (selector === '[data-motion]') return [...'wsadjl'].map(key => {
                 const button = element('direction-' + key); button.dataset.motion = key; return button;
             });
@@ -134,6 +139,17 @@ async function main() {
         assert.match(h.element("fsm-note").textContent, /Backspace/);
         h.status({state: "DAMP", environment: "sim", interaction: {progress: 1}});
         assert.match(h.element("fsm-note").textContent, /坐姿复位/);
+        const home = h.element('[data-state="HOME"]');
+        const stand = {state: "RL", environment: "sim", policy: "stand", owns_control: true};
+        h.status({...stand, interaction: {phase: "IDLE", progress: 0}});
+        assert.equal(home.disabled, true);
+        assert.match(h.element("fsm-note").textContent, /松开摇杆/);
+        h.status({...stand, interaction: {phase: "IDLE", progress: 1}});
+        assert.equal(home.disabled, false);
+        assert.match(h.element("fsm-note").textContent, /确认凳子位置/);
+        assert.doesNotMatch(h.element("fsm-note").textContent, /已对位/);
+        h.status({...stand, fault, interaction: {phase: "IDLE", progress: 1}});
+        assert.equal(home.disabled, true);
     }
     {
         const h = harness(), socket = await h.ready();

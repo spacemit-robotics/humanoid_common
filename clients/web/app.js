@@ -363,9 +363,9 @@ function render() {
   const seat = catalog?.seat_sim && status?.environment === "sim";
   const returning = seat && ["ZERO", "RL"].includes(status.state);
   const seated = seat && status.state === "HOME";
-  const aligned = returning && status.policy === "stand" && status.interaction.phase === "IDLE" &&
+  const stopped = returning && status.policy === "stand" && status.interaction.phase === "IDLE" &&
     status.interaction.progress >= 1;
-  const outsideSeat = seat && status.state === "DAMP" && status.interaction.progress < 1;
+  const waitingForPosture = seat && status.state === "DAMP" && status.interaction.progress < 1;
   const sittingReady = seated && status.interaction.progress >= 1;
   document.querySelector('[data-state="HOME"] strong').textContent =
     returning ? "坐回凳子" : seat ? "坐姿复位" : "复位";
@@ -374,11 +374,11 @@ function render() {
     const progress = Math.round(status.interaction.progress * 100);
     const detail = {
       POWER_OFF:"启动凳 · 等待阻尼",
-      DAMP:outsideSeat ? "未在凳上停稳 · 已滑落请在仿真窗口按 Backspace" : "下一步 · 坐姿复位",
-      HOME:sittingReady ? "坐稳待命" : "坐姿调整 " + progress + "%",
-      ZERO:status.zero_ready ? "站稳 · 可坐回或进入运控" : "起身 " + progress + "%",
+      DAMP:waitingForPosture ? "等待双腿屈曲并停稳 · 已滑落请按 Backspace" : "下一步 · 坐姿复位",
+      HOME:sittingReady ? "坐姿保持" : "坐姿调整 " + progress + "%",
+      ZERO:status.zero_ready ? "站稳 · 坐下前请确认凳子位置" : "起身 " + progress + "%",
       RL:status.policy !== "stand" ? "回座前请切换常规运控（LocoMode）" :
-        aligned ? "已对位 · 可坐回凳子" : "请在凳前对正并停稳"
+        stopped ? "已停稳 · 坐下前请确认凳子位置" : "请松开摇杆，等待站稳"
     };
     const attitudeFault = fault?.latched && fault.source === "safety_monitor" &&
       fault.code === "limit_exceeded" && fault.detail?.includes("body attitude");
@@ -386,7 +386,7 @@ function render() {
     if (attitudeFault) $("fault-detail").textContent += "。请在 MuJoCo 窗口按 Backspace 重新坐回启动凳。确认故障不会复位姿态。";
     $("state-label").textContent = seated ? (sittingReady ? "坐姿保持" : "调整坐姿") :
       status.state === "ZERO" ? (status.zero_ready ? "站立保持" : "正在起身") : stateLabels[status.state];
-    if (seated) $("ready").textContent = sittingReady ? "已坐稳" : "调整中";
+    if (seated) $("ready").textContent = sittingReady ? "姿态稳定" : "调整中";
   }
   const before = {HOME:"DAMP",ZERO:"HOME",RL:"ZERO",TRAJECTORY:"ZERO"};
   document.querySelectorAll("[data-state]").forEach(b => {
@@ -394,9 +394,9 @@ function render() {
     b.classList.toggle("active", status?.state === target);
     if (target === 'POWER_OFF') b.disabled = !owns;
     else if (target === 'DAMP') b.disabled = !owns || status.state === 'DAMP' || status.state === 'SAFETY';
-    else if (target === "HOME" && outsideSeat) b.disabled = true;
+    else if (target === "HOME" && waitingForPosture) b.disabled = true;
     else if (target === "HOME" && returning)
-      b.disabled = !owns || busy || fault?.latched || (status.state === "ZERO" ? !status.zero_ready : !aligned);
+      b.disabled = !owns || busy || fault?.latched || (status.state === "ZERO" ? !status.zero_ready : !stopped);
     else if (target === "ZERO" && seated) b.disabled = !owns || busy || fault?.latched || !sittingReady;
     else b.disabled = !owns || busy || fault?.latched || before[target] !== status.state ||
       (['RL','TRAJECTORY'].includes(target) && !status.zero_ready);

@@ -28,14 +28,15 @@ namespace behavior_manager {
 
 using RLRuntimeClock = std::chrono::steady_clock;
 
-struct SeatAlignment {
-    using Window = std::array<double, 6>;
-    Window seated, standing, return_from_rl;
-    static bool Matches(const robot_base::RobotData &s, const Window &window);
+struct SeatPosture {
+    std::array<size_t, 2> hips, knees;
+    bool Seated(const robot_base::RobotData &s) const;
+    bool Standing(const robot_base::RobotData &s) const;
+    static bool Still(const robot_base::RobotData &s);
 };
 
-SeatAlignment LoadSeatAlignment(const std::string &profile);
-std::unique_ptr<State> CreateSeatState(const std::string &profile, const SeatAlignment &alignment, bool rise,
+SeatPosture LoadSeatPosture(const std::string &profile, const std::vector<std::string> &joint_names);
+std::unique_ptr<State> CreateSeatState(const std::string &profile, const SeatPosture &posture, bool rise,
     const std::vector<double> &lower, const std::vector<double> &upper);
 
 struct ZeroTransitionConfig {

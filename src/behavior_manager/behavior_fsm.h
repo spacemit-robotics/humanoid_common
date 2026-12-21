@@ -52,6 +52,9 @@ public:
     robot_base::PolicyInputStatus InputStatus() const { return current_ ? current_->InputStatus() : robot_base::PolicyInputStatus{}; }
     void EnableInputFallback() { states_.at(StateName::RL)->EnableInputFallback(); }
     bool PolicyFinished() const;
+    std::optional<std::array<double, 2>> SimulationActionLimits() const {
+        return current_ ? current_->SimulationActionLimits() : std::nullopt;
+    }
 
     /**
      * @brief 初始化 FSM，设置初始状态为 POWER_OFF

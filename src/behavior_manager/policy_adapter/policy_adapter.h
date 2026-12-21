@@ -12,6 +12,7 @@
 #include <array>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -129,6 +130,10 @@ struct Config {
             std::array<int, 2> hip_pitch, knee, hip_yaw;  // Left, right in robot order.
         };
         std::optional<StraightTracking> straight_tracking;
+        std::optional<size_t> velocity_smoothing_joint;
+        std::optional<std::array<double, 2>> sim_only_action_limits;
+        std::set<std::string> sim_only_actions;
+        double recovery_timeout_s = 0;
         std::string latent_term, previous_action_term;
         std::string skeleton;
         int frames = 0, window = 0;
@@ -238,6 +243,8 @@ public:
     virtual std::string PrepareEntry(const robot_base::RobotData &sensor) { return EntryError(sensor); }
     virtual void EnableHeldInput() {}
     virtual robot_base::PolicyInputStatus InputStatus() const { return {}; }
+    // Inference thread only. Published together with the action, never read from a pending request.
+    virtual std::optional<std::array<double, 2>> SimulationActionLimits() const { return std::nullopt; }
 
     /** @brief Select a preloaded executor without leaving RL or resetting history. */
     virtual rl_policy::PolicyExecutor &SelectExecutor(
@@ -270,6 +277,9 @@ public:
     virtual void PrepareInputs(const robot_base::RobotData &robot,
         double elapsed_s,
         rl_policy::PolicyExecutor &policy) = 0;
+
+    /** @brief Filter the inference copy once before current and history terms are assembled. */
+    virtual void FilterObservationVelocity(double, double, std::vector<double> &) {}
 
     /**
      * @brief 推理后按策略协议处理 action 副本

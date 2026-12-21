@@ -2553,6 +2553,26 @@ Config LoadConfig(const std::string &yaml_path,
             b.handoff_max_tilt = yaml.Read<double>(adapter_base + ".handoff_max_tilt").value();
             b.handoff_max_gyro = yaml.Read<double>(adapter_base + ".handoff_max_gyro").value();
             b.handoff_settle_s = yaml.Read<double>(adapter_base + ".handoff_settle_s").value();
+            const auto limits = adapter_base + ".sim_only_action_limits";
+            if (yaml.Contains(limits)) {
+                const auto roll = yaml.Read<double>(limits + ".max_roll").value_or(0);
+                const auto pitch = yaml.Read<double>(limits + ".max_pitch").value_or(0);
+                b.recovery_timeout_s = yaml.Read<double>(limits + ".recovery_timeout_s").value_or(0);
+                for (double value : {roll, pitch, b.recovery_timeout_s}) {
+                    if (!std::isfinite(value) || value <= 0)
+                        throw std::invalid_argument(limits + " requires positive roll, pitch and recovery timeout");
+                }
+                b.sim_only_action_limits = std::array<double, 2>{roll, pitch};
+            }
+            const auto key = adapter_base + ".velocity_smoothing_joint";
+            if (yaml.Contains(key)) {
+                const auto name = yaml.Read<std::string>(key);
+                const auto joints = yaml.Read<std::vector<std::string>>("robot_base.joint_names");
+                if (!name || name->empty() || !joints ||
+                    std::count(joints->begin(), joints->end(), *name) != 1)
+                    throw std::invalid_argument(key + " must name one unique robot joint");
+                b.velocity_smoothing_joint = std::find(joints->begin(), joints->end(), *name) - joints->begin();
+            }
         }
         if (config.type == "stance_motion") {
             config.stance_motion = LoadStanceMotionConfig(yaml_path, adapter_base, robot_dir);
@@ -2747,6 +2767,10 @@ Config LoadConfig(const std::string &yaml_path,
                     catalog_base + ".actions." + name;
                 ReferenceMotionConfig action;
                 action.name = name;
+                if (config.bfm_zero.sim_only_action_limits && name != motion_catalog.default_action) {
+                    const auto env = robot_base::EnvironmentSet::FromYaml(yaml, action_base + ".enabled_in");
+                    if (env.simulation && !env.real) config.bfm_zero.sim_only_actions.insert(name);
+                }
                 const auto file = yaml.Read<std::string>(
                     action_base + ".file");
                 if (!file || file->empty()) {

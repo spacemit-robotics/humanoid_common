@@ -27,6 +27,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -114,6 +115,8 @@ public:
         running_.store(false, std::memory_order_release);
         start_reference_requested_.store(false, std::memory_order_release);
         has_action_ = false;
+        cached_sim_limits_.reset();
+        applied_sim_limits_.reset();
         cached_action_.clear();
         cached_kp_ = config_.kp;
         cached_kd_ = config_.kd;
@@ -231,6 +234,24 @@ public:
         }
     }
 
+    std::optional<std::array<double, 2>> SimulationActionLimits() const override {
+        if (!sensor_ || sensor_->environment != robot_base::RuntimeEnvironment::SIMULATION)
+            return std::nullopt;
+        return applied_sim_limits_;
+    }
+
+    bool CheckAttitude() {
+        const auto limits = SimulationActionLimits().value_or(
+            std::array<double, 2>{config_.max_roll, config_.max_pitch});
+        if (std::abs(sensor_->rpy[0]) <= limits[0] && std::abs(sensor_->rpy[1]) <= limits[1]) return true;
+        std::cerr << "[StateRL] IMU 倾角超限! roll=" << sensor_->rpy[0]
+            << ", pitch=" << sensor_->rpy[1] << std::endl;
+        std::ostringstream detail;
+        detail << "RL attitude limit exceeded: roll=" << sensor_->rpy[0] << ", pitch=" << sensor_->rpy[1];
+        ReportFault(robot_base::FaultCode::LIMIT_EXCEEDED, detail.str());
+        return false;
+    }
+
     void Run(float control_dt, float rl_dt) override {
         if (!sensor_ || !output_ || !command_)
             return;
@@ -242,17 +263,7 @@ public:
             return;
         }
 
-        // 安全检查：IMU 倾角
-        if (std::abs(sensor_->rpy[0]) > config_.max_roll ||
-            std::abs(sensor_->rpy[1]) > config_.max_pitch) {
-            std::cerr << "[StateRL] IMU 倾角超限! roll=" << sensor_->rpy[0]
-                    << ", pitch=" << sensor_->rpy[1] << std::endl;
-            std::ostringstream detail;
-            detail << "RL attitude limit exceeded: roll=" << sensor_->rpy[0]
-                << ", pitch=" << sensor_->rpy[1];
-            ReportFault(robot_base::FaultCode::LIMIT_EXCEEDED, detail.str());
-            return;
-        }
+        if (!CheckAttitude()) return;
 
         // 基于控制循环时间的推理触发机制
         if (command_->key == robot_base::kCommandStartReference) {
@@ -358,6 +369,11 @@ public:
                     target_pos, rl_dt,
                     action_sequence_ - applied_action_sequence_);
                 if (!ClampTargetPosition(target_pos)) return;
+                // Recheck before applying the first normal target after a simulation-only goal.
+                if (applied_sim_limits_ != cached_sim_limits_) {
+                    applied_sim_limits_ = cached_sim_limits_;
+                    if (!CheckAttitude()) return;
+                }
                 if (clamp_stats_.joints > 0) RecordClampedTargets(now);
                 output_->target_pos = target_pos;
                 output_->kp = cached_kp_;
@@ -678,6 +694,7 @@ private:
                 snapshot.joint_pos = joint_pos;
                 snapshot.joint_vel = joint_vel;
                 policy_adapter_->PrepareInputs(snapshot, elapsed, executor);
+                policy_adapter_->FilterObservationVelocity(device_time, rl_dt, joint_vel);
             }
             auto stage_finish = RLRuntimeClock::now();
             diagnostics.prepare_inputs_ms = DurationMilliseconds(stage_finish, stage_start);
@@ -790,6 +807,8 @@ private:
         {
             std::lock_guard<std::mutex> lock(mutex_action_);
             cached_action_ = action;
+            cached_sim_limits_ = policy_adapter_ && environment == robot_base::RuntimeEnvironment::SIMULATION
+                ? policy_adapter_->SimulationActionLimits() : std::nullopt;
             cached_kp_ = joint_kp;
             cached_kd_ = joint_kd;
             has_action_ = true;
@@ -865,6 +884,8 @@ private:
     // 动作缓存（推理线程写，主线程读）
     std::mutex mutex_action_;
     std::vector<double> cached_action_;
+    std::optional<std::array<double, 2>> cached_sim_limits_;  // guarded by mutex_action_
+    std::optional<std::array<double, 2>> applied_sim_limits_;  // control thread only
     std::vector<double> cached_kp_;
     std::vector<double> cached_kd_;
     std::atomic<int64_t> last_action_published_ns_{0};

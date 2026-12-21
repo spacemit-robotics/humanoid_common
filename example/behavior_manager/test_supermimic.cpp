@@ -877,6 +877,61 @@ private:
     robot_base::RobotData robot_;
 };
 
+// A level gait must not generate a vertical impulse when the driver has no base position.
+void TestGaitHeight(const Fixture &fixture) {
+    using behavior_manager::motion_planner::FindPlannerType;
+    using behavior_manager::motion_planner::PlannerContext;
+    using behavior_manager::motion_planner::RealtimePlanner;
+    PlannerContext ctx;
+    ctx.num_dof = 28;
+    ctx.yaml_path = fixture.yaml;
+    ctx.config_base = "gait";
+    ctx.robot_dir = std::filesystem::path(fixture.yaml).parent_path().string();
+    std::vector<float> rows(80 * 38, 0.F);
+    for (int f = 0; f < 80; ++f) {
+        rows[f * 38] = .4F;
+        rows[f * 38 + 5] = .8F;
+        rows[f * 38 + 6] = 1.F;
+    }
+    cnpy::npz_save(ctx.robot_dir + "/gait.npz", "walk", rows.data(), {80, 38}, "w");
+    const auto create = [&](float height) {
+        std::ofstream(ctx.yaml_path) << "gait: {gait_library: gait.npz, stand_height: " << height << "}\n";
+        const auto *type = FindPlannerType("code_driven_action_planner");
+        Require(type != nullptr, "missing gait planner");
+        return type->factory(ctx);
+    };
+    auto robot = robot_base::RobotData::Create(ctx.num_dof);
+    const auto invalid = create(0.F);
+    Reject([&] { dynamic_cast<RealtimePlanner &>(*invalid).Start(robot, 0); }, "missing base and stand height");
+    const auto gait = create(.8F);
+    auto &planner = dynamic_cast<RealtimePlanner &>(*gait);
+    const std::string argument;
+    planner.Start(robot, 0);
+    for (int step = 0; step < 5; ++step) {
+        planner.Update({robot, {step % 2 ? .4F : 0.F, 0.F, 0.F}, step * 1.5, {}, argument});
+        const auto &root = planner.Output()->trajectory.root_pos;
+        for (size_t j = 2; j < root.size(); j += 3) Near(root[j], .8, "gait start/stop height");
+    }
+    planner.Stop();
+    robot.base_pos[2] = .76;
+    planner.Start(robot, 0);
+    planner.Update({robot, {}, 0, {}, argument});
+    Near(planner.Output()->trajectory.root_pos[2], .76, "measured height takes priority");
+    planner.Stop();
+
+    // A policy-supplied standby pose and the height fallback are independent.
+    ctx.standby_joint_pos.assign(ctx.num_dof, 0.F);
+    ctx.standby_joint_pos[0] = .25F;
+    const auto with_pose = create(.8F);
+    auto &standing = dynamic_cast<RealtimePlanner &>(*with_pose);
+    robot.base_pos[2] = 0;
+    standing.Start(robot, 0);
+    standing.Update({robot, {}, 0, {}, argument});
+    Near(standing.Output()->trajectory.joint_pos[0], .25, "configured standby pose");
+    Near(standing.Output()->trajectory.root_pos[2], .8, "standby pose with missing base height");
+    standing.Stop();
+}
+
 // Planners registered for a SuperMimic policy: trajectories, catalog actions selected by a
 // decision planner and generated motions all replace the goal without touching the
 // interaction status, and return to the standby reference.
@@ -1076,6 +1131,7 @@ int main() {
         TestReferencePlayback(fixture);
         TestCatalog(fixture);
         TestPlanners(fixture);
+        TestGaitHeight(fixture);
         std::cout << "SuperMimic history, reference playback, catalog, planner and static goal tests passed\n";
         return 0;
     } catch (const std::exception &error) {

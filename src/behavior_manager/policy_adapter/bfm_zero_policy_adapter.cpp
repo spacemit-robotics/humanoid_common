@@ -15,6 +15,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -38,6 +39,10 @@ public:
             !positive(cfg_.handoff_max_tilt) || cfg_.handoff_max_tilt >= std::acos(-1.0) / 2 ||
             !positive(cfg_.handoff_max_gyro) || !positive(cfg_.handoff_settle_s))
             throw std::runtime_error("Invalid BFM observation, action or handoff configuration");
+        if (cfg_.velocity_smoothing_joint &&
+            std::find(policy.action_joint_index.begin(), policy.action_joint_index.end(),
+                *cfg_.velocity_smoothing_joint) == policy.action_joint_index.end())
+            throw std::invalid_argument("BFM velocity smoothing joint is absent from the policy");
         for (const auto &entry : cfg.reference_motion_catalog.actions) {
             std::ifstream file(entry.file, std::ios::binary | std::ios::ate);
             const std::streamoff bytes = file.tellg();
@@ -89,10 +94,12 @@ public:
 
     const char *Type() const override { return "bfm_zero"; }
     void Reset(const robot_base::RobotData &) override {
+        velocity_samples_ = 0;
         heading_locked_ = false;
         steering_.store(0);
         std::fill(previous_.begin(), previous_.end(), 0.f);
         status_ = {};
+        recovering_until_ = 0;
         Select(standby_);
         if (planner_) {
             planner_->Reset();
@@ -113,22 +120,40 @@ public:
     const robot_base::PlannerStatus *PlannerStatus() const override {
         return planner_ ? &planner_->Status() : nullptr;
     }
+    std::optional<std::array<double, 2>> SimulationActionLimits() const override {
+        return simulation_goal_ || recovering_until_ > 0 ? cfg_.sim_only_action_limits : std::nullopt;
+    }
     void OnInferenceStopped() override {
         if (planner_) planner_->Suspend();
+    }
+    void FilterObservationVelocity(double time_s, double period_s, std::vector<double> &velocity) override {
+        if (!cfg_.velocity_smoothing_joint) return;
+        double &value = velocity.at(*cfg_.velocity_smoothing_joint);
+        const double raw = value;
+        if (!std::isfinite(raw) || !std::isfinite(time_s))
+            throw std::invalid_argument("Non-finite BFM velocity sample or timestamp");
+        // Start a new window on restart or a missed tick. Keep raw samples, not filtered outputs.
+        if (time_s <= velocity_time_ || time_s - velocity_time_ > 1.5 * period_s)
+            velocity_samples_ = 0;
+        if (velocity_samples_ == 2)
+            value = 0.25 * raw + 0.5 * last_velocity_ + 0.25 * older_velocity_;
+        else if (velocity_samples_ == 1)
+            value = 0.5 * (raw + last_velocity_);
+        older_velocity_ = last_velocity_;
+        last_velocity_ = raw;
+        velocity_time_ = time_s;
+        velocity_samples_ = std::min(2, velocity_samples_ + 1);
     }
     void PrepareInputs(const robot_base::RobotData &r, double elapsed, rl_policy::PolicyExecutor &policy) override {
         if (!std::isfinite(elapsed) || elapsed < 0) throw std::invalid_argument("Invalid BFM time");
         if (duration_ > 0) {
             status_.progress = std::clamp((elapsed - started_) / duration_, 0., 1.);
-            if (elapsed - started_ >= duration_) {
-                Select(standby_);
-                status_.phase = Status::Phase::FINISHED;
-            }
+            if (elapsed - started_ >= duration_) FinishGoal(elapsed);
         }
         if (planner_) {
             steering_.store(Steering(r, elapsed), std::memory_order_relaxed);
             planner_->Step(r, command_, elapsed,
-                switching_ || active_ != standby_ || (fading_ && !planner_->Following()));
+                switching_ || active_ != standby_ || recovering_until_ > 0 || (fading_ && !planner_->Following()));
         }
         const auto &data = clips_.at(active_);
         const float *latent = data.data() + cursor_;
@@ -141,12 +166,17 @@ public:
         if (!stable) stable_since_ = -1;
         else if (stable_since_ < 0) stable_since_ = elapsed;
         ready_ = stable && elapsed - stable_since_ >= cfg_.handoff_settle_s;
+        if (recovering_until_ > 0 && (ready_ || elapsed >= recovering_until_)) {
+            recovering_until_ = 0;
+            status_.phase = Status::Phase::FINISHED;
+        }
+        simulation_goal_ = r.environment == robot_base::RuntimeEnvironment::SIMULATION &&
+            !Busy() && cfg_.sim_only_actions.count(active_) != 0;
         if (data.size() > static_cast<size_t>(width_)) {
             cursor_ += width_;
             status_.progress = static_cast<float>(cursor_) / data.size();
             if (cursor_ == data.size()) {
-                Select(standby_);
-                status_.phase = Status::Phase::FINISHED;
+                FinishGoal(elapsed);
             }
         }
     }
@@ -160,6 +190,10 @@ public:
     void HandleInteractionRequest(const Request &request, double elapsed) override {
         if (request.operation == Request::Operation::NONE || request.sequence <= status_.sequence) return;
         status_.sequence = request.sequence;
+        if (recovering_until_ > 0) {
+            status_.request_accepted = request.operation == Request::Operation::CANCEL;
+            return;  // Preserve the original recovery deadline on repeated cancels.
+        }
         const auto &name = request.operation == Request::Operation::CANCEL ? standby_ : request.action;
         status_.request_accepted = !Busy() && clips_.count(name) != 0;
         status_.action = request.operation == Request::Operation::CANCEL ? active_ : request.action;
@@ -167,23 +201,19 @@ public:
             status_.phase = Status::Phase::REJECTED;
             return;
         }
+        if (request.operation == Request::Operation::CANCEL) {
+            FinishGoal(elapsed);
+            return;
+        }
         Select(name);
         started_ = elapsed;
         status_.progress = 0;
-        status_.phase = duration_ == 0 && clips_.at(name).size() == static_cast<size_t>(width_) ?
-            Status::Phase::HOLDING : Status::Phase::PLAYING;
-        if (request.operation == Request::Operation::CANCEL) {
-            status_.phase = Status::Phase::FINISHED;
-            status_.progress = 1;
-        }
+        status_.phase = HoldingGoal() ? Status::Phase::HOLDING : Status::Phase::PLAYING;
     }
-    void PreparePolicySwitch(bool requested, double) override {
+    void PreparePolicySwitch(bool requested, double elapsed) override {
         switching_ = requested;
         if (requested && planner_) planner_->RequestRelease();
-        if (requested && active_ != standby_) {
-            Select(standby_);
-            status_.phase = Status::Phase::FINISHED;
-        }
+        if (requested && active_ != standby_) FinishGoal(elapsed);
     }
     bool ReadyForPolicySwitch() const override { return !Busy() && ready_; }
     Status GetInteractionStatus() const override { return status_; }
@@ -284,7 +314,21 @@ private:
         return current_.data();
     }
 
+    bool HoldingGoal() const {
+        return duration_ == 0 && clips_.at(active_).size() == static_cast<size_t>(width_);
+    }
+
+    void FinishGoal(double elapsed) {
+        // A held ground pose can still be far outside the standing envelope on cancel.
+        if (simulation_goal_ && HoldingGoal())
+            recovering_until_ = elapsed + cfg_.recovery_timeout_s;
+        Select(standby_);
+        status_.phase = recovering_until_ > 0 ? Status::Phase::BLEND_OUT : Status::Phase::FINISHED;
+        status_.progress = 1;
+    }
+
     void Select(const std::string &name) {
+        simulation_goal_ = false;
         active_ = name;
         const auto duration = durations_.find(name);
         duration_ = duration == durations_.end() ? 0.0 : duration->second;
@@ -296,9 +340,13 @@ private:
     std::string standby_, active_;
     int width_;
     std::vector<float> previous_;
+    int velocity_samples_ = 0;
+    double velocity_time_ = 0, last_velocity_ = 0, older_velocity_ = 0;
     std::map<std::string, std::vector<float>> clips_;
     std::map<std::string, double> durations_;
     double started_ = 0, duration_ = 0;
+    bool simulation_goal_ = false;
+    double recovering_until_ = 0;
     size_t cursor_ = 0;
     bool ready_ = false;
     double stable_since_ = -1;

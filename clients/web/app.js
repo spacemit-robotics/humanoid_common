@@ -396,7 +396,8 @@ function render() {
         !waitingForPosture ? "下一步 · 坐姿复位" :
         status.environment === "sim" ? "等待常规运控就绪、双腿屈曲并停稳 · 已滑落请按 Backspace" :
         "请扶稳上身，等待常规运控就绪、双腿屈曲并停稳",
-      HOME:sittingReady ? "坐姿保持" : "坐姿调整 " + progress + "%",
+      HOME:!sittingReady ? "坐姿调整 " + progress + "%" :
+        status.seat_ready ? "坐姿保持" : "坐姿保持 · 等待常规运控就绪",
       ZERO:status.zero_ready ? "站稳 · 坐下前请确认凳子位置" : "起身 " + progress + "%",
       RL:status.policy !== "stand" ? "回座前请切换常规运控（LocoMode）" :
         stopped ? "已停稳 · 坐下前请确认凳子位置" : "请松开摇杆，等待站稳"
@@ -420,7 +421,8 @@ function render() {
     else if (target === "HOME" && waitingForPosture) b.disabled = true;
     else if (target === "HOME" && returning)
       b.disabled = !owns || busy || fault?.latched || (status.state === "ZERO" ? !status.zero_ready || !status.seat_ready : !stopped);
-    else if (target === "ZERO" && seated) b.disabled = !owns || busy || fault?.latched || !sittingReady || status.policy !== "stand";
+    else if (target === "ZERO" && seated)
+      b.disabled = !owns || busy || fault?.latched || !sittingReady || !status.seat_ready || status.policy !== "stand";
     else b.disabled = !owns || busy || fault?.latched || before[target] !== status.state ||
       (['RL','TRAJECTORY'].includes(target) && !status.zero_ready);
   });

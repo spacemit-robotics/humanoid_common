@@ -279,6 +279,7 @@ public:
     robot_base::EnvironmentSet seat_environments{false, false};
     std::unique_ptr<State> alternate_home, alternate_zero;
     bool seated_startup = false;
+    bool return_from_suspended = false;
     double seat_still_s = 0;
 
     // Swap prebuilt, inactive states only. No profile I/O or policy rebuild in Step().
@@ -1430,9 +1431,8 @@ void BehaviorManagerClass::Step(float control_dt, float rl_dt) {
             impl_->MergedInteractionStatus().phase == robot_base::InteractionStatus::Phase::IDLE &&
             impl_->seat->Standing(impl_->sensor) && SeatPosture::Still(impl_->sensor);
         impl_->seat_still_s = still ? impl_->seat_still_s + control_dt : 0;
-        if (impl_->seated_startup && current == StateName::DAMP && key == 4 && !SeatReady()) key = 0;
-        if (impl_->seated_startup && current == StateName::HOME && key == 2 &&
-            (!impl_->RequestedPolicyReady() || impl_->active_policy != "stand")) key = 0;
+        if (impl_->seated_startup && ((current == StateName::DAMP && key == 4) ||
+                (current == StateName::HOME && key == 2)) && !SeatReady()) key = 0;
         if (key == robot_base::kCommandSitDown && current == StateName::RL) {
             const bool ready = SeatReady();
             key = 0;
@@ -1441,7 +1441,8 @@ void BehaviorManagerClass::Step(float control_dt, float rl_dt) {
                 impl_->SelectStartup(true);
                 impl_->fsm.ForceSwitch(StateName::HOME, "operator requested seat return");
                 current = impl_->fsm.CurrentState();
-                if (current != StateName::HOME) impl_->SelectStartup(was_seated);
+                if (current == StateName::HOME) impl_->return_from_suspended = !was_seated;
+                else impl_->SelectStartup(was_seated);
             }
         }
     } else {
@@ -1501,6 +1502,16 @@ void BehaviorManagerClass::Step(float control_dt, float rl_dt) {
 
     // 前置策略链调度：仅在 RL 状态累计时长，到期后设置 pending_policy = final_target
     StateName cur = impl_->fsm.CurrentState();
+    // Borrow seated HOME/ZERO until the return reaches a stable hold. Only
+    // swap back after HOME has exited, never while it owns the control output.
+    if (impl_->return_from_suspended) {
+        if (cur == StateName::POWER_OFF || cur == StateName::DAMP || cur == StateName::SAFETY) {
+            impl_->SelectStartup(false);
+            impl_->return_from_suspended = false;
+        } else if (cur == StateName::HOME && impl_->fsm.CurrentInteractionStatus().progress >= 1) {
+            impl_->return_from_suspended = false;
+        }
+    }
     if (cur == StateName::RL && !impl_->action_owner.empty() &&
         impl_->active_policy == impl_->action_target && !impl_->action_returning) {
         impl_->policy_action_status.progress = impl_->fsm.CurrentInteractionStatus().progress;
@@ -1738,9 +1749,9 @@ bool BehaviorManagerClass::SeatReady() const {
     }
     if (!impl_->seated_startup) return false;
     if (mode == StateName::ZERO) return impl_->fsm.ReadyForRl();
-    return mode == StateName::DAMP && impl_->active_policy == "stand" && impl_->RequestedPolicyReady() &&
-        impl_->seat->Seated(impl_->sensor) &&
-        SeatPosture::Still(impl_->sensor);
+    if (impl_->active_policy != "stand" || !impl_->RequestedPolicyReady()) return false;
+    if (mode == StateName::HOME) return impl_->fsm.CurrentInteractionStatus().progress >= 1;
+    return mode == StateName::DAMP && impl_->seat->Seated(impl_->sensor) && SeatPosture::Still(impl_->sensor);
 }
 
 robot_base::PlannerStatus BehaviorManagerClass::CurrentPlannerStatus() const {

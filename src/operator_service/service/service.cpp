@@ -1125,7 +1125,7 @@ Json Service::Handle(uint64_t session, const Json &request) {
                 key = robot_base::kCommandSitDown;
             }
             if (target == "ZERO" && mode == M::HOME &&
-                (!status_.seated_startup || (SeatEnabled() && status_.active_policy == "stand" &&
+                (!status_.seated_startup || (SeatEnabled() && status_.seat_ready && status_.active_policy == "stand" &&
                     status_.interaction.progress >= 1))) key = 2;
             const auto active_mode = config_.trajectory_enabled ? "TRAJECTORY" : "RL";
             if (target == active_mode && mode == M::ZERO && status_.zero_ready) key = 3;

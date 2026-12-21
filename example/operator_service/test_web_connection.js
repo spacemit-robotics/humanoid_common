@@ -64,7 +64,9 @@ function harness() {
             if (selector === '[data-state]') {
                 const home = element('[data-state="HOME"]');
                 home.dataset.state = "HOME";
-                return [home];
+                const zero = element('[data-state="ZERO"]');
+                zero.dataset.state = "ZERO";
+                return [home, zero];
             }
             if (selector === '[data-motion]') return [...'wsadjl'].map(key => {
                 const button = element('direction-' + key); button.dataset.motion = key; return button;
@@ -161,6 +163,15 @@ async function main() {
         assert.equal(recovery.op, "state");
         assert.equal(recovery.args.state, "HOME");
         assert.equal(recovery.args.sit_down, undefined);
+        const zero = h.element('[data-state="ZERO"]');
+        const holding = {...seat, state: "HOME", interaction: {progress: 1}};
+        h.status({...holding, seat_ready: false});
+        assert.equal(zero.disabled, true);
+        assert.match(h.element("fsm-note").textContent, /等待常规运控/);
+        h.status({...holding, seat_ready: true});
+        assert.equal(zero.disabled, false);
+        zero.onclick();
+        assert.equal(h.sockets.at(-1).sent.at(-1).args.state, "ZERO");
         const stand = {...seat, state: "RL", policy: "stand"};
         h.status({...stand, interaction: {phase: "IDLE", progress: 0}});
         assert.equal(home.disabled, true);

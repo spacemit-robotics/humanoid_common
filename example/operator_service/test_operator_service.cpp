@@ -565,7 +565,12 @@ void TestStartupModes() {
         service.UpdateStatus(status, {});
         assert(!call("state", {{"state", "ZERO"}}).at("ok"));
         status.interaction.progress = 1;
+        status.seat_ready = false;
         service.UpdateStatus(status, {});
+        assert(!call("state", {{"state", "ZERO"}}).at("ok"));
+        status.seat_ready = true;
+        service.UpdateStatus(status, {});
+        assert(service.Command().key == 0);
         assert(call("state", {{"state", "ZERO"}}).at("ok"));
         status.mode = Mode::ZERO;
         status.zero_ready = true;

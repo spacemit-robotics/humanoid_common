@@ -212,14 +212,20 @@ public:
             yaml_file.Read<std::string>("simulation.mujoco.scene_xml").value_or("scene.xml") : scene_override;
         const std::string scene_path = robot_dir + "/resources/xml/" + scene;
         runtime_logging::RecordArtifact("simulation_model", "scene", scene_path);
-        const auto default_joint_pos =
-            yaml_file.Read<std::vector<double>>("robot_base.default_joint_pos").value();
+        seat_ = yaml_file.Contains("simulation.mujoco.seat_profile");
+        if (seat_ && !scene_override.empty() &&
+            scene != yaml_file.Read<std::string>("simulation.mujoco.scene_xml").value())
+            throw std::runtime_error("seat startup requires its configured scene");
+        const auto default_joint_pos = yaml_file.Read<std::vector<double>>(
+            seat_ ? "simulation.mujoco.initial_joints" : "robot_base.default_joint_pos").value();
+        if (default_joint_pos.size() != static_cast<std::size_t>(num_dof))
+            throw std::runtime_error("invalid MuJoCo initial joint count");
         const auto kp =
             yaml_file.Read<std::vector<double>>("robot_base.kp").value_or(std::vector<double>{});
         const auto kd =
             yaml_file.Read<std::vector<double>>("robot_base.kd").value_or(std::vector<double>{});
         simulator_ = std::make_unique<mujoco_sim::Simulator>(yaml_path, robot_name, num_dof,
-            scene_path, default_joint_pos, kp, kd, true);
+            scene_path, default_joint_pos, kp, kd, !seat_);
         // The local simulation launcher owns the other runtimes and starts a fresh session.
         if (const char *request = std::getenv("HUMANOID_SIM_RESTART_FILE"); request && *request) {
             simulator_->SetRestartCallback([path = std::string(request)](const std::string &scene) {
@@ -310,7 +316,7 @@ public:
                         simulator_->SetAssistEnabled(false);
                     else if (command->mode == robot_base::ControlMode::POWER_OFF ||
                         command->mode == robot_base::ControlMode::DAMP)
-                        simulator_->SetAssistEnabled(true);
+                        simulator_->SetAssistEnabled(!seat_);
                     last_mode = command->mode;
                 }
 
@@ -334,6 +340,7 @@ private:
     std::unique_ptr<SceneInputs> inputs_;
 #endif
     // Destroy the simulator and its render callbacks before their publishers.
+    bool seat_ = false;
     std::unique_ptr<mujoco_sim::Simulator> simulator_;
 };
 

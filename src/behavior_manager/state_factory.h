@@ -28,6 +28,16 @@ namespace behavior_manager {
 
 using RLRuntimeClock = std::chrono::steady_clock;
 
+struct SeatAlignment {
+    using Window = std::array<double, 6>;
+    Window seated, standing, return_from_rl;
+    static bool Matches(const robot_base::RobotData &s, const Window &window);
+};
+
+SeatAlignment LoadSeatAlignment(const std::string &profile);
+std::unique_ptr<State> CreateSeatState(const std::string &profile, const SeatAlignment &alignment, bool rise,
+    const std::vector<double> &lower, const std::vector<double> &upper);
+
 struct ZeroTransitionConfig {
     StateName next_state = StateName::RL;
     double move_duration = 3.0;

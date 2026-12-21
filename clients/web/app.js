@@ -360,12 +360,38 @@ function render() {
   $("fault-detail").textContent = fault?.detail || "";
   $("ack").disabled = !owns || status?.state !== "POWER_OFF" || fault?.active;
   $("ack").hidden = !managing;
+  const seat = catalog?.seat_sim && status?.environment === "sim";
+  const returning = seat && ["ZERO", "RL"].includes(status.state);
+  const seated = seat && status.state === "HOME";
+  const aligned = returning && status.policy === "stand" && status.interaction.phase === "IDLE" &&
+    status.interaction.progress >= 1;
+  const sittingReady = seated && status.interaction.progress >= 1;
+  document.querySelector('[data-state="HOME"] strong').textContent =
+    returning ? "坐回凳子" : seat ? "坐姿复位" : "复位";
+  document.querySelector('[data-state="ZERO"] strong').textContent = seat ? "起身" : "准备";
+  if (seat) {
+    const progress = Math.round(status.interaction.progress * 100);
+    const detail = {
+      POWER_OFF:"启动凳 · 等待阻尼", DAMP:"下一步 · 坐姿复位",
+      HOME:sittingReady ? "坐稳待命" : "坐姿调整 " + progress + "%",
+      ZERO:status.zero_ready ? "站稳 · 可坐回或进入运控" : "起身 " + progress + "%",
+      RL:status.policy !== "stand" ? "回座前请切换常规运控（LocoMode）" :
+        aligned ? "已对位 · 可坐回凳子" : "请在凳前对正并停稳"
+    };
+    $("fsm-note").textContent = detail[status.state] || "";
+    $("state-label").textContent = seated ? (sittingReady ? "坐姿保持" : "调整坐姿") :
+      status.state === "ZERO" ? (status.zero_ready ? "站立保持" : "正在起身") : stateLabels[status.state];
+    if (seated) $("ready").textContent = sittingReady ? "已坐稳" : "调整中";
+  }
   const before = {HOME:"DAMP",ZERO:"HOME",RL:"ZERO",TRAJECTORY:"ZERO"};
   document.querySelectorAll("[data-state]").forEach(b => {
     const target = b.dataset.state;
     b.classList.toggle("active", status?.state === target);
     if (target === 'POWER_OFF') b.disabled = !owns;
     else if (target === 'DAMP') b.disabled = !owns || status.state === 'DAMP' || status.state === 'SAFETY';
+    else if (target === "HOME" && returning)
+      b.disabled = !owns || busy || fault?.latched || (status.state === "ZERO" ? !status.zero_ready : !aligned);
+    else if (target === "ZERO" && seated) b.disabled = !owns || busy || fault?.latched || !sittingReady;
     else b.disabled = !owns || busy || fault?.latched || before[target] !== status.state ||
       (['RL','TRAJECTORY'].includes(target) && !status.zero_ready);
   });

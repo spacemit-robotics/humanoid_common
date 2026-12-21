@@ -473,6 +473,62 @@ void TestTrajectory() {
     std::filesystem::remove_all(root);
 }
 // The catalog and the request checks follow the environment reported by the driver.
+void TestSeatSimulation() {
+    using namespace operator_service;  // NOLINT(build/namespaces)
+    using Mode = robot_base::ControlMode;
+    using Environment = robot_base::RuntimeEnvironment;
+    for (bool seat : {false, true}) {
+        Config config;
+        config.token = "seat-test";
+        config.seat_sim = seat;
+        Service service(config);
+        robot_base::ControlStatus status;
+        status.mode = Mode::ZERO;
+        status.zero_ready = true;
+        status.active_policy = "stand";
+        status.hmi_connected = true;
+        status.environment = Environment::REAL;
+        service.UpdateStatus(status, {});
+        service.UpdateStatus(status, {});
+        const auto session = service.Open();
+        uint64_t id = 0;
+        const auto call = [&](const std::string &op, const Json &args = Json::object()) {
+            return service.Handle(session, {{"v", 1}, {"id", ++id}, {"op", op}, {"args", args}});
+        };
+        assert(call("hello", {{"token", config.token}}).at("ok"));
+        assert(call("acquire").at("ok"));
+        const Json home = {{"state", "HOME"}};
+        assert(!service.Catalog().at("seat_sim") && !call("state", home).at("ok"));
+        status.environment = Environment::SIMULATION;
+        status.zero_ready = false;
+        service.UpdateStatus(status, {});
+        assert(service.Catalog().at("seat_sim") == seat && !call("state", home).at("ok"));
+        status.mode = Mode::RL;
+        service.UpdateStatus(status, {});
+        assert(!call("state", home).at("ok"));
+        status.interaction.progress = 1;
+        status.active_policy = "other";
+        service.UpdateStatus(status, {});
+        assert(!call("state", home).at("ok"));
+        status.active_policy = "stand";
+        service.UpdateStatus(status, {});
+        assert(call("state", home).at("ok") == seat);
+        if (!seat) continue;
+        assert(service.Command().key == 4);
+        status.mode = Mode::HOME;
+        status.interaction.progress = 0.9f;
+        service.UpdateStatus(status, {});
+        assert(!call("state", {{"state", "ZERO"}}).at("ok"));
+        status.interaction.progress = 1;
+        service.UpdateStatus(status, {});
+        assert(call("state", {{"state", "ZERO"}}).at("ok"));
+        status.mode = Mode::ZERO;
+        status.zero_ready = true;
+        service.UpdateStatus(status, {});
+        assert(call("state", home).at("ok"));
+    }
+}
+
 void TestEnvironment() {
     using namespace operator_service;  // NOLINT(build/namespaces)
     using Environment = robot_base::RuntimeEnvironment;
@@ -859,6 +915,7 @@ int main(int argc, char **argv) {
     TestAdministrator();
     TestTrajectory();
     TestEnvironment();
+    TestSeatSimulation();
     TestPlanner();
     using operator_service::Config;
     using operator_service::DecodeStatus;

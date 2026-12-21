@@ -53,6 +53,7 @@ struct Config {
     Velocity velocity_step{0.1, 0.1, 0.1};
     TeleopConfig teleop;
     std::vector<Policy> policies;
+    bool seat_sim = false;
     bool trajectory_enabled = false;
     std::vector<Action> actions;
     // enabled_in of policies and of their actions, keyed by policy name; the

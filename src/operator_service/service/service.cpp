@@ -312,6 +312,7 @@ Config LoadConfig(const std::string &path) {
         !std::isfinite(c.status_timeout) || c.status_timeout < 0.1 || !std::isfinite(c.request_timeout) ||
         c.request_timeout < 0.5 || c.lease_ms < 300 || c.lease_ms > 5000)
         throw std::runtime_error("invalid operator timing");
+    c.seat_sim = yaml.Contains("simulation.mujoco.seat_profile");
     c.trajectory_enabled = yaml.Read<bool>("behavior_manager.trajectory.enabled").value_or(false);
     if (c.trajectory_enabled) {
         const auto file = yaml.Read<std::string>("behavior_manager.trajectory.catalog_file");
@@ -871,6 +872,7 @@ Json Service::Catalog() const {
         {"full_audio", config_.full_audio && !config_.trajectory_enabled},
         {"booth", {{"title", config_.booth_title}, {"steps", steps}}}, {"actions", actions}, {"teleop", teleop}, {"voice_chat_port", config_.voice_chat_port},
         {"admin_required", !config_.admin_password_hash.empty()},
+        {"seat_sim", config_.seat_sim && status_.environment == robot_base::RuntimeEnvironment::SIMULATION},
         {"preview_paths", config_.preview_paths},
         {"preview_policy", legacy_preview},
         {"environment", robot_base::RuntimeEnvironmentName(status_.environment)}};
@@ -1069,7 +1071,17 @@ Json Service::Handle(uint64_t session, const Json &request) {
             if (target == "POWER_OFF") key = -1;
             if (target == "DAMP" && mode != M::SAFETY) key = 1;
             if (target == "HOME" && mode == M::DAMP) key = 4;
-            if (target == "ZERO" && mode == M::HOME) key = 2;
+            if (target == "HOME" && config_.seat_sim &&
+                status_.environment == robot_base::RuntimeEnvironment::SIMULATION &&
+                ((mode == M::ZERO && status_.zero_ready) ||
+                (mode == M::RL && status_.active_policy == "stand" &&
+                    status_.interaction.phase == robot_base::InteractionStatus::Phase::IDLE &&
+                    status_.interaction.progress >= 1))) {
+                ClearVelocity(true);
+                key = 4;
+            }
+            if (target == "ZERO" && mode == M::HOME &&
+                (!config_.seat_sim || status_.interaction.progress >= 1)) key = 2;
             const auto active_mode = config_.trajectory_enabled ? "TRAJECTORY" : "RL";
             if (target == active_mode && mode == M::ZERO && status_.zero_ready) key = 3;
             if (priority) ClearInput("priority state requested", true);
@@ -1185,7 +1197,8 @@ Json Service::Handle(uint64_t session, const Json &request) {
         }
         result_ = {result_.sequence + 1, op, op == "reference_start" ? "sent" : "accepted", "request sent to control"};
         command_sent_ = false;
-        request_until_ = Now() + config_.request_timeout;
+        const bool seat_return = config_.seat_sim && op == "state" && target == "HOME" && status_.mode == M::RL;
+        request_until_ = Now() + (seat_return ? 0.5 : config_.request_timeout);
         runtime_logging::Log(runtime_logging::Level::kInfo,
             "operator request #" + std::to_string(result_.sequence) + " " + op + " session=" + std::to_string(session) +
                 (pending_target_.empty() ? "" : " target=" + pending_target_));

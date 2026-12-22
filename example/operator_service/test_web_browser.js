@@ -43,8 +43,10 @@ async function checkFullAudio(page, status, emit, name, width) {
         {name: "usb", label: "会议室 USB 扬声器", serial: "2"}
     ];
     let speechFailed = false;
+    const volumeWrites = [];
     await page.route("**/voice/api/full-audio?*", route => {
         const {kind, payload} = route.request().postDataJSON();
+        if (payload.action === "set_volume") volumeWrites.push(payload);
         if (kind === "tts") {
             if (speechFailed) return route.fulfill({json: {played: true, voice: "test"}});
             speechFailed = true;
@@ -58,6 +60,8 @@ async function checkFullAudio(page, status, emit, name, width) {
     await panel.waitFor({state: "visible"});
     await page.locator("#audio-refresh").click();
     await page.waitForFunction(() => document.getElementById("audio-device").options.length === 2);
+    const apply = page.locator("#audio-set");
+    assert(await apply.isDisabled(), "unchanged volume needs no write");
     for (const size of [width, 320, 1200]) {
         await page.setViewportSize({width: size, height: 844});
         if (output) {
@@ -78,24 +82,33 @@ async function checkFullAudio(page, status, emit, name, width) {
     assert(!await panel.isVisible(), "a FULL owner must not see hardware audio in simulation");
     status.environment = "real"; emit();
     await panel.waitFor({state: "visible"});
-    assert(await page.locator("#audio-set").isDisabled(), "discard stale device state on return");
+    assert(await apply.isDisabled(), "discard stale device state on return");
     assert.equal(await panel.locator("output").textContent(), "—");
     await page.locator("#audio-refresh").click();
     await page.locator("#audio-device").selectOption({label: "会议室 USB 扬声器"});
-    assert(await page.locator("#audio-set").isDisabled(), "switch before changing another output");
+    assert(await apply.isDisabled(), "switch before changing another output");
+    assert.equal(await page.locator("#audio-volume").inputValue(), "0", "no stale level for a different output");
     await page.locator("#audio-select").click();
     const slider = page.getByRole("slider", {name: "音量"});
     await page.waitForFunction(() => !document.getElementById("audio-volume").disabled);
     assert.equal(await panel.locator("output").textContent(), "105%", "show the actual output above the write limit");
-    assert(await page.locator("#audio-set").isDisabled(), "unchanged volume needs no write");
+    assert.equal(await slider.inputValue(), "100");
+    assert(await apply.isEnabled(), "the limit can be applied without touching the slider");
+    await slider.press("End");
+    assert(await apply.isEnabled(), "allow 105% to 100% without moving the slider away from its maximum");
+    assert.equal(await apply.textContent(), "应用 100%");
+    assert.deepEqual(volumeWrites, [], "reading or selecting the limit must not write volume");
+    await apply.click();
+    await page.waitForFunction(() => !document.getElementById("audio-volume").disabled);
+    assert.deepEqual(volumeWrites, [{action: "set_volume", device: "usb", serial: "2", volume_percent: 100}]);
+    assert.equal(await panel.locator("output").textContent(), "100%");
+    assert(await apply.isDisabled(), "the confirmed maximum needs no further write");
     await slider.fill("63");
     assert.equal(await panel.locator("output").textContent(), "63%");
-    const sent = page.waitForRequest(req => req.url().includes("/voice/api/full-audio"));
-    await page.locator("#audio-set").click();
-    assert.deepEqual((await sent).postDataJSON().payload,
-        {action: "set_volume", device: "usb", serial: "2", volume_percent: 63});
+    await apply.click();
     await page.waitForFunction(() => !document.getElementById("audio-volume").disabled);
-    assert(await page.locator("#audio-set").isDisabled(), "volume change acknowledged");
+    assert.deepEqual(volumeWrites[1], {action: "set_volume", device: "usb", serial: "2", volume_percent: 63});
+    assert(await apply.isDisabled(), "volume change acknowledged");
     await page.locator("#audio-text").fill("欢迎");
     await page.locator("#audio-speak").click();
     await page.locator("#audio-retry").waitFor({state: "visible"});

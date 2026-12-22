@@ -32,9 +32,15 @@ using RLRuntimeClock = std::chrono::steady_clock;
 
 struct SeatPosture {
     std::array<size_t, 2> hips, knees;
+    double recovery_hip_margin = 0;
+    static bool UprightForSeat(const robot_base::RobotData &s);
     bool Seated(const robot_base::RobotData &s) const;
+    bool CanRecover(const robot_base::RobotData &s) const;
     bool Standing(const robot_base::RobotData &s) const;
     static bool Still(const robot_base::RobotData &s);
+
+private:
+    bool LegsBent(const robot_base::RobotData &s, double hip_margin) const;
 };
 
 SeatPosture LoadSeatPosture(const YAML::Node &config, const std::vector<std::string> &joint_names);

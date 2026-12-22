@@ -26,10 +26,11 @@ void TestSeatPosture() {
     auto config = YAML::Load("hip_pitch_joints: [lh, rh]\nknee_joints: [lk, rk]");
     const auto posture = behavior_manager::LoadSeatPosture(config, joints);
     for (const char *knees : {"[lh, rk]", "[lk, lh]", "[rh, rk]", "[lk, rh]", "[lk, lk]"}) {
-        config["knee_joints"] = YAML::Load(knees);
+        auto invalid = YAML::Clone(config);
+        invalid["knee_joints"] = YAML::Load(knees);
         bool rejected = false;
         try {
-            behavior_manager::LoadSeatPosture(config, joints);
+            behavior_manager::LoadSeatPosture(invalid, joints);
         } catch (const std::runtime_error &error) {
             rejected = std::string(error.what()).find("duplicate seat joint") != std::string::npos;
         }
@@ -53,6 +54,33 @@ void TestSeatPosture() {
     Require(!posture.Still(s));
     s.rpy[1] = 0.6;
     Require(!posture.Standing(s));
+
+    s.joint_pos = {-0.75, 1.76, -0.76, 1.76};
+    s.rpy[1] = -0.45;
+    Require(!posture.CanRecover(s));  // Opt-in only.
+    config["recovery_hip_margin"] = 0.1;
+    const auto supported = behavior_manager::LoadSeatPosture(config, joints);
+    Require(supported.CanRecover(s) && !supported.Seated(s));
+    for (double pitch : {-0.65, -0.02, 0.0, 0.45}) {
+        s.rpy[1] = pitch;
+        Require(!supported.CanRecover(s));
+    }
+    s.rpy[1] = -0.45;
+    s.joint_pos[0] = -0.69;
+    Require(!supported.CanRecover(s));
+    s.joint_pos[0] = -0.75;
+    s.joint_pos[3] = 1.0;
+    Require(!supported.CanRecover(s));
+    for (double margin : {-0.1, 0.11, std::numeric_limits<double>::quiet_NaN()}) {
+        config["recovery_hip_margin"] = margin;
+        bool rejected = false;
+        try {
+            behavior_manager::LoadSeatPosture(config, joints);
+        } catch (const std::runtime_error &) {
+            rejected = true;
+        }
+        Require(rejected);
+    }
 }
 
 void TestSeatTargets() {

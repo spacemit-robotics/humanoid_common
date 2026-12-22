@@ -19,13 +19,27 @@
 #include "state_factory.h"
 
 namespace behavior_manager {
+bool SeatPosture::UprightForSeat(const robot_base::RobotData &s) {
+    return std::abs(s.rpy[0]) < 0.35 && std::abs(s.rpy[1]) < 0.65;
+}
+
 // Distinguish bent legs from a standing posture. The operator confirms seat placement.
-bool SeatPosture::Seated(const robot_base::RobotData &s) const {
+bool SeatPosture::LegsBent(const robot_base::RobotData &s, double hip_margin) const {
     for (size_t i = 0; i < hips.size(); ++i) {
         if (hips[i] >= s.joint_pos.size() || knees[i] >= s.joint_pos.size() ||
-            !(s.joint_pos[hips[i]] < -0.8 && s.joint_pos[knees[i]] > 1.0)) return false;
+            !(s.joint_pos[hips[i]] < -0.8 + hip_margin && s.joint_pos[knees[i]] > 1.0)) return false;
     }
-    return std::abs(s.rpy[0]) < 0.35 && std::abs(s.rpy[1]) < 0.65;
+    return true;
+}
+
+bool SeatPosture::Seated(const robot_base::RobotData &s) const {
+    return UprightForSeat(s) && LegsBent(s, 0);
+}
+
+bool SeatPosture::CanRecover(const robot_base::RobotData &s) const {
+    // A rearward pelvis tilt opens the hip even if the thighs stay on the seat.
+    // Allow only the measured tilt, capped by the profile, for the initial blend.
+    return UprightForSeat(s) && LegsBent(s, std::clamp(-s.rpy[1], 0.0, recovery_hip_margin));
 }
 
 bool SeatPosture::Standing(const robot_base::RobotData &s) const {
@@ -55,7 +69,13 @@ SeatPosture LoadSeatPosture(const YAML::Node &config, const std::vector<std::str
         if (result[0] == result[1]) throw std::runtime_error("duplicate seat joint");
         return result;
     };
-    const SeatPosture posture{indices("hip_pitch_joints"), indices("knee_joints")};
+    SeatPosture posture{indices("hip_pitch_joints"), indices("knee_joints")};
+    if (config["recovery_hip_margin"]) {
+        const double margin = config["recovery_hip_margin"].as<double>();
+        if (!std::isfinite(margin) || margin < 0 || margin > 0.1)
+            throw std::runtime_error("invalid seat recovery hip margin");
+        posture.recovery_hip_margin = margin;
+    }
     for (const auto hip : posture.hips) {
         if (hip == posture.knees[0] || hip == posture.knees[1])
             throw std::runtime_error("duplicate seat joint in hip and knee mappings: " + joint_names[hip]);
@@ -120,7 +140,7 @@ public:
             s.joint_vel.size() != hold_.size() || !std::isfinite(s.time))
             return "seat requires valid driver feedback";
         if (!SeatPosture::Still(s)) return "waiting for joints and IMU to settle";
-        if (posture_.Seated(s) || (!rise_ && posture_.Standing(s))) return {};
+        if (rise_ ? posture_.Seated(s) : (posture_.CanRecover(s) || posture_.Standing(s))) return {};
         return "unexpected leg posture for seat motion";
     }
 
@@ -128,7 +148,7 @@ public:
         start_ = sensor_->time;
         stable_ = progress_ = 0;
         cursor_ = 1;
-        recovering_ = !rise_ && posture_.Seated(*sensor_);
+        recovering_ = !rise_ && posture_.CanRecover(*sensor_);
         previous_ = *output_;
         initial_ = sensor_->joint_pos;
         for (size_t i = 0; i < initial_.size(); ++i)

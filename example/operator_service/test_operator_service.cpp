@@ -517,6 +517,16 @@ void TestStartupModes() {
             service.UpdateStatus(status, {});
             assert(service.StatusMessage(session).at("startup") == "seated");
             assert(service.Command().key == 0);
+            const Json damp = {{"state", "DAMP"}};
+            assert(!call("state", damp).at("ok"));
+            status.seat_ready = true;
+            service.UpdateStatus(status, {});
+            assert(service.Command().key == 0);
+            assert(call("state", damp).at("ok"));
+            assert(service.Command().key == 1);
+            status.seat_ready = false;
+            service.UpdateStatus(status, {});
+            assert(service.Snapshot().request.phase == "cancelled" && service.Command().key == 0);
             assert(call("startup", {{"mode", "suspended"}}).at("ok"));
             assert(service.Command().key == robot_base::kCommandSuspendedStartup);
             status.seated_startup = false;

@@ -280,6 +280,7 @@ public:
     std::unique_ptr<State> alternate_home, alternate_zero;
     bool seated_startup = false;
     bool return_from_suspended = false;
+    int blocked_seat_key = 0;
     double seat_still_s = 0;
 
     // Swap prebuilt, inactive states only. No profile I/O or policy rebuild in Step().
@@ -750,7 +751,7 @@ public:
         return std::nullopt;
     }
 
-    std::optional<robot_base::FaultStatus> EvaluateSafetyMonitorFault() {
+    std::optional<robot_base::FaultStatus> EvaluateSafetyMonitorFault(StateName state) const {
         const bool base_valid = sensor.IsValid() && std::isfinite(sensor.time) &&
             sensor.time >= 0.0 && AllFinite(sensor.rpy) &&
             AllFinite(sensor.gyro) && AllFinite(sensor.acceleration) &&
@@ -774,7 +775,6 @@ public:
                 static_cast<int32_t>(SafetyMonitorFault::kInvalidState));
         }
 
-        const StateName state = fsm.CurrentState();
         if (state != StateName::POWER_OFF && !fixed_base) {
             double roll_limit = safety_monitor.max_roll;
             double pitch_limit = safety_monitor.max_pitch;
@@ -1306,7 +1306,7 @@ void BehaviorManagerClass::Step(float control_dt, float rl_dt) {
 
     impl_->BeginFaultObservationCycle();
     impl_->ObserveFault(impl_->EvaluateReportedSensorFault());
-    impl_->ObserveFault(impl_->EvaluateSafetyMonitorFault());
+    impl_->ObserveFault(impl_->EvaluateSafetyMonitorFault(impl_->fsm.CurrentState()));
     const auto state_fault_before_step = impl_->fsm.CurrentFault();
     if (state_fault_before_step.active || state_fault_before_step.latched) {
         impl_->ObserveFault(state_fault_before_step);
@@ -1350,6 +1350,16 @@ void BehaviorManagerClass::Step(float control_dt, float rl_dt) {
                 robot_base::FaultSourceName(impl_->fault.source) + "/" +
                 robot_base::FaultCodeName(impl_->fault.code));
         current = impl_->fsm.CurrentState();
+    }
+    // The runtime replays the last HMI packet every tick. A refused request must
+    // not enable damping or start a recovery later while someone is repositioning the robot.
+    auto &key = impl_->command.key;
+    if (key != impl_->blocked_seat_key) impl_->blocked_seat_key = 0;
+    const bool seat_start_request = (current == StateName::POWER_OFF && key == 1) ||
+        (current == StateName::DAMP && key == 4) || (current == StateName::HOME && key == 2);
+    if (impl_->seated_startup && seat_start_request && !SeatReady()) {
+        impl_->blocked_seat_key = key;
+        key = 0;
     }
     if (impl_->fault.latched && current == StateName::POWER_OFF &&
         impl_->command.key != 0 && impl_->command.key != -1) {
@@ -1414,7 +1424,6 @@ void BehaviorManagerClass::Step(float control_dt, float rl_dt) {
         }
     }
 
-    auto &key = impl_->command.key;
     if (key == robot_base::kCommandSuspendedStartup || key == robot_base::kCommandSeatedStartup) {
         // The simulator must also change its physical scene, handled by the SDK launcher.
         if (current == StateName::POWER_OFF && !impl_->fault.latched && impl_->SeatEnabled() &&
@@ -1431,8 +1440,6 @@ void BehaviorManagerClass::Step(float control_dt, float rl_dt) {
             impl_->MergedInteractionStatus().phase == robot_base::InteractionStatus::Phase::IDLE &&
             impl_->seat->Standing(impl_->sensor) && SeatPosture::Still(impl_->sensor);
         impl_->seat_still_s = still ? impl_->seat_still_s + control_dt : 0;
-        if (impl_->seated_startup && ((current == StateName::DAMP && key == 4) ||
-                (current == StateName::HOME && key == 2)) && !SeatReady()) key = 0;
         if (key == robot_base::kCommandSitDown && current == StateName::RL) {
             const bool ready = SeatReady();
             key = 0;
@@ -1748,10 +1755,18 @@ bool BehaviorManagerClass::SeatReady() const {
             impl_->seat_still_s >= 0.4;
     }
     if (!impl_->seated_startup) return false;
+    if (impl_->blocked_seat_key) return false;
+    if (mode == StateName::POWER_OFF) {
+        // Check the seat attitude before enabling motors. No leg or policy
+        // prerequisite here: the operator can still adjust the legs in DAMP.
+        return impl_->sensor_received && SeatPosture::UprightForSeat(impl_->sensor) &&
+            !impl_->EvaluateSafetyMonitorFault(StateName::DAMP);
+    }
     if (mode == StateName::ZERO) return impl_->fsm.ReadyForRl();
     if (impl_->active_policy != "stand" || !impl_->RequestedPolicyReady()) return false;
-    if (mode == StateName::HOME) return impl_->fsm.CurrentInteractionStatus().progress >= 1;
-    return mode == StateName::DAMP && impl_->seat->Seated(impl_->sensor) && SeatPosture::Still(impl_->sensor);
+    if (mode == StateName::HOME) return impl_->fsm.CurrentInteractionStatus().progress >= 1 &&
+        impl_->seat->Seated(impl_->sensor) && SeatPosture::Still(impl_->sensor);
+    return mode == StateName::DAMP && impl_->seat->CanRecover(impl_->sensor) && SeatPosture::Still(impl_->sensor);
 }
 
 robot_base::PlannerStatus BehaviorManagerClass::CurrentPlannerStatus() const {

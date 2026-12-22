@@ -472,7 +472,7 @@ struct RobotFeedback {
  */
 struct ControlStatus {
     bool seated_startup = false;  ///< HOME/ZERO 当前执行坐姿流程
-    bool seat_ready = false;      ///< 当前阶段允许坐姿复位、起身或返座，不表示检测到凳子
+    bool seat_ready = false;      ///< 当前阶段允许坐姿上电、复位、起身或返座，不表示检测到凳子
     ControlMode mode = ControlMode::POWER_OFF;  ///< 当前真实 FSM 状态
     bool zero_ready = false;                    ///< ZERO 已完成，可请求进入 RL 或 TRAJECTORY
     bool hmi_connected = false;                 ///< Control 在超时内收到过 HMI 心跳

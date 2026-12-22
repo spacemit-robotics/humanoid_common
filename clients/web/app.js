@@ -365,6 +365,8 @@ function render() {
   $("ack").disabled = !owns || status?.state !== "POWER_OFF" || fault?.active;
   $("ack").hidden = !managing;
   const seat = status?.startup === "seated";
+  const hasFault = !!(fault?.active || fault?.latched);
+  const seatBlocked = seat && status.state === "POWER_OFF" && (!status.seat_ready || hasFault);
   const selectable = status?.startup_switchable && status.state === "POWER_OFF";
   $("startup-panel").hidden = !status?.startup || (!status.startup_switchable && !seat && !status.restarting);
   for (const mode of ["suspended", "seated"]) {
@@ -376,6 +378,7 @@ function render() {
   $("startup-hint").textContent = status?.restarting ? "正在重载仿真，重连后请重新接管" :
     !selectable ? "掉电后可切换启动方式" :
     status.environment === "sim" ? "切换会重载仿真，重连后请重新接管" :
+    seatBlocked ? (hasFault ? "请先处理故障" : "请扶正骨盆，阻尼按钮亮起后再点击") :
     seat ? "请扶稳上身，确认双脚落地后再进入阻尼" : "请确认已悬挂后再进入阻尼";
   const returning = (seat && ["ZERO", "RL"].includes(status.state)) ||
     (status?.startup && status.environment === "real" && status.state === "RL");
@@ -390,12 +393,14 @@ function render() {
   if (seat || returning) {
     const progress = Math.round(status.interaction.progress * 100);
     const detail = {
-      POWER_OFF:status.environment === "sim" ? "坐姿启动 · 等待阻尼（复位时自动松手）" : "请扶稳上身 · 等待阻尼",
+      POWER_OFF:seatBlocked ? (hasFault ? "已掉电 · 请先处理故障" :
+        status.environment === "sim" ? "坐姿倾斜 · 请按 Backspace 重置场景" : "保持掉电 · 请扶正骨盆") :
+        status.environment === "sim" ? "坐姿启动 · 等待阻尼（复位时自动松手）" : "已可进入阻尼 · 请扶稳上身",
       DAMP:busy && status.request.operation === "policy" ? "等待策略切换完成" :
         status.policy !== "stand" ? "请先选择常规运控（LocoMode）" :
         !waitingForPosture ? "下一步 · 坐姿复位" :
         status.environment === "sim" ? "等待常规运控就绪、双腿屈曲并停稳 · 已滑落请按 Backspace" :
-        "请扶稳上身，等待常规运控就绪、双腿屈曲并停稳",
+        "请扶稳骨盆，双腿屈曲并停稳，等待常规运控就绪",
       HOME:!sittingReady ? "坐姿调整 " + progress + "%" :
         status.seat_ready ? "坐姿保持" : "坐姿保持 · 等待常规运控就绪",
       ZERO:status.zero_ready ? "站稳 · 坐下前请确认凳子位置" : "起身 " + progress + "%",
@@ -417,7 +422,7 @@ function render() {
     if (target === "HOME") b.dataset.sitDown = returning ? "true" : "false";
     if (status?.restarting) b.disabled = true;
     else if (target === 'POWER_OFF') b.disabled = !owns;
-    else if (target === 'DAMP') b.disabled = !owns || status.state === 'DAMP' || status.state === 'SAFETY';
+    else if (target === 'DAMP') b.disabled = !owns || seatBlocked || status.state === 'DAMP' || status.state === 'SAFETY';
     else if (target === "HOME" && waitingForPosture) b.disabled = true;
     else if (target === "HOME" && returning)
       b.disabled = !owns || busy || fault?.latched || (status.state === "ZERO" ? !status.zero_ready || !status.seat_ready : !stopped);

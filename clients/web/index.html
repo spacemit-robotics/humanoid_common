@@ -74,6 +74,13 @@
       <div class="operations">
         <section class="state-section">
           <div class="section-heading"><h2><i data-lucide="workflow"></i>运行状态</h2><span id="fsm-note">等待连接</span></div>
+          <div id="startup-panel" hidden>
+            <div class="startup-options" role="group" aria-label="启动方式">
+              <button id="startup-suspended" aria-pressed="false"><i data-lucide="arrow-up-from-line"></i>悬挂启动</button>
+              <button id="startup-seated" aria-pressed="false"><i data-lucide="armchair"></i>坐姿启动</button>
+            </div>
+            <small id="startup-hint" role="status"></small>
+          </div>
           <div class="states" aria-label="状态切换">
             <button data-state="POWER_OFF"><i data-lucide="power"></i><strong>掉电</strong><span>POWER OFF</span></button>
             <button data-state="DAMP"><i data-lucide="waves"></i><strong>阻尼</strong><span>DAMP</span></button>

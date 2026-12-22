@@ -9,6 +9,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "behavior_fsm.h"
@@ -18,6 +19,75 @@ namespace {
 
 void Require(bool value) {
     if (!value) throw std::runtime_error("HOME limits regression failed");
+}
+
+void TestSeatPosture() {
+    const std::vector<std::string> joints{"lh", "lk", "rh", "rk"};
+    auto config = YAML::Load("hip_pitch_joints: [lh, rh]\nknee_joints: [lk, rk]");
+    const auto posture = behavior_manager::LoadSeatPosture(config, joints);
+    for (const char *knees : {"[lh, rk]", "[lk, lh]", "[rh, rk]", "[lk, rh]", "[lk, lk]"}) {
+        config["knee_joints"] = YAML::Load(knees);
+        bool rejected = false;
+        try {
+            behavior_manager::LoadSeatPosture(config, joints);
+        } catch (const std::runtime_error &error) {
+            rejected = std::string(error.what()).find("duplicate seat joint") != std::string::npos;
+        }
+        Require(rejected);
+    }
+    auto s = robot_base::RobotData::Create(4);
+    // Hardware has joint and IMU feedback but no seat or world position measurement.
+    for (double offset : {0.0, 2.5, -4.0}) {
+        s.base_pos = {offset, offset, offset};
+        s.base_vel[0] = offset;
+        s.rpy[2] = offset;
+        s.joint_pos = {-1.6, 2.0, -1.6, 2.0};
+        Require(posture.Seated(s) && !posture.Standing(s));
+        s.joint_pos = {-0.30, 0.52, -0.30, 0.52};
+        Require(!posture.Seated(s) && posture.Standing(s) && posture.Still(s));
+    }
+    s.gyro[2] = 0.8;
+    Require(!posture.Still(s));
+    s.gyro[2] = 0;
+    s.joint_vel[1] = 1.0;
+    Require(!posture.Still(s));
+    s.rpy[1] = 0.6;
+    Require(!posture.Standing(s));
+}
+
+void TestSeatTargets() {
+    using Vector = std::vector<double>;
+    const behavior_manager::SeatPosture posture{{0, 2}, {1, 3}};
+    const Vector seated{-1.2, 1.7, -1.2, 1.7}, standing{-0.3, 0.5, -0.3, 0.5};
+    auto profile = YAML::Load("rl_entry_duration: 0.1");
+    for (const auto *key : {"kp", "kd", "hold_kp", "hold_kd"}) profile[key] = Vector(4, 1);
+    profile["hold"] = seated;
+    for (bool rise : {false, true}) {
+        const char *key = rise ? "rise" : "sit";
+        Vector start = rise ? seated : standing, end = rise ? standing : seated;
+        start.insert(start.begin(), 0);
+        end.insert(end.begin(), 1);
+        profile[key] = std::vector<Vector>{start, end};
+        auto load = [&] {
+            return behavior_manager::CreateSeatState(profile, posture, rise, Vector(4, -2), Vector(4, 2));
+        };
+        Require(load() != nullptr);
+        auto reject = [&](const std::string &field) {
+            try {
+                load();
+            } catch (const std::runtime_error &error) {
+                Require(std::string(error.what()).find(field) != std::string::npos);
+                return;
+            }
+            Require(false);
+        };
+        profile[key][1][rise ? 4 : 1] = rise ? 1.0 : -0.8;  // In limits but at the wrong posture boundary.
+        reject(key);
+        profile[key][1] = end;
+        profile["hold"] = standing;
+        reject("hold");
+        profile["hold"] = seated;
+    }
 }
 
 void TestEntry(bool bounded) {
@@ -51,6 +121,8 @@ void TestEntry(bool bounded) {
 }  // namespace
 
 int main() {
+    TestSeatPosture();
+    TestSeatTargets();
     TestEntry(true);
     TestEntry(false);
     const double nan = std::numeric_limits<double>::quiet_NaN();

@@ -180,6 +180,7 @@ void FSM::SwitchTo(StateName target) {
         false);
 
     if (current_) {
+        if (target == StateName::RL) it->second->entry_duration_ = current_->RlEntryDuration();
         current_->OnExit();
     }
 

@@ -736,6 +736,8 @@ int main(int argc, char *argv[]) {
             robot_base::ControlStatus status;
             status.mode = ToControlMode(bm.CurrentState());
             status.zero_ready = bm.IsZeroReady();
+            status.seated_startup = bm.SeatedStartup();
+            status.seat_ready = bm.SeatReady();
             status.hmi_connected = hmi_connected;
             const auto velocity = bm.CurrentVelocity();
             status.vx = velocity[0]; status.vy = velocity[1]; status.wz = velocity[2];

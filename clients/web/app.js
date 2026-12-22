@@ -123,6 +123,10 @@ async function request(op, args = {}) {
     const r = await call(op, args);
     if (socket !== current) return null;
     if (r.data?.request?.phase === "accepted") activeRequest = r.data.request.sequence;
+    if (op === "startup" && r.ok && status?.environment === "sim") {
+      tell("正在重载仿真，重连后请重新接管");
+      return r;
+    }
     tell(r.code === "accepted" ? (r.data?.request.phase === 'sent' ? "请求已发送" : "请求已受理，等待机器人确认") : (descriptions[r.message] || r.message || "操作完成"));
     return r;
   }
@@ -360,12 +364,65 @@ function render() {
   $("fault-detail").textContent = fault?.detail || "";
   $("ack").disabled = !owns || status?.state !== "POWER_OFF" || fault?.active;
   $("ack").hidden = !managing;
+  const seat = status?.startup === "seated";
+  const selectable = status?.startup_switchable && status.state === "POWER_OFF";
+  $("startup-panel").hidden = !status?.startup || (!status.startup_switchable && !seat && !status.restarting);
+  for (const mode of ["suspended", "seated"]) {
+    const button = $("startup-" + mode);
+    const active = status?.startup === mode;
+    button.setAttribute("aria-pressed", String(active));
+    button.disabled = active || !owns || !selectable || busy || !!fault?.latched || !!fault?.active;
+  }
+  $("startup-hint").textContent = status?.restarting ? "正在重载仿真，重连后请重新接管" :
+    !selectable ? "掉电后可切换启动方式" :
+    status.environment === "sim" ? "切换会重载仿真，重连后请重新接管" :
+    seat ? "请扶稳上身，确认双脚落地后再进入阻尼" : "请确认已悬挂后再进入阻尼";
+  const returning = (seat && ["ZERO", "RL"].includes(status.state)) ||
+    (status?.startup && status.environment === "real" && status.state === "RL");
+  const seated = seat && status.state === "HOME";
+  const stopped = returning && status.policy === "stand" && status.interaction.phase === "IDLE" &&
+    status.seat_ready;
+  const waitingForPosture = seat && status.state === "DAMP" && !status.seat_ready;
+  const sittingReady = seated && status.interaction.progress >= 1;
+  document.querySelector('[data-state="HOME"] strong').textContent =
+    returning ? "坐回凳子" : seat ? "坐姿复位" : "复位";
+  document.querySelector('[data-state="ZERO"] strong').textContent = seat ? "起身" : "准备";
+  if (seat || returning) {
+    const progress = Math.round(status.interaction.progress * 100);
+    const detail = {
+      POWER_OFF:status.environment === "sim" ? "坐姿启动 · 等待阻尼（复位时自动松手）" : "请扶稳上身 · 等待阻尼",
+      DAMP:busy && status.request.operation === "policy" ? "等待策略切换完成" :
+        status.policy !== "stand" ? "请先选择常规运控（LocoMode）" :
+        !waitingForPosture ? "下一步 · 坐姿复位" :
+        status.environment === "sim" ? "等待常规运控就绪、双腿屈曲并停稳 · 已滑落请按 Backspace" :
+        "请扶稳上身，等待常规运控就绪、双腿屈曲并停稳",
+      HOME:!sittingReady ? "坐姿调整 " + progress + "%" :
+        status.seat_ready ? "坐姿保持" : "坐姿保持 · 等待常规运控就绪",
+      ZERO:status.zero_ready ? "站稳 · 坐下前请确认凳子位置" : "起身 " + progress + "%",
+      RL:status.policy !== "stand" ? "回座前请切换常规运控（LocoMode）" :
+        stopped ? "已停稳 · 坐下前请确认凳子位置" : "请松开摇杆，等待站稳"
+    };
+    const attitudeFault = status.environment === "sim" && fault?.latched && fault.source === "safety_monitor" &&
+      fault.code === "limit_exceeded" && fault.detail?.includes("body attitude");
+    $("fsm-note").textContent = attitudeFault ? "倾角超限 · 请重置场景" : detail[status.state] || "";
+    if (attitudeFault) $("fault-detail").textContent += "。请在 MuJoCo 窗口按 Backspace 重置坐姿。确认故障不会复位姿态。";
+    $("state-label").textContent = seated ? (sittingReady ? "坐姿保持" : "调整坐姿") :
+      status.state === "ZERO" ? (status.zero_ready ? "站立保持" : "正在起身") : stateLabels[status.state];
+    if (seated) $("ready").textContent = sittingReady ? "姿态稳定" : "调整中";
+  }
   const before = {HOME:"DAMP",ZERO:"HOME",RL:"ZERO",TRAJECTORY:"ZERO"};
   document.querySelectorAll("[data-state]").forEach(b => {
     const target = b.dataset.state;
     b.classList.toggle("active", status?.state === target);
-    if (target === 'POWER_OFF') b.disabled = !owns;
+    if (target === "HOME") b.dataset.sitDown = returning ? "true" : "false";
+    if (status?.restarting) b.disabled = true;
+    else if (target === 'POWER_OFF') b.disabled = !owns;
     else if (target === 'DAMP') b.disabled = !owns || status.state === 'DAMP' || status.state === 'SAFETY';
+    else if (target === "HOME" && waitingForPosture) b.disabled = true;
+    else if (target === "HOME" && returning)
+      b.disabled = !owns || busy || fault?.latched || (status.state === "ZERO" ? !status.zero_ready || !status.seat_ready : !stopped);
+    else if (target === "ZERO" && seated)
+      b.disabled = !owns || busy || fault?.latched || !sittingReady || !status.seat_ready || status.policy !== "stand";
     else b.disabled = !owns || busy || fault?.latched || before[target] !== status.state ||
       (['RL','TRAJECTORY'].includes(target) && !status.zero_ready);
   });
@@ -642,7 +699,12 @@ document.querySelectorAll('[data-stick]').forEach(element => {
   };
   element.oncontextmenu = e => e.preventDefault();
 });
-document.querySelectorAll('[data-state]').forEach(b => b.onclick = () => { endMotion(); request('state', {state:b.dataset.state}); });
+document.querySelectorAll('[data-state]').forEach(b => b.onclick = () => {
+  endMotion();
+  const args = {state:b.dataset.state};
+  if (b.dataset.sitDown === "true") args.sit_down = true;
+  request("state", args);
+});
 document.querySelectorAll('[data-motion]').forEach(button => {
   button.onpointerdown = e => {
     if (e.button !== 0 || button.disabled || !motionAllowed()) return;
@@ -673,6 +735,9 @@ document.querySelectorAll('[data-speed-mode]').forEach(button => {
     });
   };
 });
+for (const mode of ["suspended", "seated"]) {
+  $("startup-" + mode).onclick = () => request("startup", {mode});
+}
 $("acquire").onclick = () => request('acquire');
 $("release").onclick = () => releaseControl();
 $("policy").onchange = () => render();

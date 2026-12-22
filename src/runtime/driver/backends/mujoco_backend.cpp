@@ -13,6 +13,7 @@
 #include <iostream>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #ifdef HAS_SIM_DEPTH
 #include <mujoco/mujoco.h>
 #endif
@@ -200,6 +201,24 @@ private:
 
 #endif
 
+// Older simulator builds can still run ordinary scenes. Never start a seated
+// scene unless its initial torso support can be released from the step callback.
+template <typename Sim, typename = void>
+constexpr bool kCanReleaseEquality = false;
+
+template <typename Sim>
+constexpr bool kCanReleaseEquality<Sim, std::void_t<decltype(&Sim::ReleaseEquality)>> = true;
+
+template <typename Sim>
+auto RequireSeatRelease() -> void (*)(Sim &) {
+    if constexpr (kCanReleaseEquality<Sim>) {
+        return [](Sim &sim) { sim.ReleaseEquality("startup_support"); };
+    } else {
+        throw std::runtime_error(
+            "seated simulation requires Simulator::ReleaseEquality; update mujoco_sim and rebuild humanoid_common");
+    }
+}
+
 class MujocoBackend final : public DriverBackend {
 public:
     MujocoBackend(const std::string &yaml_path, const std::string &scene_override) {
@@ -212,14 +231,21 @@ public:
             yaml_file.Read<std::string>("simulation.mujoco.scene_xml").value_or("scene.xml") : scene_override;
         const std::string scene_path = robot_dir + "/resources/xml/" + scene;
         runtime_logging::RecordArtifact("simulation_model", "scene", scene_path);
-        const auto default_joint_pos =
-            yaml_file.Read<std::vector<double>>("robot_base.default_joint_pos").value();
+        const bool seated = yaml_file.Read<bool>("simulation.mujoco.start_seated").value_or(false);
+        if (seated) release_support_ = RequireSeatRelease<mujoco_sim::Simulator>();
+        if (seated && !scene_override.empty() &&
+            scene != yaml_file.Read<std::string>("simulation.mujoco.scene_xml").value())
+            throw std::runtime_error("seat startup requires its configured scene");
+        const auto default_joint_pos = yaml_file.Read<std::vector<double>>(
+            seated ? "simulation.mujoco.initial_joints" : "robot_base.default_joint_pos").value();
+        if (default_joint_pos.size() != static_cast<std::size_t>(num_dof))
+            throw std::runtime_error("invalid MuJoCo initial joint count");
         const auto kp =
             yaml_file.Read<std::vector<double>>("robot_base.kp").value_or(std::vector<double>{});
         const auto kd =
             yaml_file.Read<std::vector<double>>("robot_base.kd").value_or(std::vector<double>{});
         simulator_ = std::make_unique<mujoco_sim::Simulator>(yaml_path, robot_name, num_dof,
-            scene_path, default_joint_pos, kp, kd, true);
+            scene_path, default_joint_pos, kp, kd, !seated);
         // The local simulation launcher owns the other runtimes and starts a fresh session.
         if (const char *request = std::getenv("HUMANOID_SIM_RESTART_FILE"); request && *request) {
             simulator_->SetRestartCallback([path = std::string(request)](const std::string &scene) {
@@ -263,6 +289,7 @@ public:
             const ReceiveCommandCallback &receive_command,
             const ContinueCallback &should_continue) override {
         auto last_mode = robot_base::ControlMode::POWER_OFF;
+        std::optional<double> release_at;
         simulator_->Run(
             [&](const mujoco_sim::SimState &sim_state) -> std::optional<mujoco_sim::SimControl> {
 #ifdef HAS_SIM_DEPTH
@@ -305,12 +332,20 @@ public:
                     }
                 }
 
+                // Only the initial scene weld can hold the torso. Never reattach on return or power-off.
+                if (release_support_ && last_mode == robot_base::ControlMode::DAMP &&
+                    command->mode == robot_base::ControlMode::HOME)
+                    release_at = sim_state.time + 4.0;  // Release before the 4.7 s seated recovery finishes.
+                if (release_at && (sim_state.time >= *release_at || command->mode != robot_base::ControlMode::HOME)) {
+                    release_support_(*simulator_);
+                    release_at.reset();
+                }
                 if (command->mode != last_mode) {
                     if (command->mode == robot_base::ControlMode::RL)
                         simulator_->SetAssistEnabled(false);
                     else if (command->mode == robot_base::ControlMode::POWER_OFF ||
                         command->mode == robot_base::ControlMode::DAMP)
-                        simulator_->SetAssistEnabled(true);
+                        simulator_->SetAssistEnabled(!release_support_);
                     last_mode = command->mode;
                 }
 
@@ -334,6 +369,7 @@ private:
     std::unique_ptr<SceneInputs> inputs_;
 #endif
     // Destroy the simulator and its render callbacks before their publishers.
+    void (*release_support_)(mujoco_sim::Simulator &) = nullptr;
     std::unique_ptr<mujoco_sim::Simulator> simulator_;
 };
 

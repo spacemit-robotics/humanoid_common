@@ -469,7 +469,9 @@ HMI 只接受匹配当前请求的结果，同名策略重试使用新序号。
 不把“已选择目标动作”混同于“目标动作已开始”。
 
 固定布局协议版本为 v8，`Command / ControlStatus` 的 C++ 布局包含策略切换状态、
-运行环境以及规划器的请求和状态。
+运行环境以及规划器的请求和状态。启动方式使用命令 6（悬挂）、7（坐姿），命令 8 单独请求返座。
+状态包原有的准备标志字节按位表示 ZERO 就绪、坐姿流程、坐姿复位或返座就绪（低三位）。
+包长不变，旧接收端会拒收扩展标志。
 必须一起重新编译、重启 driver、control、HMI 及使用这些结构的程序；
 不能混用旧二进制或旧版外部遥控端。RL 推理组件和模型格式没有改动。
 回归测试 `policy_switch` 覆盖失败回滚、重试、过期结果和 FSM；
@@ -813,7 +815,9 @@ TUI、Web、Android 共用此目录，不需要为机型编写新界面。
 
 - **三进程 FSM 模式**：`control_runtime` 把 `bm.CurrentState()` 透传到 `ctrl.mode`
 - **sim2sim 模式**：`control_sim2sim_runtime` 始终发 `ControlMode::RL`
-- **mujoco driver**：边沿检测 mode 变化—— `RL` → 自动取消悬挂保护，`POWER_OFF` / `DAMP` → 自动启用悬挂；其余 mode 不主动覆盖（保留 mujoco 界面 F 键的手动权限）
+- 常规 MuJoCo 启动在进入 `RL` 时取消悬挂，进入 `POWER_OFF` 或 `DAMP` 时启用悬挂。
+- 坐姿仿真（`start_seated`）关闭悬挂。场景应提供名为 `startup_support` 的初始躯干约束，模拟操作员扶稳上身。首次坐姿复位 4 秒后或提前退出复位时释放。只有重置场景才重新启用。
+  缺少 `Simulator::ReleaseEquality` 接口的旧版 `mujoco_sim` 仍可用于普通仿真，坐姿仿真会在加载前报错。请先更新并编译 MuJoCo 组件，再重新编译 humanoid_common。
 - **whole_body driver**：转换为整机控制模式，并由组件本地安全门控与 watchdog 约束
 
 设计原则：跨层接口字段必须用通用语义，禁止携带某一具体后端（mujoco 悬挂等）的私有概念。

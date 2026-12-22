@@ -287,6 +287,7 @@ if(BUILD_RL)
         src/behavior_manager/states/state_power_off.cpp
         src/behavior_manager/states/state_damp.cpp
         src/behavior_manager/states/state_home.cpp
+        src/behavior_manager/states/state_seat.cpp
         src/behavior_manager/states/state_zero.cpp
         src/behavior_manager/states/state_rl.cpp
         src/behavior_manager/states/state_trajectory.cpp

@@ -524,7 +524,7 @@ private:
                                     float rl_dt,
                                     std::uint64_t inference_steps) {
         const double duration = live_handoff_ ? config_.switch_transition_duration :
-            config_.entry_target_transition_duration;
+            entry_duration_.value_or(config_.entry_target_transition_duration);
         if (duration <= 0.0 || entry_target_pos_.size() != target.size()) return;
 
         entry_target_transition_elapsed_ = std::min(duration,

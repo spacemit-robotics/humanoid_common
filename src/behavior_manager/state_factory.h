@@ -19,6 +19,8 @@
 #include <string>
 #include <vector>
 
+#include <yaml-cpp/yaml.h>
+
 #include "behavior_state.h"  // 内部实现，位于 src/
 #include "joint_trajectory.h"
 #include "policy_adapter/policy_adapter.h"
@@ -27,6 +29,17 @@
 namespace behavior_manager {
 
 using RLRuntimeClock = std::chrono::steady_clock;
+
+struct SeatPosture {
+    std::array<size_t, 2> hips, knees;
+    bool Seated(const robot_base::RobotData &s) const;
+    bool Standing(const robot_base::RobotData &s) const;
+    static bool Still(const robot_base::RobotData &s);
+};
+
+SeatPosture LoadSeatPosture(const YAML::Node &config, const std::vector<std::string> &joint_names);
+std::unique_ptr<State> CreateSeatState(const YAML::Node &profile, const SeatPosture &posture, bool rise,
+    const std::vector<double> &lower, const std::vector<double> &upper);
 
 struct ZeroTransitionConfig {
     StateName next_state = StateName::RL;

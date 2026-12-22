@@ -75,6 +75,12 @@ body[data-mode="voice"] :is(.page-heading, .status-band, .authority, .mobile-vie
 .action-section #start-action { flex: 1; }
 .section-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 17px; }
 .section-heading > span { color: var(--muted); font-size: 11px; }
+#startup-panel { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; margin: 0 0 14px; }
+#startup-panel[hidden] { display: none; }
+.startup-options { display: flex; gap: 4px; padding: 3px; border-radius: 8px; background: #edf1e9; }
+.startup-options button { padding: 8px 12px; background: transparent; border: 1px solid transparent; min-height: 36px; }
+.startup-options button[aria-pressed="true"] { background: white; border-color: #99bb59; opacity: 1; color: #42620f; }
+#startup-hint { font-size: 12px; color: var(--muted); }
 .states { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 0; border: 1px solid #cfd7c7; border-radius: 6px; overflow: hidden; }
 .states button { min-width: 0; border: 0; border-left: 1px solid #e1e5dc; border-radius: 0; padding: 13px 2px 11px; display: flex; flex-direction: column; gap: 8px; background: transparent; }
 .states button:first-child { border-left: 0; }

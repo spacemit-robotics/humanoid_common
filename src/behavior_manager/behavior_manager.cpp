@@ -275,6 +275,26 @@ public:
     bool sensor_received = false;
     std::atomic<double> rl_freq_hz{0.0};      // RL 实时推理频率（Hz）
     robot_base::ThreadLoop infer_thread_cfg;  // 推理线程配置（robot_base.threads.rl_infer）
+    std::optional<SeatPosture> seat;
+    robot_base::EnvironmentSet seat_environments{false, false};
+    std::unique_ptr<State> alternate_home, alternate_zero;
+    bool seated_startup = false;
+    bool return_from_suspended = false;
+    double seat_still_s = 0;
+
+    // Swap prebuilt, inactive states only. No profile I/O or policy rebuild in Step().
+    void SelectStartup(bool seated) {
+        if (seated_startup == seated) return;
+        alternate_home = fsm.ReplaceStateDeferred(StateName::HOME, std::move(alternate_home));
+        alternate_zero = fsm.ReplaceStateDeferred(StateName::ZERO, std::move(alternate_zero));
+        seated_startup = seated;
+        seat_still_s = 0;
+    }
+
+    bool SeatEnabled() const {
+        return seat && sensor.environment != robot_base::RuntimeEnvironment::UNKNOWN &&
+            seat_environments.Allows(sensor.environment);
+    }
     SafetyMonitorConfig safety_monitor;
     double safety_release_duration = 1.0;
     robot_base::FaultStatus fault;
@@ -527,7 +547,8 @@ public:
     }
 
     void InstallPreparedPolicy(PreparedPolicyStates states) {
-        fsm.ReplaceState(StateName::ZERO, std::move(states.zero));
+        if (seated_startup) alternate_zero = std::move(states.zero);
+        else fsm.ReplaceState(StateName::ZERO, std::move(states.zero));
         auto old = fsm.ReplaceStateDeferred(StateName::RL, std::move(states.rl));
         RetirePolicy(std::move(old), std::move(reserve));
         reserve = std::move(states.reserve);
@@ -1037,6 +1058,17 @@ public:
         // 注册固定状态
         fsm.AddState(StateName::POWER_OFF, CreateStatePowerOff());
         fsm.AddState(StateName::DAMP, CreateStateDamp(damp_kd));
+        const auto profile = yaml_file.Read<std::string>("behavior_manager.seat.profile");
+        if (profile) {
+            if (fixed_base || !yaml_file.Contains("rl_policy.type") ||
+                !yaml_file.Contains("behavior_manager.seat.enabled_in"))
+                throw std::runtime_error("seat requires floating-base RL and explicit enabled_in");
+            seat_environments = robot_base::EnvironmentSet::FromYaml(yaml_file, "behavior_manager.seat.enabled_in");
+            const auto config = YAML::LoadFile(robot_dir + "/" + *profile);
+            seat = LoadSeatPosture(config, zero_transition_config.joint_names);
+            alternate_home = CreateSeatState(config, *seat, false, home_lower, home_upper);
+            alternate_zero = CreateSeatState(config, *seat, true, home_lower, home_upper);
+        }
         fsm.AddState(StateName::HOME,
             CreateStateHome(default_joint_pos, home_gain_ramp_duration,
                             home_move_duration, home_kp, home_kd, home_lower, home_upper));
@@ -1247,6 +1279,11 @@ public:
 
         // 设置共享数据指针
         fsm.SetDataPointers(&sensor, &command, &output);
+        if (yaml_file.Read<bool>("simulation.mujoco.start_seated").value_or(false)) {
+            if (!seat || !seat_environments.simulation)
+                throw std::runtime_error("missing simulation seat profile");
+            SelectStartup(true);
+        }
     }
 };
 
@@ -1326,6 +1363,7 @@ void BehaviorManagerClass::Step(float control_dt, float rl_dt) {
 
     const bool policy_preparation_state =
         current == StateName::POWER_OFF || current == StateName::DAMP ||
+        (impl_->seated_startup && current == StateName::HOME) ||
         (current == StateName::RL && impl_->pending_policy != impl_->active_policy);
     if (impl_->has_rl && policy_preparation_state &&
         !impl_->RequestedPolicyReady() && !impl_->policy_prepare_active &&
@@ -1376,6 +1414,40 @@ void BehaviorManagerClass::Step(float control_dt, float rl_dt) {
         }
     }
 
+    auto &key = impl_->command.key;
+    if (key == robot_base::kCommandSuspendedStartup || key == robot_base::kCommandSeatedStartup) {
+        // The simulator must also change its physical scene, handled by the SDK launcher.
+        if (current == StateName::POWER_OFF && !impl_->fault.latched && impl_->SeatEnabled() &&
+            impl_->sensor.environment == robot_base::RuntimeEnvironment::REAL)
+            impl_->SelectStartup(key == robot_base::kCommandSeatedStartup);
+        key = 0;
+    }
+    if (impl_->seated_startup && !impl_->SeatEnabled() && key > 0 &&
+        (current == StateName::POWER_OFF || key != 1)) key = 0;
+    if (impl_->SeatEnabled()) {
+        const bool still = current == StateName::RL && impl_->active_policy == "stand" &&
+            impl_->RequestedPolicyReady() && !impl_->hot_switch_requested && !impl_->fault.latched &&
+            impl_->command.vx == 0 && impl_->command.vy == 0 && impl_->command.wz == 0 &&
+            impl_->MergedInteractionStatus().phase == robot_base::InteractionStatus::Phase::IDLE &&
+            impl_->seat->Standing(impl_->sensor) && SeatPosture::Still(impl_->sensor);
+        impl_->seat_still_s = still ? impl_->seat_still_s + control_dt : 0;
+        if (impl_->seated_startup && ((current == StateName::DAMP && key == 4) ||
+                (current == StateName::HOME && key == 2)) && !SeatReady()) key = 0;
+        if (key == robot_base::kCommandSitDown && current == StateName::RL) {
+            const bool ready = SeatReady();
+            key = 0;
+            if (ready) {
+                const bool was_seated = impl_->seated_startup;
+                impl_->SelectStartup(true);
+                impl_->fsm.ForceSwitch(StateName::HOME, "operator requested seat return");
+                current = impl_->fsm.CurrentState();
+                if (current == StateName::HOME) impl_->return_from_suspended = !was_seated;
+                else impl_->SelectStartup(was_seated);
+            }
+        }
+    } else {
+        impl_->seat_still_s = 0;
+    }
     const int requested_key = impl_->command.key;
     if (impl_->startup_prepare_pending) {
         if (impl_->fault.latched || requested_key != 0) {
@@ -1430,6 +1502,16 @@ void BehaviorManagerClass::Step(float control_dt, float rl_dt) {
 
     // 前置策略链调度：仅在 RL 状态累计时长，到期后设置 pending_policy = final_target
     StateName cur = impl_->fsm.CurrentState();
+    // Borrow seated HOME/ZERO until the return reaches a stable hold. Only
+    // swap back after HOME has exited, never while it owns the control output.
+    if (impl_->return_from_suspended) {
+        if (cur == StateName::POWER_OFF || cur == StateName::DAMP || cur == StateName::SAFETY) {
+            impl_->SelectStartup(false);
+            impl_->return_from_suspended = false;
+        } else if (cur == StateName::HOME && impl_->fsm.CurrentInteractionStatus().progress >= 1) {
+            impl_->return_from_suspended = false;
+        }
+    }
     if (cur == StateName::RL && !impl_->action_owner.empty() &&
         impl_->active_policy == impl_->action_target && !impl_->action_returning) {
         impl_->policy_action_status.progress = impl_->fsm.CurrentInteractionStatus().progress;
@@ -1651,6 +1733,25 @@ robot_base::FaultStatus BehaviorManagerClass::CurrentFault() const {
 robot_base::InteractionStatus
 BehaviorManagerClass::CurrentInteractionStatus() const {
     return impl_->MergedInteractionStatus();
+}
+
+bool BehaviorManagerClass::SeatedStartup() const {
+    return impl_->seated_startup;
+}
+
+bool BehaviorManagerClass::SeatReady() const {
+    if (!impl_->SeatEnabled() || impl_->fault.latched) return false;
+    const auto mode = impl_->fsm.CurrentState();
+    if (mode == StateName::RL) {
+        // Only the seat simulation has a stool. On hardware the operator supplies it.
+        return (impl_->seated_startup || impl_->sensor.environment == robot_base::RuntimeEnvironment::REAL) &&
+            impl_->seat_still_s >= 0.4;
+    }
+    if (!impl_->seated_startup) return false;
+    if (mode == StateName::ZERO) return impl_->fsm.ReadyForRl();
+    if (impl_->active_policy != "stand" || !impl_->RequestedPolicyReady()) return false;
+    if (mode == StateName::HOME) return impl_->fsm.CurrentInteractionStatus().progress >= 1;
+    return mode == StateName::DAMP && impl_->seat->Seated(impl_->sensor) && SeatPosture::Still(impl_->sensor);
 }
 
 robot_base::PlannerStatus BehaviorManagerClass::CurrentPlannerStatus() const {

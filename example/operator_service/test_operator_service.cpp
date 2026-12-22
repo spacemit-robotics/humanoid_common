@@ -473,6 +473,144 @@ void TestTrajectory() {
     std::filesystem::remove_all(root);
 }
 // The catalog and the request checks follow the environment reported by the driver.
+void TestStartupModes() {
+    using namespace operator_service;  // NOLINT(build/namespaces)
+    using Mode = robot_base::ControlMode;
+    using Environment = robot_base::RuntimeEnvironment;
+    for (bool seat : {false, true}) {
+        Config config;
+        config.token = "seat-test";
+        config.status_timeout = 2;
+        config.lease_ms = 3000;
+        config.policies.push_back({"stand", false, {-0.2, 0, -1}, {0.7, 0, 1}, {}});
+        config.seat_environments = {seat, seat};
+        const auto signal = std::filesystem::temp_directory_path() /
+            ("sim_startup_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        config.sim_startup_file = signal.string();
+        Service service(config);
+        robot_base::ControlStatus status;
+        status.mode = Mode::ZERO;
+        status.zero_ready = true;
+        status.active_policy = "stand";
+        status.hmi_connected = true;
+        status.environment = Environment::REAL;
+        service.UpdateStatus(status, {});
+        service.UpdateStatus(status, {});
+        const auto session = service.Open();
+        uint64_t id = 0;
+        const auto call = [&](const std::string &op, const Json &args = Json::object()) {
+            return service.Handle(session, {{"v", 1}, {"id", ++id}, {"op", op}, {"args", args}});
+        };
+        assert(call("hello", {{"token", config.token}}).at("ok"));
+        assert(call("acquire").at("ok"));
+        const Json home = {{"state", "HOME"}};
+        const Json sit = {{"state", "HOME"}, {"sit_down", true}};
+        const Json seated = {{"mode", "seated"}};
+        assert(!call("startup", seated).at("ok"));
+        status.mode = Mode::POWER_OFF;
+        status.zero_ready = false;
+        service.UpdateStatus(status, {});
+        assert(call("startup", seated).at("ok") == seat);
+        if (seat) {
+            assert(service.Command().key == robot_base::kCommandSeatedStartup);
+            status.seated_startup = true;
+            service.UpdateStatus(status, {});
+            assert(service.StatusMessage(session).at("startup") == "seated");
+            assert(service.Command().key == 0);
+            assert(call("startup", {{"mode", "suspended"}}).at("ok"));
+            assert(service.Command().key == robot_base::kCommandSuspendedStartup);
+            status.seated_startup = false;
+            service.UpdateStatus(status, {});
+        }
+        status.environment = Environment::SIMULATION;
+        status.seated_startup = seat;
+        service.UpdateStatus(status, {});
+        assert(!std::filesystem::exists(signal));  // Hardware selection never requests a sim restart.
+        assert(!call("startup", {{"mode", "invalid"}}).at("ok"));
+        status.mode = Mode::DAMP;
+        service.UpdateStatus(status, {});
+        if (seat) {
+            using Phase = robot_base::PolicySwitchStatus::Phase;
+            assert(call("policy", {{"policy", "stand"}}).at("ok"));
+            status.policy_switch = {service.Command().policy_request_sequence, Phase::PREPARING, "stand", {}};
+            service.UpdateStatus(status, {});
+            assert(!call("state", home).at("ok"));
+            status.policy_switch.phase = Phase::READY;
+            service.UpdateStatus(status, {});
+            assert(!call("state", home).at("ok"));  // Still waiting for posture.
+        }
+        assert(!call("startup", seated).at("ok"));
+        status.seat_ready = seat;
+        service.UpdateStatus(status, {});
+        assert(service.Command().key == 0);  // No delayed execution of an earlier request.
+        assert(call("state", home).at("ok"));
+        assert(service.Command().key == 4);
+        status.mode = Mode::HOME;
+        status.seat_ready = false;
+        status.interaction.progress = 0;
+        service.UpdateStatus(status, {});
+        status.mode = Mode::RL;
+        service.UpdateStatus(status, {});
+        assert(!call("state", home).at("ok"));
+        status.seat_ready = seat;
+        status.active_policy = "other";
+        service.UpdateStatus(status, {});
+        assert(!call("state", sit).at("ok"));
+        status.active_policy = "stand";
+        service.UpdateStatus(status, {});
+        assert(!call("state", home).at("ok"));
+        assert(call("state", sit).at("ok") == seat);
+        if (!seat) continue;
+        assert(service.Command().key == robot_base::kCommandSitDown);
+        assert(call("velocity", {{"vx", 0.1}, {"vy", 0}, {"wz", 0}}).at("ok"));
+        assert(service.Snapshot().request.phase == "cancelled" && service.Command().key == 0);
+        assert(call("velocity", {{"vx", 0}, {"vy", 0}, {"wz", 0}}).at("ok"));
+        assert(call("state", sit).at("ok"));
+        service.MarkCommandSent();
+        // A delayed acknowledgement can arrive after 500 ms with feedback and control still valid.
+        std::this_thread::sleep_for(std::chrono::milliseconds(550));
+        service.Tick();
+        assert(service.Snapshot().request.phase == "accepted");
+        assert(service.Command().key == robot_base::kCommandSitDown);
+        status.mode = Mode::HOME;
+        status.interaction.progress = 0.9f;
+        service.UpdateStatus(status, {});
+        assert(service.Snapshot().request.phase == "completed" && service.Command().key == 0);
+        assert(!call("state", {{"state", "ZERO"}}).at("ok"));
+        status.interaction.progress = 1;
+        status.seat_ready = false;
+        service.UpdateStatus(status, {});
+        assert(!call("state", {{"state", "ZERO"}}).at("ok"));
+        status.seat_ready = true;
+        service.UpdateStatus(status, {});
+        assert(service.Command().key == 0);
+        assert(call("state", {{"state", "ZERO"}}).at("ok"));
+        status.mode = Mode::ZERO;
+        status.zero_ready = true;
+        service.UpdateStatus(status, {});
+        assert(!call("state", home).at("ok"));
+        assert(call("state", sit).at("ok"));
+        status.seat_ready = false;
+        service.UpdateStatus(status, {});
+        assert(service.Snapshot().request.phase == "cancelled" && service.Command().key == 0);
+        status.seat_ready = true;
+        service.UpdateStatus(status, {});
+        assert(service.Command().key == 0);
+        assert(call("state", sit).at("ok"));
+        status.mode = Mode::HOME;
+        service.UpdateStatus(status, {});
+        status.mode = Mode::POWER_OFF;
+        service.UpdateStatus(status, {});
+        assert(call("startup", {{"mode", "suspended"}}).at("ok"));
+        assert(service.StatusMessage(session).at("restarting"));
+        assert(!call("state", {{"state", "DAMP"}}).at("ok"));
+        std::string choice;
+        std::ifstream(signal) >> choice;
+        assert(choice == "suspended");
+        std::filesystem::remove(signal);
+    }
+}
+
 void TestEnvironment() {
     using namespace operator_service;  // NOLINT(build/namespaces)
     using Environment = robot_base::RuntimeEnvironment;
@@ -859,6 +997,7 @@ int main(int argc, char **argv) {
     TestAdministrator();
     TestTrajectory();
     TestEnvironment();
+    TestStartupModes();
     TestPlanner();
     using operator_service::Config;
     using operator_service::DecodeStatus;

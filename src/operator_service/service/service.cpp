@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <filesystem> // NOLINT(build/c++17): this module requires C++17.
+#include <fstream>
 #include <stdexcept>
 #include <utility>
 
@@ -312,6 +313,10 @@ Config LoadConfig(const std::string &path) {
         !std::isfinite(c.status_timeout) || c.status_timeout < 0.1 || !std::isfinite(c.request_timeout) ||
         c.request_timeout < 0.5 || c.lease_ms < 300 || c.lease_ms > 5000)
         throw std::runtime_error("invalid operator timing");
+    if (yaml.Contains("behavior_manager.seat.profile") && yaml.Contains("behavior_manager.seat.enabled_in")) {
+        c.seat_environments = robot_base::EnvironmentSet::FromYaml(yaml, "behavior_manager.seat.enabled_in");
+        if (const char *file = std::getenv("HUMANOID_SIM_STARTUP_FILE")) c.sim_startup_file = file;
+    }
     c.trajectory_enabled = yaml.Read<bool>("behavior_manager.trajectory.enabled").value_or(false);
     if (c.trajectory_enabled) {
         const auto file = yaml.Read<std::string>("behavior_manager.trajectory.catalog_file");
@@ -473,6 +478,20 @@ bool Service::ActionEnabled(const std::string &policy, const std::string &action
     if (catalog == config_.action_environments.end()) return true;
     const auto it = catalog->second.find(action);
     return it == catalog->second.end() || it->second.Allows(status_.environment);
+}
+bool Service::SeatEnabled() const {
+    return status_.environment != robot_base::RuntimeEnvironment::UNKNOWN &&
+        config_.seat_environments.Allows(status_.environment);
+}
+bool Service::CanSitDown() const {
+    using M = robot_base::ControlMode;
+    if (!SeatEnabled() || !status_.seat_ready || !status_.hmi_connected || fault_.active || fault_.latched)
+        return false;
+    if (status_.mode == M::ZERO) return status_.seated_startup && status_.zero_ready;
+    return status_.mode == M::RL && (status_.seated_startup ||
+        status_.environment == robot_base::RuntimeEnvironment::REAL) && status_.active_policy == "stand" &&
+        status_.interaction.phase == robot_base::InteractionStatus::Phase::IDLE &&
+        command_.vx == 0 && command_.vy == 0 && command_.wz == 0;
 }
 std::string Service::EnvironmentMessage(const std::string &item) const {
     return item + " is not enabled in the " + robot_base::RuntimeEnvironmentName(status_.environment) +
@@ -676,10 +695,15 @@ void Service::UpdateStatus(const robot_base::ControlStatus &status, const robot_
         if (result_.operation != "state") command_.key = 0;
     }
     if (result_.phase != "accepted") return;
-    if (result_.operation == "state") {
+    if (result_.operation == "startup") {
+        if (status.mode != robot_base::ControlMode::POWER_OFF) Finish("rejected", "startup mode locked");
+        else if (status.seated_startup == (pending_target_ == "seated")) Finish("completed", "startup mode changed");
+    } else if (result_.operation == "state") {
         if (pending_target_ == StateName(status.mode) && (status.mode != source_mode_ || command_sent_))
             Finish("completed", "control entered requested state");
         else if (status.mode != source_mode_) Finish("rejected", "control entered a different state");
+        else if (command_.key == robot_base::kCommandSitDown && !CanSitDown())
+            Finish("cancelled", "seat return prerequisites changed");
     } else if (result_.operation == "policy" &&
         status.policy_switch.sequence == command_.policy_request_sequence &&
         status.policy_switch.policy == pending_target_) {
@@ -831,6 +855,13 @@ Status Service::Snapshot(uint64_t session) const {
 }
 Json Service::StatusMessage(uint64_t session) const {
     auto message = Encode(Snapshot(session));
+    if (SeatEnabled()) {
+        message["startup"] = status_.seated_startup ? "seated" : "suspended";
+        message["seat_ready"] = status_.seat_ready;
+        message["startup_switchable"] = !restarting_ &&
+            (status_.environment == robot_base::RuntimeEnvironment::REAL || !config_.sim_startup_file.empty());
+        message["restarting"] = restarting_;
+    }
     const auto viewer = sessions_.find(session);
     message["admin"] = viewer != sessions_.end() && viewer->second.admin;
     message["admin_login_pending"] = session != 0 && login_session_ == session;
@@ -1030,6 +1061,8 @@ Json Service::Handle(uint64_t session, const Json &request) {
                 return fail("bad_request", "invalid velocity or validity period");
             if (result_.phase == "accepted" && result_.operation == "policy")
                 return ReplyTo(id, true, "ok", "stopping for policy switch");
+            if (command_.key == robot_base::kCommandSitDown && (vx != 0 || vy != 0 || wz != 0))
+                Finish("cancelled", "motion input cancelled pending seat return");
             if (motion_rearm_sequence_ != 0) {
                 // Only an explicit neutral input from the current owner confirms this episode.
                 // Neither automatic zeroing nor clamping a nonzero request to zero is a confirmation.
@@ -1063,13 +1096,46 @@ Json Service::Handle(uint64_t session, const Json &request) {
         if (result_.phase == "accepted" && !priority)
             return fail("busy", "waiting for control to confirm previous request");
         if (fault_.latched && !priority && op != "ack") return fail("fault", "fault is latched");
-        if (op == "state") {
+        if (restarting_ && !(op == "state" && target == "POWER_OFF"))
+            return fail("busy", "simulation is restarting");
+        if (op == "startup") {
+            const auto choice = args.value("mode", "");
+            if (choice != "seated" && choice != "suspended") return fail("bad_request", "invalid startup mode");
+            if (!SeatEnabled() || status_.mode != M::POWER_OFF || fault_.active || !status_.hmi_connected)
+                return fail("not_ready", "startup mode requires healthy power off");
+            const bool seated = choice == "seated";
+            if (seated == status_.seated_startup) return ReplyTo(id, true, "ok", "startup mode unchanged");
+            if (status_.environment == robot_base::RuntimeEnvironment::SIMULATION) {
+                // Like the viewer's restart request, this goes only to the local sim supervisor.
+                const auto &file = config_.sim_startup_file;
+                if (file.empty()) return fail("unavailable", "simulation launcher required");
+                std::ofstream out(file + ".tmp");
+                out << choice << '\n';
+                out.close();
+                std::error_code error;
+                if (out) std::filesystem::rename(file + ".tmp", file, error);
+                if (!out || error) return fail("unavailable", "simulation restart failed");
+                restarting_ = true;
+                return ReplyTo(id, true, "ok", "simulation is restarting");
+            }
+            command_.key = seated ? robot_base::kCommandSeatedStartup : robot_base::kCommandSuspendedStartup;
+            pending_target_ = choice;
+        } else if (op == "state") {
             const auto mode = status_.mode;
             int key = 0;
             if (target == "POWER_OFF") key = -1;
             if (target == "DAMP" && mode != M::SAFETY) key = 1;
-            if (target == "HOME" && mode == M::DAMP) key = 4;
-            if (target == "ZERO" && mode == M::HOME) key = 2;
+            const bool sit_down = target == "HOME" && args.value("sit_down", false);
+            // A generic HOME shortcut (e.g. from a gamepad) must never start a descent.
+            if (target == "HOME" && !sit_down && mode == M::DAMP &&
+                (!status_.seated_startup || (SeatEnabled() && status_.seat_ready))) key = 4;
+            if (sit_down && CanSitDown()) {
+                ClearVelocity(true);
+                key = robot_base::kCommandSitDown;
+            }
+            if (target == "ZERO" && mode == M::HOME &&
+                (!status_.seated_startup || (SeatEnabled() && status_.seat_ready && status_.active_policy == "stand" &&
+                    status_.interaction.progress >= 1))) key = 2;
             const auto active_mode = config_.trajectory_enabled ? "TRAJECTORY" : "RL";
             if (target == active_mode && mode == M::ZERO && status_.zero_ready) key = 3;
             if (priority) ClearInput("priority state requested", true);
@@ -1185,7 +1251,11 @@ Json Service::Handle(uint64_t session, const Json &request) {
         }
         result_ = {result_.sequence + 1, op, op == "reference_start" ? "sent" : "accepted", "request sent to control"};
         command_sent_ = false;
-        request_until_ = Now() + config_.request_timeout;
+        // Allow one in-flight source status and the next confirmation. Never queue a
+        // descent for the full policy loading timeout when feedback remains healthy.
+        const double timeout = command_.key == robot_base::kCommandSitDown ?
+            std::min(config_.request_timeout, 2 * config_.status_timeout) : config_.request_timeout;
+        request_until_ = Now() + timeout;
         runtime_logging::Log(runtime_logging::Level::kInfo,
             "operator request #" + std::to_string(result_.sequence) + " " + op + " session=" + std::to_string(session) +
                 (pending_target_.empty() ? "" : " target=" + pending_target_));

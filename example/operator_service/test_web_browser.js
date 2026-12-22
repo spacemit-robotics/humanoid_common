@@ -36,8 +36,84 @@ const catalog = {robot: "Robot · 离线界面测试", policies: [
     fast_limits: {vx: 1.5, vy: 0.6, wz: 1}, acceleration: {vx: 1, vy: 1, wz: 2},
     deceleration: {vx: 2.5, vy: 0.5, wz: 2.5}}};
 
+async function checkFullAudio(page, status, emit, name, width) {
+    const panel = page.locator("#full-audio");
+    const devices = [
+        {name: "internal", label: "内置扬声器", serial: "1"},
+        {name: "usb", label: "会议室 USB 扬声器", serial: "2"}
+    ];
+    let speechFailed = false;
+    await page.route("**/voice/api/full-audio?*", route => {
+        const {kind, payload} = route.request().postDataJSON();
+        if (kind === "tts") {
+            if (speechFailed) return route.fulfill({json: {played: true, voice: "test"}});
+            speechFailed = true;
+            return route.fulfill({status: 503, json: {error: "朗读暂不可用"}});
+        }
+        return route.fulfill({json: {devices, default: payload.device || "internal",
+            volume_percent: payload.volume_percent ?? (payload.device === "usb" ? 105 : 35), muted: false}});
+    });
+    Object.assign(status, {admin: true, environment: "real", state: "POWER_OFF"});
+    emit();
+    await panel.waitFor({state: "visible"});
+    await page.locator("#audio-refresh").click();
+    await page.waitForFunction(() => document.getElementById("audio-device").options.length === 2);
+    for (const size of [width, 320, 1200]) {
+        await page.setViewportSize({width: size, height: 844});
+        if (output) {
+            await fs.mkdir(output, {recursive: true});
+            await panel.screenshot({path: path.join(output, `${name}-audio-${size}.png`)});
+        }
+        assert(await panel.evaluate(el => el.scrollWidth <= el.clientWidth), "audio fits the console");
+        for (const [field, action] of [["device", "select"], ["volume", "set"], ["text", "speak"]]) {
+            const input = await page.locator("#audio-" + field).boundingBox();
+            const button = await page.locator("#audio-" + action).boundingBox();
+            assert(input && button && Math.abs(input.y - button.y) < 4 && input.x + input.width < button.x,
+                `audio ${field} and its action share a row at ${size}px`);
+        }
+    }
+    await page.setViewportSize({width, height: 844});
+    status.environment = "sim"; emit();
+    await page.waitForFunction(() => document.getElementById("connection").textContent.includes("仿真"));
+    assert(!await panel.isVisible(), "a FULL owner must not see hardware audio in simulation");
+    status.environment = "real"; emit();
+    await panel.waitFor({state: "visible"});
+    assert(await page.locator("#audio-set").isDisabled(), "discard stale device state on return");
+    assert.equal(await panel.locator("output").textContent(), "—");
+    await page.locator("#audio-refresh").click();
+    await page.locator("#audio-device").selectOption({label: "会议室 USB 扬声器"});
+    assert(await page.locator("#audio-set").isDisabled(), "switch before changing another output");
+    await page.locator("#audio-select").click();
+    const slider = page.getByRole("slider", {name: "音量"});
+    await page.waitForFunction(() => !document.getElementById("audio-volume").disabled);
+    assert.equal(await panel.locator("output").textContent(), "105%", "show the actual output above the write limit");
+    assert(await page.locator("#audio-set").isDisabled(), "unchanged volume needs no write");
+    await slider.fill("63");
+    assert.equal(await panel.locator("output").textContent(), "63%");
+    const sent = page.waitForRequest(req => req.url().includes("/voice/api/full-audio"));
+    await page.locator("#audio-set").click();
+    assert.deepEqual((await sent).postDataJSON().payload,
+        {action: "set_volume", device: "usb", serial: "2", volume_percent: 63});
+    await page.waitForFunction(() => !document.getElementById("audio-volume").disabled);
+    assert(await page.locator("#audio-set").isDisabled(), "volume change acknowledged");
+    await page.locator("#audio-text").fill("欢迎");
+    await page.locator("#audio-speak").click();
+    await page.locator("#audio-retry").waitFor({state: "visible"});
+    await page.locator("#audio-text").fill("新的文本");
+    const retry = page.waitForRequest(req => req.url().includes("/voice/api/full-audio"));
+    await page.locator("#audio-retry").click();
+    assert.equal((await retry).postDataJSON().payload.text, "欢迎");
+    await page.locator("#audio-retry").waitFor({state: "hidden"});
+    status.environment = "unknown"; emit();
+    await panel.waitFor({state: "hidden"});
+    Object.assign(status, {admin: false, state: "RL"});
+    delete status.environment;
+    emit();
+    await page.waitForFunction(() => document.getElementById("state").textContent === "RL");
+}
+
 async function exercise(browser, name, width, app, direct = false) {
-    const clientCatalog = {...catalog,
+    const clientCatalog = {...catalog, full_audio: true,
         policies: catalog.policies.map(policy => ({...policy, client_smoothing: !direct}))};
     const context = await browser.newContext({viewport: {width, height: 844},
         hasTouch: true, isMobile: true, ...(app ? {userAgent: "Android SpaceMITOperatorApp"} : {})});
@@ -107,6 +183,7 @@ async function exercise(browser, name, width, app, direct = false) {
         status.owner = ""; emit();
         await page.waitForFunction(() => document.getElementById("owner").textContent === "无人持有");
         await page.locator("#acquire").click();
+        await checkFullAudio(page, status, emit, name, width);
         await page.locator('[data-view="motion"]').click();
         await page.waitForFunction(() => !document.getElementById("direction-w").disabled);
         assert.equal(sent.find(r => r.op === "hello").args.name, app ? "android" : "web");

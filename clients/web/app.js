@@ -525,7 +525,7 @@ function render() {
   forum?.(full && status.state === "RL" && !!catalog?.full_audio,
     {policy:status?.policy, request:status?.request, interaction:status?.interaction, actions:actions.map(a => a.key)},
     !!(busy || actionBusy || engaged));
-  fullAudio?.(full && !!catalog?.full_audio);
+  fullAudio?.(full && status.environment === "real" && !!catalog?.full_audio);
   booth?.update(catalog?.booth, !!(online && status?.admin && owns && trajectory &&
     document.body.dataset.mode === "control" && !document.hidden && !suspended && !fault?.active && !fault?.latched && status.state === "TRAJECTORY"),
     !$("start-action").disabled, status?.request);

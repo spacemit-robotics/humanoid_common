@@ -728,13 +728,26 @@ int main(int argc, char *argv[]) {
         all_ok = false;
     }
 
+    for (int key : {1, 4, 2}) {
+        robot_base::Command seat;
+        seat.key = key;
+        seat.seat_request_sequence = 0x123456789abcdef0ULL;
+        const bool sent = hmi->SendCommandV2(seat, 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (!sent || !control->RecvCommandV2(recv_hmi, recv_fault_ack_sequence) ||
+            recv_hmi.key != key || recv_hmi.seat_request_sequence != seat.seat_request_sequence ||
+            recv_hmi.policy_request_sequence || recv_hmi.motion_rearm_sequence) {
+            std::cerr << "[test] seated request sequence lost or misrouted\n";
+            all_ok = false;
+        }
+    }
     robot_base::Command neutral_cmd;
     neutral_cmd.motion_rearm_sequence = 0x123456789abcdef0ULL;
     bool neutral_ok = hmi->SendCommandV2(neutral_cmd, 0);
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
     neutral_ok = neutral_ok && control->RecvCommandV2(recv_hmi, recv_fault_ack_sequence) &&
         recv_hmi.switch_policy.empty() && recv_hmi.policy_request_sequence == 0 &&
-        recv_hmi.motion_rearm_sequence == neutral_cmd.motion_rearm_sequence;
+        recv_hmi.motion_rearm_sequence == neutral_cmd.motion_rearm_sequence && recv_hmi.seat_request_sequence == 0;
     all_ok = all_ok && neutral_ok;
     std::cout << "[test] 中立速度确认序号: " << (neutral_ok ? "通过" : "失败") << "\n";
 

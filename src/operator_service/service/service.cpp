@@ -501,6 +501,7 @@ void Service::Finish(const std::string &phase, const std::string &message) {
     result_.phase = phase;
     result_.message = message;
     command_.key = 0;
+    command_.seat_request_sequence = 0;
     command_.switch_policy.clear();
     command_.policy_request_sequence = 0;
     acknowledge_sequence_ = 0;
@@ -1155,6 +1156,12 @@ Json Service::Handle(uint64_t session, const Json &request) {
             if (key == 3 && !config_.trajectory_enabled && !PolicyEnabled(status_.active_policy))
                 return fail("unavailable", EnvironmentMessage("policy " + status_.active_policy));
             command_.key = key;
+            // Allocate once per accepted request, not per heartbeat. A restarted
+            // service on the same host continues on the same monotonic clock.
+            if (status_.seated_startup && ((key == 1 && mode == M::POWER_OFF) || key == 4 || key == 2)) {
+                command_.seat_request_sequence = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+            }
             source_mode_ = mode;
             pending_target_ = target;
         } else if (op == "policy") {

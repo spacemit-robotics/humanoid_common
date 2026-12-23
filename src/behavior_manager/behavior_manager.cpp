@@ -38,6 +38,7 @@
 #include "policy_adapter/policy_adapter.h"
 #include "policy_availability.h"
 #include "runtime_logger.h"
+#include "runtime_timing.h"
 #include "state_factory.h"     // 内部实现，位于 src/
 namespace behavior_manager {
 
@@ -281,7 +282,10 @@ public:
     bool seated_startup = false;
     bool adjusting_seat = false;
     bool return_from_suspended = false;
-    int blocked_seat_key = 0;
+    bool seat_release_required = false;
+    uint64_t last_seat_request = 0;
+    runtime_timing::ProgressWatchdog seat_feedback;
+    double seat_feedback_timeout_s = 0.0;
     double seat_still_s = 0;
 
     // Swap prebuilt, inactive states only. No profile I/O or policy rebuild in Step().
@@ -1074,6 +1078,12 @@ public:
             seat_environments = robot_base::EnvironmentSet::FromYaml(yaml_file, "behavior_manager.seat.enabled_in");
             const auto config = YAML::LoadFile(robot_dir + "/" + *profile);
             seat = LoadSeatPosture(config, zero_transition_config.joint_names);
+            const double timeout = yaml_file.Read<double>("behavior_manager.safety.driver_state_timeout_s")
+                .value_or(0.05);
+            const double dt = yaml_file.Read<double>("behavior_manager.control_dt").value_or(0.02);
+            if (!std::isfinite(timeout) || timeout <= 0 || !std::isfinite(dt) || dt <= 0)
+                throw std::runtime_error("invalid control period or driver state timeout");
+            seat_feedback_timeout_s = std::max(2 * dt, timeout);
             if (seat->damp_max_rear_pitch > 0 &&
                 (safety_monitor.max_roll <= 0 || safety_monitor.max_pitch <= 0 ||
                 seat->recovery_tilt_limits[0] >= safety_monitor.max_roll ||
@@ -1364,13 +1374,18 @@ void BehaviorManagerClass::Step(float control_dt, float rl_dt) {
                 robot_base::FaultCodeName(impl_->fault.code));
         current = impl_->fsm.CurrentState();
     }
-    // The runtime replays the last HMI packet every tick. A refused request must
-    // not enable damping or start a recovery later while someone is repositioning the robot.
+    // Consume a numbered request once, even when refused. A late copy after
+    // release must not be mistaken for a new press, including after a mode change.
     auto &key = impl_->command.key;
     const bool seat_start_request = (current == StateName::POWER_OFF && key == 1) ||
         (current == StateName::DAMP && key == 4) || (current == StateName::HOME && key == 2);
-    if (impl_->seated_startup && seat_start_request && !SeatReady()) {
-        impl_->blocked_seat_key = key;
+    const auto sequence = impl_->command.seat_request_sequence;
+    if (sequence && (key == 1 || key == 4 || key == 2)) {
+        if (sequence <= impl_->last_seat_request || !impl_->seated_startup || !seat_start_request) key = 0;
+        impl_->last_seat_request = std::max(sequence, impl_->last_seat_request);
+    }
+    if (key && impl_->seated_startup && seat_start_request && !SeatReady()) {
+        impl_->seat_release_required = true;
         key = 0;
     }
     if (impl_->fault.latched && current == StateName::POWER_OFF &&
@@ -1605,10 +1620,12 @@ void BehaviorManagerClass::Step(float control_dt, float rl_dt) {
 void BehaviorManagerClass::SetSensorData(const robot_base::RobotData &data) {
     impl_->sensor = data;
     impl_->sensor_received = true;
+    if (impl_->seat) impl_->seat_feedback.Observe(data.time, runtime_timing::Clock::now());
 }
 
 void BehaviorManagerClass::SetSensorFault(const robot_base::FaultStatus &fault) {
     impl_->sensor_fault = fault;
+    if (fault.active) impl_->seat_feedback.Reset();
 }
 
 void BehaviorManagerClass::SetCommand(const robot_base::Command &cmd) {
@@ -1616,9 +1633,8 @@ void BehaviorManagerClass::SetCommand(const robot_base::Command &cmd) {
 }
 
 void BehaviorManagerClass::SetCommand(const robot_base::Command &cmd, bool hmi_connected) {
-    // Only a change in operator input releases a refused key. Neither Step's
-    // local suppression nor a neutral command synthesized on timeout counts.
-    if (hmi_connected && cmd.key != impl_->blocked_seat_key) impl_->blocked_seat_key = 0;
+    // Neither another key nor a locally synthesized timeout is a release.
+    if (hmi_connected && cmd.key == 0) impl_->seat_release_required = false;
     impl_->command = cmd;
     if (impl_->motion_rearm_sequence != 0 && cmd.motion_rearm_sequence == impl_->motion_rearm_sequence &&
         cmd.key == 0 && cmd.switch_policy.empty() && cmd.vx == 0 && cmd.vy == 0 && cmd.wz == 0 &&
@@ -1768,7 +1784,11 @@ bool BehaviorManagerClass::SeatedStartup() const {
 }
 
 bool BehaviorManagerClass::SeatReady() const {
-    if (!impl_->SeatEnabled() || impl_->fault.latched) return false;
+    if (!impl_->SeatEnabled() || impl_->fault.latched || impl_->sensor_fault.active ||
+        (impl_->sensor_fault.latched && !impl_->IsAcknowledgedSensorFault(impl_->sensor_fault)) ||
+        !impl_->seat_feedback.HasValue() ||
+        impl_->seat_feedback.Expired(runtime_timing::Clock::now(), impl_->seat_feedback_timeout_s) ||
+        impl_->sensor.joint_pos.size() != impl_->zero_transition_config.joint_names.size()) return false;
     const auto mode = impl_->fsm.CurrentState();
     if (mode == StateName::RL) {
         // Only the seat simulation has a stool. On hardware the operator supplies it.
@@ -1776,7 +1796,7 @@ bool BehaviorManagerClass::SeatReady() const {
             impl_->seat_still_s >= 0.4;
     }
     if (!impl_->seated_startup) return false;
-    if (impl_->blocked_seat_key) return false;
+    if (impl_->seat_release_required) return false;
     if (mode == StateName::POWER_OFF) {
         // Opted-in profiles defer the recovery posture check until HOME.
         return impl_->sensor_received &&

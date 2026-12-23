@@ -549,6 +549,7 @@ int main(int argc, char *argv[]) {
         if (!hmi_connected) {
             // HMI 退出或链路中断后不保留旧速度和一次性请求。
             cmd.key = 0;
+            cmd.seat_request_sequence = 0;
             cmd.vx = 0.0f;
             cmd.vy = 0.0f;
             cmd.wz = 0.0f;

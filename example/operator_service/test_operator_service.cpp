@@ -524,9 +524,21 @@ void TestStartupModes() {
             assert(service.Command().key == 0);
             assert(call("state", damp).at("ok"));
             assert(service.Command().key == 1);
+            const auto refused = service.Command().seat_request_sequence;
+            service.MarkCommandSent();
+            service.Tick();
+            assert(refused && service.Command().seat_request_sequence == refused);
             status.seat_ready = false;
             service.UpdateStatus(status, {});
             assert(service.Snapshot().request.phase == "cancelled" && service.Command().key == 0);
+            assert(service.Command().seat_request_sequence == 0);
+            status.seat_ready = true;
+            service.UpdateStatus(status, {});
+            assert(service.Command().key == 0);
+            assert(call("state", damp).at("ok"));
+            assert(service.Command().seat_request_sequence > refused);
+            status.seat_ready = false;
+            service.UpdateStatus(status, {});
             assert(call("startup", {{"mode", "suspended"}}).at("ok"));
             assert(service.Command().key == robot_base::kCommandSuspendedStartup);
             status.seated_startup = false;
@@ -555,6 +567,7 @@ void TestStartupModes() {
         assert(service.Command().key == 0);  // No delayed execution of an earlier request.
         assert(call("state", home).at("ok"));
         assert(service.Command().key == 4);
+        assert((service.Command().seat_request_sequence != 0) == seat);
         status.mode = Mode::HOME;
         status.seat_ready = false;
         status.interaction.progress = 0;
@@ -595,6 +608,7 @@ void TestStartupModes() {
         service.UpdateStatus(status, {});
         assert(service.Command().key == 0);
         assert(call("state", {{"state", "ZERO"}}).at("ok"));
+        assert(service.Command().seat_request_sequence != 0);
         status.mode = Mode::ZERO;
         status.zero_ready = true;
         service.UpdateStatus(status, {});

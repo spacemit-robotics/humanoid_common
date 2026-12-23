@@ -171,8 +171,10 @@ bool TransportPacketImpl::SendCommandV2(const robot_base::Command &cmd,
     p.wz = cmd.wz;
     p.acknowledge_fault_sequence = acknowledge_fault_sequence;
     std::strncpy(p.switch_policy, cmd.switch_policy.c_str(), sizeof(p.switch_policy) - 1);
-    // An empty switch_policy uses the v8 sequence slot for a motion re-arm acknowledgement.
+    // The v8 sequence slot is shared by mutually exclusive operations.
     p.policy_request_sequence = cmd.switch_policy.empty() ? cmd.motion_rearm_sequence : cmd.policy_request_sequence;
+    if (cmd.switch_policy.empty() && (cmd.key == 1 || cmd.key == 4 || cmd.key == 2))
+        p.policy_request_sequence = cmd.seat_request_sequence;
     p.interaction_sequence = cmd.interaction.sequence;
     p.interaction_operation = static_cast<uint8_t>(cmd.interaction.operation);
     std::strncpy(p.interaction_action, cmd.interaction.action.c_str(),
@@ -203,7 +205,9 @@ bool TransportPacketImpl::RecvCommandV2(robot_base::Command &cmd,
     acknowledge_fault_sequence = p.acknowledge_fault_sequence;
     cmd.switch_policy = DecodeText(p.switch_policy);
     cmd.policy_request_sequence = cmd.switch_policy.empty() ? 0 : p.policy_request_sequence;
-    cmd.motion_rearm_sequence = cmd.switch_policy.empty() ? p.policy_request_sequence : 0;
+    const bool seat_key = cmd.switch_policy.empty() && (cmd.key == 1 || cmd.key == 4 || cmd.key == 2);
+    cmd.seat_request_sequence = seat_key ? p.policy_request_sequence : 0;
+    cmd.motion_rearm_sequence = !seat_key && cmd.switch_policy.empty() ? p.policy_request_sequence : 0;
     cmd.interaction.sequence = p.interaction_sequence;
     cmd.interaction.operation =
         static_cast<robot_base::InteractionRequest::Operation>(

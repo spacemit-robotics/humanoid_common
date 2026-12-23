@@ -348,6 +348,7 @@ struct Command {
     InteractionRequest interaction;
     PlannerRequest planner;
     uint64_t motion_rearm_sequence = 0;  ///< Confirms neutral input for the reported velocity interlock.
+    uint64_t seat_request_sequence = 0;  ///< 同一次坐姿上电、复位或起身请求的重发共用序号，零用于旧调用方
 };
 
 /**

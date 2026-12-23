@@ -107,6 +107,8 @@ mm
 
 ### 运行测试
 
+`test_policy_adapter` 的内置 ONNX 测试模型显式使用 CPU，以便在未开放 K3 AI 核的环境中验证适配逻辑。传入 `YAML ROBOT_DIR POLICY_NAME` 时，额外加载的策略仍按 YAML 的推理配置运行。
+
 ```bash
 cd ~/spacemit_robot
 ./output/staging/bin/test_behavior application/native/humanoid_unitree_g1/config/g1.yaml

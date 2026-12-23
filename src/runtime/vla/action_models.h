@@ -27,6 +27,9 @@ bool HasInferenceLibrary();
  */
 std::unique_ptr<ActionModel> LoadInferenceModel(const robot_base::YamlFile &yaml);
 
+/** @brief 按 model.warmup 配置做一次离线推理，校验并丢弃结果。未配置时返回 false。 */
+bool WarmupInferenceModel(const robot_base::YamlFile &yaml, const BridgeConfig &config, ActionModel &model);
+
 /**
  * @brief 按顺序回放 NPZ 文件中记录的动作段，不看输入
  *

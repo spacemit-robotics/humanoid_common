@@ -267,6 +267,34 @@ public:
     bool fail = false;
 };
 
+void TestWarmup() {
+    ScriptedModel model;
+    const auto warmup = [&](const std::string &options) {
+        const TempFile file(".yaml");
+        std::ofstream(file.Path()) << kRobot << Runtime("warmup", options) << kMapping;
+        const auto yaml = robot_base::YamlFile::Load(file.Path());
+        return vla_runtime::WarmupInferenceModel(yaml, BridgeConfig::FromYaml(yaml), model);
+    };
+    Require(!warmup("") && model.calls.empty(), "warmup must be opt-in");
+    Require(warmup("  model:\n    warmup: {width: 32, height: 24, instruction: stand still}\n"),
+        "configured warmup must run");
+    Require(model.calls.size() == 1, "warmup must run exactly once");
+    const auto &call = model.calls.front();
+    Require(call.camera == "ego_view" && call.width == 32 && call.first_pixel == 0 &&
+        call.instruction == "stand still" && call.state.at("hand") == std::vector<float>(2) &&
+        call.state.at("gravity") == std::vector<float>({0, 0, -1}), "warmup must use neutral input");
+    for (const auto &options : {"{width: 0, height: 24, instruction: test}",
+            "{width: 65536, height: 65536, instruction: test}", "{width: 32, height: 24}"}) {
+        bool rejected = false;
+        try {
+            warmup(std::string("  model:\n    warmup: ") + options + "\n");
+        } catch (const std::runtime_error &) {
+            rejected = true;
+        }
+        Require(rejected && model.calls.size() == 1, "invalid warmup must fail before prediction");
+    }
+}
+
 struct Rig {
     explicit Rig(const std::string &tag, const std::string &timing = "")
         : camera(Endpoint(tag + "_camera")), states(Endpoint(tag + "_state")),
@@ -551,6 +579,7 @@ int main() {
     try {
         TestConfiguration();
         TestMapping();
+        TestWarmup();
         TestExchange();
         TestModelFiles();
         TestReplay();

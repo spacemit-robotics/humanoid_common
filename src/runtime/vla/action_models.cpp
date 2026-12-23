@@ -124,6 +124,29 @@ bool HasInferenceLibrary() {
 #endif
 }
 
+bool WarmupInferenceModel(const robot_base::YamlFile &yaml, const BridgeConfig &config, ActionModel &model) {
+    const std::string base = "vla_runtime.model.warmup";
+    if (!yaml.Contains(base)) return false;
+    perception::CameraFrame frame;
+    frame.width = yaml.Read<int>(base + ".width").value_or(0);
+    frame.height = yaml.Read<int>(base + ".height").value_or(0);
+    if (frame.width <= 0 || frame.height <= 0 ||
+        static_cast<std::size_t>(frame.width) > perception::kCameraMaxPixels / frame.height)
+        throw std::runtime_error("[vla_runtime] invalid warmup image size");
+    const auto instruction = yaml.Read<std::string>(base + ".instruction").value_or("");
+    if (instruction.empty() || instruction.size() > brain_link::kMaxInstructionBytes)
+        throw std::runtime_error("[vla_runtime] invalid warmup instruction");
+    frame.rgb.resize(3U * frame.width * frame.height);
+    brain_link::RobotStateSample sample;
+    sample.joint_pos.resize(brain_link::kMaxJoints);
+    sample.aux_joint_pos.resize(brain_link::kMaxAuxiliaryJoints);
+    std::map<std::string, std::vector<float>> state;
+    BuildModelState(config, sample, state);
+    brain_link::ActionChunk discarded;
+    FillChunk(config, model.Predict({frame, config.model_camera, state, instruction}), discarded);
+    return true;
+}
+
 std::unique_ptr<ActionModel> LoadInferenceModel(const robot_base::YamlFile &yaml) {
 #ifdef HAS_LIBVLA
     const std::string base = "vla_runtime.model";

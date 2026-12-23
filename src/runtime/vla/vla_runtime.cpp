@@ -76,11 +76,18 @@ int main(int argc, char *argv[]) {
         std::unique_ptr<vla_runtime::ActionModel> model = replay.empty()
             ? vla_runtime::LoadInferenceModel(yaml_file)
             : vla_runtime::LoadReplayModel(replay, replay_latency_ms);
+        // Initialize lazy kernels before opening any action channel. Never consume a replay chunk.
+        const auto loaded = std::chrono::steady_clock::now();
+        const bool warmed = replay.empty() && vla_runtime::WarmupInferenceModel(yaml_file, config, *model);
         std::ostringstream ready;
         ready << "vla runtime started: " << (replay.empty() ? "model loaded in " : "replay loaded in ")
             << std::fixed << std::setprecision(1)
-            << std::chrono::duration<double>(std::chrono::steady_clock::now() - load_started).count()
-            << " s; camera " << config.camera_endpoint << ", robot state " << config.state_endpoint
+            << std::chrono::duration<double>(loaded - load_started).count() << " s";
+        if (warmed) {
+            ready << "; warmup " << std::chrono::duration<double>(std::chrono::steady_clock::now() - loaded).count()
+                << " s";
+        }
+        ready << "; camera " << config.camera_endpoint << ", robot state " << config.state_endpoint
             << ", action chunks on " << config.action_endpoint;
         vla_runtime::Bridge bridge(std::move(config), std::move(model));
 

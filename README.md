@@ -668,6 +668,10 @@ vla_runtime <config.yaml> --replay chunks.npz --replay-latency 400   # 回放记
 - 在 K3 上先按 `components/model_zoo/vla/README.md` 准备配套的 MTMD 依赖，在该目录
   `mm` 后再编译本包。`model.assets` 和 `model.auxiliary` 分别指向同一模型包的两个
   GGUF 文件。启动时检查两个路径，模型内容和配对由推理库校验。x86_64 或未链接推理库时使用回放。
+- 需要提前初始化推理内核时，可在 `vla_runtime.model` 下配置
+  `warmup: {width: 320, height: 240, instruction: "stand still"}`，尺寸与模型的相机输入一致。
+  发布通道建立前会用全黑 RGB 帧、直立基座和全零关节做一次推理，校验输出后丢弃。
+  预热失败会终止启动。没有该配置或指定 `--replay` 时跳过预热。
 - `--replay` 不加载模型：按顺序发布 NPZ 文件里的动作段，每个数组是一个输出字段，形状
   `[段数, 步数, 通道数]`、float32；`--replay-latency` 给出每段的耗时 (ms)。用完后进程退出。
   用于在没有推理硬件的机器上走通 相机流 → 配对 → 动作段 → 规划器 → 跟踪策略。

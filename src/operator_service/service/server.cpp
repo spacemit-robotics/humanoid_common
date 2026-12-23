@@ -136,8 +136,13 @@ public:
             lock_ = -1;
             throw std::runtime_error("cannot create connection file");
         }
-        const auto data = Json{{"v", 1}, {"endpoint", endpoint},
-            {"token", c.control_token.empty() ? c.token : c.control_token}, {"public_token", c.token}}.dump();
+        Json settings = {{"v", 1}, {"endpoint", endpoint},
+            {"token", c.control_token.empty() ? c.token : c.control_token}, {"public_token", c.token}};
+        if (c.managed_motion) {
+            settings["voice_token"] = c.voice_token;
+            settings["navigation_token"] = c.navigation_token;
+        }
+        const auto data = settings.dump();
         const bool ok =
             fchmod(fd, 0600) == 0 && write(fd, data.data(), data.size()) == static_cast<ssize_t>(data.size());
         close(fd);
@@ -178,6 +183,12 @@ void PreparePairing(Config *config) {
         throw std::runtime_error("credential, QR and connection files must be distinct paths");
     SecureParent(config->connection_file);
     config->token = PersistentSecret(config->credential_file);
+    if (config->managed_motion) {
+        const auto path = config->credential_file + ".navigation";
+        if (path == config->connection_file || path == config->qr_file)
+            throw std::runtime_error("navigation credential requires a separate path");
+        config->navigation_token = PersistentSecret(path);
+    }
     if (!config->admin_password_hash.empty()) {
         if (config->credential_file + ".control" == config->connection_file ||
             config->credential_file + ".control" == config->qr_file)
@@ -615,6 +626,10 @@ int Run(Config config, const std::string &yaml_path) {
         config.control_token = Secret();
     } else {
         PreparePairing(&config);
+    }
+    if (config.managed_motion) {
+        config.voice_token = Secret();
+        if (config.terminal_only) config.navigation_token = Secret();
     }
     const std::string host = config.bind_address == "0.0.0.0" ? "127.0.0.1" : config.bind_address;
     ConnectionFile file(config, "ws://" + host + ":" + std::to_string(config.port));

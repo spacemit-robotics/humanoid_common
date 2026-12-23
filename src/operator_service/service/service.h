@@ -42,6 +42,8 @@ struct Config {
     std::string hotspot_profile_uuid;
     std::string token;
     std::string control_token;
+    bool managed_motion = false;
+    std::string voice_token, navigation_token;
     std::string admin_password_hash;
     std::string connection_file;
     std::string credential_file;
@@ -111,7 +113,9 @@ private:
     std::string booth_ticket_, booth_text_;
     double booth_until_ = 0;
     uint64_t booth_sequence_ = 0;
+    enum class Source { Manual, Voice, Navigation };
     struct Session {
+        Source source = Source::Manual;
         bool from_hotspot = false;
         bool hotspot_login = false;
         bool authenticated = false;
@@ -125,6 +129,13 @@ private:
     Json ReplyTo(uint64_t id, bool ok, const std::string &code, const std::string &message,
         const Json &data = Json::object()) const;
     bool Online() const;
+    Source OwnerSource() const;
+    bool Neutral() const;
+    bool Settled(Source source) const;
+    bool VoiceReady() const;
+    bool CanResumeNavigation() const;
+    void RevokeVoice();
+    void UpdateAuthority();
     void CancelPendingPlannerStart();
     void ReleaseControl(const std::string &reason);
     void ClearInput(const std::string &reason, bool immediate);
@@ -150,6 +161,17 @@ private:
     std::map<uint64_t, Session> sessions_;
     uint64_t next_session_ = 0;
     uint64_t owner_ = 0;
+    uint64_t authority_revision_ = 1;
+    uint64_t voice_session_ = 0;
+    bool voice_armed_ = false;
+    uint64_t voice_grant_ = 0;
+    std::vector<std::string> voice_policies_;
+    double voice_until_ = 0;
+    bool navigation_paused_ = false;
+    std::optional<Source> returning_;
+    double neutral_since_ = 0;
+    double quiet_since_ = 0;
+    double quiet_at_ = 0;
     double lease_until_ = 0;
     double velocity_until_ = 0;
     double velocity_at_ = 0;

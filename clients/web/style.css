@@ -63,6 +63,9 @@ body[data-mode="voice"] :is(.page-heading, .status-band, .authority, .mobile-vie
 .owner-info > svg { width: 20px; height: 20px; color: #7d8a72; }
 .owner-info > div { display: flex; align-items: center; gap: 14px; }
 .owner-info span { color: var(--muted); font-size: 12px; }
+.authority, .authority-actions { flex-wrap: wrap; }
+#automation { color: var(--ink); }
+#takeover { background: #ffca86; border-color: #ffca86; color: #352109; }
 .owner-info strong { font-size: 13px; overflow-wrap: anywhere; }
 .workspace { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(310px, 1fr); gap: 40px; padding: 26px 0; align-items: start; }
 .operations { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 24px; }
@@ -301,7 +304,8 @@ body[data-trajectory="true"] .status-band { grid-template-columns: repeat(3, min
   .workspace { display: block; padding: 8px 0; }
   body[data-view="control"] .motion, body[data-view="motion"] .operations { display: none; }
   body[data-view="motion"] .page-heading, body[data-view="motion"] .status-band,
-  body[data-view="motion"] .authority { display: none; }
+  body[data-view="motion"] .authority:not([data-managed="true"]) { display: none; }
+  body[data-view="motion"] .authority[data-managed="true"] { padding: 4px 0; }
   .motion { max-width: 800px; margin: auto; display: grid; grid-template-columns: 190px minmax(0, 1fr); gap: 6px 24px; padding: 10px 16px; }
   .motion > :not(.direction-pad) { grid-column: 1; margin: 0; }
   .motion .section-heading { margin-bottom: 2px; }

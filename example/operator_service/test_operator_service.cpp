@@ -219,6 +219,128 @@ void TestRobotFeedback() {
     }
 }
 
+void TestManagedMotion() {
+    using namespace operator_service;  // NOLINT(build/namespaces)
+    using Phase = robot_base::InteractionStatus::Phase;
+    using Operation = robot_base::InteractionRequest::Operation;
+    Config config;
+    config.managed_motion = true;
+    config.token = "operator";
+    config.voice_token = "voice-test";
+    config.navigation_token = "navigation-test";
+    config.status_timeout = 5;
+    config.lease_ms = 5000;
+    config.joint_names = {"hip"};
+    config.policies.push_back({"walk", false, {-1, -1, -1}, {1, 1, 1}, {{"wave", "Wave"}}});
+    Service service(config);
+    robot_base::ControlStatus status;
+    status.mode = robot_base::ControlMode::RL;
+    status.active_policy = "walk";
+    status.hmi_connected = true;
+    service.UpdateStatus(status, {});
+    robot_base::RobotFeedback feedback;
+    feedback.available = feedback.fresh = feedback.has_base_imu = true;
+    feedback.stream_id = 1;
+    feedback.num_dof = 1;
+    const auto sample = [&](bool advance = true) {
+        service.UpdateStatus(status, {});
+        service.Tick();
+        ++feedback.packet_sequence;
+        if (advance) ++feedback.sequence;
+        feedback.received_at_unix_s = UnixTimeSeconds();
+        service.UpdateFeedback(feedback);
+        service.Tick();
+    };
+    const auto settle = [&]() {
+        sample();
+        std::this_thread::sleep_for(std::chrono::milliseconds(215));
+        sample();
+    };
+    uint64_t id = 0;
+    const auto call = [&](uint64_t session, const std::string &op, const Json &args = Json::object()) {
+        return service.Handle(session, {{"v", 1}, {"id", ++id}, {"op", op}, {"args", args}}).at("ok").get<bool>();
+    };
+    const auto web = service.Open(), second = service.Open(), voice = service.Open(), nav = service.Open();
+    const auto automation = [&]() { return service.StatusMessage(web).at("automation"); };
+    const auto revision = [&]() { return Json{{"revision", automation().at("revision")}}; };
+    const Json velocity = {{"vx", 0.3}, {"vy", 0}, {"wz", 0}};
+    const Json wave = {{"action", "wave"}};
+    settle();
+    assert(!call(web, "hello", {{"token", config.token}, {"name", "voice"}}));
+    assert(!call(web, "hello", {{"token", config.token}, {"name", "g1_ros_cmd_vel"}}));
+    assert(call(web, "hello", {{"token", config.token}}));
+    assert(call(second, "hello", {{"token", config.token}}));
+    assert(call(voice, "hello", {{"token", config.voice_token}}));
+    assert(call(nav, "hello", {{"token", config.navigation_token}}));
+    assert(call(voice, "voice_register", {{"policies", {"walk"}}}));
+    assert(call(web, "acquire"));
+    assert(!call(web, "cancel"));
+    assert(call(web, "release"));
+    // A velocity-only policy may never acknowledge a spurious cancel on manual release.
+    assert(service.Command().interaction.operation == Operation::NONE);
+    assert(!call(voice, "voice_grant", revision()));
+    assert(!call(voice, "acquire", revision()));
+    const auto before = revision();
+    assert(call(web, "voice_grant", before));
+    assert(!call(nav, "acquire", revision()));
+    assert(!call(voice, "acquire", before));
+    assert(call(voice, "acquire", revision()));
+    assert(!call(voice, "velocity", velocity));
+    assert(!call(voice, "state", {{"state", "POWER_OFF"}}));
+    assert(call(voice, "interaction", wave));
+    status.interaction.sequence = service.Command().interaction.sequence;
+    status.interaction.phase = Phase::PLAYING;
+    status.interaction.request_accepted = true;
+    sample();
+    assert(!call(web, "takeover", before));
+    assert(!call(nav, "takeover", revision()));
+    assert(call(web, "takeover", revision()));
+    assert(service.Snapshot(web).owns_control && automation().at("returning"));
+    assert(!call(second, "takeover", revision()));
+    assert(!call(voice, "renew") && !call(voice, "interaction", wave));
+    assert(service.Command().interaction.operation == Operation::CANCEL);
+    status.interaction.sequence = service.Command().interaction.sequence;
+    status.interaction.phase = Phase::BLEND_OUT;
+    sample();
+    assert(call(web, "renew") && !call(web, "velocity", velocity) && !call(web, "interaction", wave));
+    status.interaction.phase = Phase::FINISHED;
+    sample();
+    std::this_thread::sleep_for(std::chrono::milliseconds(215));
+    sample(false);  // Repeated transport packets cannot prove that motion settled.
+    assert(automation().at("returning"));
+    sample();
+    assert(!automation().at("returning") && call(web, "release"));
+    status.interaction.sequence = service.Command().interaction.sequence;
+    sample();
+    assert(!call(voice, "acquire", revision()));
+    assert(call(nav, "acquire", revision()));
+    assert(!call(nav, "interaction", wave));
+    assert(call(nav, "velocity", velocity));
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    sample();
+    assert(call(web, "takeover", revision()));
+    assert(service.Command().vx > 0);  // The input was revoked, the ramp is still decelerating.
+    assert(!call(nav, "velocity", velocity));
+    assert(call(web, "release"));
+    assert(!call(web, "navigation_resume", revision()));
+    assert(automation().at("braking"));
+    // A walking policy may step in place even after its velocity reference reaches zero.
+    feedback.joint_vel[0] = 2;
+    feedback.angular_velocity[2] = 0.5;
+    std::this_thread::sleep_for(std::chrono::milliseconds(90));
+    settle();
+    assert(!automation().at("can_grant") && automation().at("can_resume"));
+    assert(automation().at("navigation_paused") && !call(nav, "acquire", revision()));
+    const auto paused = revision();
+    assert(call(web, "navigation_resume", paused));
+    assert(!call(nav, "acquire", paused));
+    assert(call(nav, "acquire", revision()));
+    service.Disconnect(nav);
+    assert(automation().at("navigation_paused"));
+    service.Disconnect(voice);
+    assert(automation().at("voice") == "offline");
+}
+
 void TestTeleop() {
     using namespace operator_service;  // NOLINT(build/namespaces)
     Config config;
@@ -1136,6 +1258,7 @@ int main(int argc, char **argv) {
     TestHotspotProfile();
     TestHotspotLogin();
     TestRobotFeedback();
+    TestManagedMotion();
     TestTeleop();
     TestMotionRearm();
     TestAdministrator();

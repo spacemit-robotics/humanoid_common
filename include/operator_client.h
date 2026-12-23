@@ -37,6 +37,15 @@ public:
     // Requests are serialized, bounded and never automatically retried.
     // The caller renews its lease explicitly while actively operating.
     Reply AcquireControl();
+    // A navigation sample is valid only in the unblocked revision in which it arrived.
+    struct NavigationAccess {
+        uint64_t revision = 0;
+        bool inhibited = true;  // Discard a stream held across takeover until neutral or silence.
+        bool hold_idle = false;
+    };
+    NavigationAccess Navigation() const;
+    Reply AcquireNavigation(uint64_t revision);
+    static Connection ReadNavigationConnectionFile(const std::string &path);
     Reply RenewControl();
     Reply ReleaseControl();
     Reply RequestState(const std::string &state);

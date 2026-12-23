@@ -248,12 +248,14 @@ void TestManagedMotion() {
     feedback.available = feedback.fresh = feedback.has_base_imu = true;
     feedback.stream_id = 1;
     feedback.num_dof = 1;
-    const auto sample = [&](bool advance = true) {
+    const auto sample = [&](bool advance = true, double received = 0) {
         service.UpdateStatus(status, {});
         service.Tick();
         ++feedback.packet_sequence;
-        if (advance) ++feedback.sequence;
-        feedback.received_at_unix_s = UnixTimeSeconds();
+        if (advance) {
+            ++feedback.sequence;
+            feedback.received_at_unix_s = received > 0 ? received : UnixTimeSeconds();
+        }
         service.UpdateFeedback(feedback);
         service.Tick();
     };
@@ -284,6 +286,59 @@ void TestManagedMotion() {
     assert(call(web, "release"));
     // A velocity-only policy may never acknowledge a spurious cancel on manual release.
     assert(service.Command().interaction.operation == Operation::NONE);
+    assert(automation().at("can_grant"));
+
+    // The server drains control status before feedback. A brief excursion
+    // between driver samples must invalidate the previous quiet window.
+    status.vx = 0.2;
+    service.UpdateStatus(status, {});
+    status.vx = 0;
+    service.UpdateStatus(status, {});
+    assert(!automation().at("can_grant"));
+    sample();
+    const double first = feedback.received_at_unix_s;
+    std::this_thread::sleep_for(std::chrono::milliseconds(215));
+    sample(true, first + 0.05);  // 215 ms between arrivals, only 50 ms of measured quiet.
+    assert(!automation().at("can_grant"));
+    sample();
+    assert(automation().at("can_grant"));
+    sample(true, first + 0.02);  // A newer sequence with a regressing driver clock.
+    sample();  // Catching up to the old timestamp must not revive the old window.
+    assert(!automation().at("can_grant"));
+    settle();
+    assert(automation().at("can_grant"));
+    assert(call(voice, "status"));
+
+    status.interaction.phase = Phase::PLAYING;
+    service.UpdateStatus(status, {});
+    status.interaction.phase = Phase::IDLE;
+    service.UpdateStatus(status, {});
+    assert(!automation().at("can_grant"));
+    settle();
+    assert(automation().at("can_grant"));
+    assert(call(voice, "status"));
+
+    // Releasing a new velocity target before the next sample also breaks continuity.
+    assert(call(web, "acquire"));
+    assert(call(web, "velocity", {{"vx", 0.01}, {"vy", 0}, {"wz", 0}}));
+    assert(call(web, "release"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    service.Tick();
+    assert(service.Command().vx == 0 && !automation().at("can_grant"));
+    settle();
+    assert(automation().at("can_grant"));
+
+    // An action may be rejected before a single new driver sample arrives.
+    assert(call(web, "acquire"));
+    assert(call(web, "interaction", wave));
+    status.interaction.sequence = service.Command().interaction.sequence;
+    service.UpdateStatus(status, {});
+    assert(call(web, "release"));
+    assert(!automation().at("can_grant"));
+    settle();
+    assert(automation().at("can_grant"));
+    assert(call(voice, "status"));
+
     assert(!call(voice, "voice_grant", revision()));
     assert(!call(voice, "acquire", revision()));
     const auto before = revision();
@@ -332,7 +387,10 @@ void TestManagedMotion() {
     assert(call(web, "renew") && !call(web, "velocity", velocity) && !call(web, "interaction", wave));
     status.interaction.phase = Phase::FINISHED;
     sample();
+    const double finished = feedback.received_at_unix_s;
     std::this_thread::sleep_for(std::chrono::milliseconds(215));
+    sample(true, finished + 0.05);
+    assert(automation().at("returning"));
     sample(false);  // Repeated transport packets cannot prove that motion settled.
     assert(automation().at("returning"));
     sample();
@@ -345,6 +403,7 @@ void TestManagedMotion() {
     assert(call(nav, "velocity", velocity));
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
     sample();
+    const double before_takeover = feedback.received_at_unix_s;
     assert(call(web, "takeover", revision()));
     assert(service.Command().vx > 0);  // The input was revoked, the ramp is still decelerating.
     assert(!call(nav, "velocity", velocity));
@@ -355,6 +414,10 @@ void TestManagedMotion() {
     feedback.joint_vel[0] = 2;
     feedback.angular_velocity[2] = 0.5;
     std::this_thread::sleep_for(std::chrono::milliseconds(90));
+    sample(true, before_takeover);  // A buffered pre-takeover frame cannot start the new window.
+    std::this_thread::sleep_for(std::chrono::milliseconds(215));
+    sample();
+    assert(automation().at("braking") && !automation().at("can_resume"));
     settle();
     assert(!automation().at("can_grant") && automation().at("can_resume"));
     assert(automation().at("navigation_paused") && !call(nav, "acquire", revision()));

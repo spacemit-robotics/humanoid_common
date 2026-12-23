@@ -295,6 +295,22 @@ void TestLiveSwitch() {
         probe.manager.CurrentPolicySwitchStatus().phase == Phase::REJECTED,
         "a withdrawn numbered switch installed the pending policy");
 
+    probe.Request("chain", 33);
+    for (int i = 0; i < 2000 && probe.manager.CurrentPolicyName() != "good"; ++i) probe.Tick(1);
+    Require(probe.manager.CurrentPolicyName() == "good" &&
+        probe.manager.CurrentPolicySwitchStatus().phase == Phase::PREPARING,
+        "did not enter the running prerequisite");
+    probe.command = {};
+    probe.command.vx = 0.25F;
+    probe.Step();
+    Require(probe.manager.CurrentVelocity()[0] == probe.command.vx &&
+        probe.manager.CurrentPolicySwitchStatus().phase == Phase::REJECTED,
+        "withdrawing a running prerequisite suppressed manual control");
+    probe.Tick(120);
+    Require(probe.manager.CurrentPolicyName() == "good", "a withdrawn chain reached the final policy");
+
+    probe.Request("other", 34);
+    probe.Wait(Phase::READY);
     probe.Request("chain", 4);
     int prerequisite_ticks = 0;
     for (int i = 0; i < 2000 && probe.manager.CurrentPolicyName() != "chain"; ++i) {

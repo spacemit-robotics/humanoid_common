@@ -133,6 +133,7 @@ private:
     bool Online() const;
     Source OwnerSource() const;
     bool Neutral() const;
+    void ObserveMotion(bool restart = false);
     bool Settled(Source source) const;
     bool VoicePolicyReady() const;
     bool VoiceReady() const;
@@ -173,9 +174,13 @@ private:
     double voice_until_ = 0;
     bool navigation_paused_ = false;
     std::optional<Source> returning_;
-    double neutral_since_ = 0;
-    double quiet_since_ = 0;
-    double quiet_at_ = 0;
+    // Only driver samples captured after the latest neutral transition or handover qualify.
+    std::optional<double> neutral_after_unix_s_;
+    struct SampleTime {
+        double driver_unix_s = 0;
+        double arrival_s = 0;
+    };
+    SampleTime neutral_since_, quiet_since_, last_sample_;
     double lease_until_ = 0;
     double velocity_until_ = 0;
     double velocity_at_ = 0;

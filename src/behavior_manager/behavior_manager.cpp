@@ -279,6 +279,7 @@ public:
     robot_base::EnvironmentSet seat_environments{false, false};
     std::unique_ptr<State> alternate_home, alternate_zero;
     bool seated_startup = false;
+    bool adjusting_seat = false;
     bool return_from_suspended = false;
     int blocked_seat_key = 0;
     double seat_still_s = 0;
@@ -778,6 +779,13 @@ public:
         if (state != StateName::POWER_OFF && !fixed_base) {
             double roll_limit = safety_monitor.max_roll;
             double pitch_limit = safety_monitor.max_pitch;
+            // Use the same limit at preflight and while adjusting after POWER_OFF.
+            // Interrupting an active motion with DAMP keeps the normal protection.
+            if (state == StateName::DAMP && seated_startup && SeatEnabled() &&
+                (fsm.CurrentState() == StateName::POWER_OFF || adjusting_seat) &&
+                sensor.rpy[1] < 0 && seat->damp_max_rear_pitch > 0) {
+                pitch_limit = seat->damp_max_rear_pitch;
+            }
             if (state == StateName::RL && sensor.environment == robot_base::RuntimeEnvironment::SIMULATION) {
                 if (const auto limits = fsm.SimulationActionLimits()) {
                     roll_limit = (*limits)[0];
@@ -1066,6 +1074,11 @@ public:
             seat_environments = robot_base::EnvironmentSet::FromYaml(yaml_file, "behavior_manager.seat.enabled_in");
             const auto config = YAML::LoadFile(robot_dir + "/" + *profile);
             seat = LoadSeatPosture(config, zero_transition_config.joint_names);
+            if (seat->damp_max_rear_pitch > 0 &&
+                (safety_monitor.max_roll <= 0 || safety_monitor.max_pitch <= 0 ||
+                seat->recovery_tilt_limits[0] >= safety_monitor.max_roll ||
+                seat->recovery_tilt_limits[1] >= std::min(safety_monitor.max_pitch, seat->damp_max_rear_pitch)))
+                throw std::runtime_error("seat recovery must stay within damping and HOME attitude limits");
             alternate_home = CreateSeatState(config, *seat, false, home_lower, home_upper);
             alternate_zero = CreateSeatState(config, *seat, true, home_lower, home_upper);
         }
@@ -1524,6 +1537,8 @@ void BehaviorManagerClass::Step(float control_dt, float rl_dt) {
         impl_->policy_action_status.progress = impl_->fsm.CurrentInteractionStatus().progress;
     }
     if (impl_->prev_fsm_state != cur) {
+        impl_->adjusting_seat = cur == StateName::DAMP && current == StateName::POWER_OFF &&
+            impl_->seated_startup && impl_->SeatEnabled();
         impl_->blocked_action_sequence = 0;
         impl_->blocked_action.clear();
         impl_->blocked_planner_sequence = 0;
@@ -1757,9 +1772,9 @@ bool BehaviorManagerClass::SeatReady() const {
     if (!impl_->seated_startup) return false;
     if (impl_->blocked_seat_key) return false;
     if (mode == StateName::POWER_OFF) {
-        // Check the seat attitude before enabling motors. No leg or policy
-        // prerequisite here: the operator can still adjust the legs in DAMP.
-        return impl_->sensor_received && SeatPosture::UprightForSeat(impl_->sensor) &&
+        // Opted-in profiles defer the recovery posture check until HOME.
+        return impl_->sensor_received &&
+            (impl_->seat->damp_max_rear_pitch > 0 || SeatPosture::UprightForSeat(impl_->sensor)) &&
             !impl_->EvaluateSafetyMonitorFault(StateName::DAMP);
     }
     if (mode == StateName::ZERO) return impl_->fsm.ReadyForRl();

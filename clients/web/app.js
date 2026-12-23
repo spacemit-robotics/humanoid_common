@@ -379,7 +379,7 @@ function render() {
     !selectable ? "掉电后可切换启动方式" :
     status.environment === "sim" ? "切换会重载仿真，重连后请重新接管" :
     seatBlocked ? (hasFault ? "请先处理故障" : "请扶正骨盆，阻尼按钮亮起后再点击") :
-    seat ? "请扶稳上身，确认双脚落地后再进入阻尼" : "请确认已悬挂后再进入阻尼";
+    seat ? "请扶稳上身，进入阻尼后可手动调整坐姿" : "请确认已悬挂后再进入阻尼";
   const returning = (seat && ["ZERO", "RL"].includes(status.state)) ||
     (status?.startup && status.environment === "real" && status.state === "RL");
   const seated = seat && status.state === "HOME";
@@ -400,7 +400,7 @@ function render() {
         status.policy !== "stand" ? "请先选择常规运控（LocoMode）" :
         !waitingForPosture ? "下一步 · 坐姿复位" :
         status.environment === "sim" ? "等待常规运控就绪、双腿屈曲并停稳 · 已滑落请按 Backspace" :
-        "请扶稳骨盆，双腿屈曲并停稳，等待常规运控就绪",
+        "阻尼中可手动调整 · 请扶正骨盆、双脚落地、屈膝停稳，等待常规运控就绪",
       HOME:!sittingReady ? "坐姿调整 " + progress + "%" :
         status.seat_ready ? "坐姿保持" : "坐姿保持 · 等待常规运控就绪",
       ZERO:status.zero_ready ? "站稳 · 坐下前请确认凳子位置" : "起身 " + progress + "%",

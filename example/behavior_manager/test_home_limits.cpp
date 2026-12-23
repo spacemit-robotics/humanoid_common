@@ -71,11 +71,27 @@ void TestSeatPosture() {
     s.joint_pos[0] = -0.75;
     s.joint_pos[3] = 1.0;
     Require(!supported.CanRecover(s));
-    for (double margin : {-0.1, 0.11, std::numeric_limits<double>::quiet_NaN()}) {
-        config["recovery_hip_margin"] = margin;
+    config["recovery_hip_margin"] = 0.2;
+    config["damp_max_rear_pitch"] = 1.0;
+    config["recovery_tilt_limits"] = YAML::Load("[0.42, 0.67]");
+    const auto adjustable = behavior_manager::LoadSeatPosture(config, joints);
+    s.joint_pos = {-0.61, 1.76, -0.62, 1.76};
+    s.rpy = {0.40, -0.66, 0};
+    Require(adjustable.CanRecover(s) && !adjustable.Seated(s));
+    s.rpy[0] = 0.42;
+    Require(!adjustable.CanRecover(s));
+    s.rpy = {0, -0.67, 0};
+    Require(!adjustable.CanRecover(s));
+    s.rpy[1] = -0.1;
+    Require(!adjustable.CanRecover(s));
+    for (const auto &invalid : {"recovery_hip_margin: -0.1", "recovery_hip_margin: 0.21",
+            "recovery_hip_margin: .nan", "damp_max_rear_pitch: .nan", "damp_max_rear_pitch: 1.1",
+            "damp_max_rear_pitch: 0", "recovery_tilt_limits: [.inf, 0.65]", "recovery_tilt_limits: [0.35, 0.7]"}) {
+        auto bad = YAML::Clone(config);
+        for (const auto &item : YAML::Load(invalid)) bad[item.first.as<std::string>()] = item.second;
         bool rejected = false;
         try {
-            behavior_manager::LoadSeatPosture(config, joints);
+            behavior_manager::LoadSeatPosture(bad, joints);
         } catch (const std::runtime_error &) {
             rejected = true;
         }

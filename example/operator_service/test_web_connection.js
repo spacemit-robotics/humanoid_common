@@ -154,6 +154,7 @@ async function main() {
         assert.equal(h.element("fault").hidden, true);
         h.status({...seat, environment: "real", seat_ready: true});
         assert.equal(damp.disabled, false);
+        assert.match(h.element("startup-hint").textContent, /手动调整坐姿/);
         assert.equal(h.sockets.at(-1).sent.length, sent);
         h.status({...seat, seat_ready: false});
         assert.match(h.element("fsm-note").textContent, /Backspace/);
@@ -167,6 +168,9 @@ async function main() {
         assert.equal(home.disabled, true);
         assert.equal(h.element("startup-suspended").disabled, true);
         assert.match(h.element("fsm-note").textContent, /Backspace/);
+        h.status({...seat, environment: "real", state: "DAMP", seat_ready: false});
+        assert.equal(home.disabled, true);
+        assert.match(h.element("fsm-note").textContent, /手动调整.*屈膝/);
         h.status({...seat, state: "DAMP", seat_ready: true});
         assert.match(h.element("fsm-note").textContent, /坐姿复位/);
         assert.equal(home.disabled, false);

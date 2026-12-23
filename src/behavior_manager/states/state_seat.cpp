@@ -39,7 +39,8 @@ bool SeatPosture::Seated(const robot_base::RobotData &s) const {
 bool SeatPosture::CanRecover(const robot_base::RobotData &s) const {
     // A rearward pelvis tilt opens the hip even if the thighs stay on the seat.
     // Allow only the measured tilt, capped by the profile, for the initial blend.
-    return UprightForSeat(s) && LegsBent(s, std::clamp(-s.rpy[1], 0.0, recovery_hip_margin));
+    return std::abs(s.rpy[0]) < recovery_tilt_limits[0] && std::abs(s.rpy[1]) < recovery_tilt_limits[1] &&
+        LegsBent(s, std::clamp(-s.rpy[1], 0.0, recovery_hip_margin));
 }
 
 bool SeatPosture::Standing(const robot_base::RobotData &s) const {
@@ -72,9 +73,23 @@ SeatPosture LoadSeatPosture(const YAML::Node &config, const std::vector<std::str
     SeatPosture posture{indices("hip_pitch_joints"), indices("knee_joints")};
     if (config["recovery_hip_margin"]) {
         const double margin = config["recovery_hip_margin"].as<double>();
-        if (!std::isfinite(margin) || margin < 0 || margin > 0.1)
+        if (!std::isfinite(margin) || margin < 0 || margin > 0.2)
             throw std::runtime_error("invalid seat recovery hip margin");
         posture.recovery_hip_margin = margin;
+    }
+    if (config["damp_max_rear_pitch"]) {
+        const double limit = config["damp_max_rear_pitch"].as<double>();
+        if (!std::isfinite(limit) || limit <= 0 || limit > 1.0)
+            throw std::runtime_error("invalid seated damping rear pitch limit");
+        posture.damp_max_rear_pitch = limit;
+    }
+    if (config["recovery_tilt_limits"]) {
+        const auto limits = config["recovery_tilt_limits"].as<std::array<double, 2>>();
+        for (const auto limit : limits) {
+            if (!std::isfinite(limit) || limit <= 0 || limit >= 0.7)
+                throw std::runtime_error("invalid seat recovery tilt limits");
+        }
+        posture.recovery_tilt_limits = limits;
     }
     for (const auto hip : posture.hips) {
         if (hip == posture.knees[0] || hip == posture.knees[1])

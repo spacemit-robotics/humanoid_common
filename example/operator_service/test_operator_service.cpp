@@ -232,6 +232,10 @@ void TestManagedMotion() {
     config.lease_ms = 5000;
     config.joint_names = {"hip"};
     config.policies.push_back({"walk", false, {-1, -1, -1}, {1, 1, 1}, {{"wave", "Wave"}}});
+    config.policies.push_back({"gesture", false, {}, {}, {{"wave", "Wave"}}});
+    config.policies.push_back({"other"});
+    for (auto &policy : config.policies) policy.switch_group = "body";
+    config.voice_action_routes["walk"] = "gesture";
     Service service(config);
     robot_base::ControlStatus status;
     status.mode = robot_base::ControlMode::RL;
@@ -272,7 +276,7 @@ void TestManagedMotion() {
     assert(call(second, "hello", {{"token", config.token}}));
     assert(call(voice, "hello", {{"token", config.voice_token}}));
     assert(call(nav, "hello", {{"token", config.navigation_token}}));
-    assert(call(voice, "voice_register", {{"policies", {"walk"}}}));
+    assert(call(voice, "voice_register", {{"policies", {"walk", "gesture", "other"}}}));
     assert(call(web, "acquire"));
     assert(!call(web, "cancel"));
     assert(call(web, "release"));
@@ -287,6 +291,26 @@ void TestManagedMotion() {
     assert(call(voice, "acquire", revision()));
     assert(!call(voice, "velocity", velocity));
     assert(!call(voice, "state", {{"state", "POWER_OFF"}}));
+    const auto grant = automation().at("grant");
+    const auto switch_to = [&](const char *name) { return call(voice, "policy", {{"policy", name}}); };
+    const auto ready = [&](const char *name) {
+        status.active_policy = name;
+        status.policy_switch = {service.Command().policy_request_sequence,
+            robot_base::PolicySwitchStatus::Phase::READY, name, {}};
+        sample();
+        assert(automation().at("grant") == grant);
+    };
+    assert(!switch_to("other"));
+    assert(switch_to("gesture"));
+    assert(!call(voice, "interaction", wave));
+    ready("gesture");
+    assert(!call(voice, "interaction", wave));
+    settle();
+    assert(!switch_to("other"));
+    assert(switch_to("walk"));
+    ready("walk");
+    settle();
+    assert(!switch_to("gesture"));  // No second excursion under the same lease.
     assert(call(voice, "interaction", wave));
     status.interaction.sequence = service.Command().interaction.sequence;
     status.interaction.phase = Phase::PLAYING;

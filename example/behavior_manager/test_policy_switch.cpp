@@ -288,6 +288,13 @@ void TestLiveSwitch() {
         probe.manager.CurrentPolicySwitchStatus().phase == Phase::READY,
         "returning to the active policy did not cancel an in-flight load");
 
+    probe.Request("good", 32);
+    probe.command = {};
+    probe.Tick(120);
+    Require(probe.manager.CurrentPolicyName() == "other" &&
+        probe.manager.CurrentPolicySwitchStatus().phase == Phase::REJECTED,
+        "a withdrawn numbered switch installed the pending policy");
+
     probe.Request("chain", 4);
     int prerequisite_ticks = 0;
     for (int i = 0; i < 2000 && probe.manager.CurrentPolicyName() != "chain"; ++i) {

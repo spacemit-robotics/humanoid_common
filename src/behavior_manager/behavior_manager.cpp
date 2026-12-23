@@ -1349,8 +1349,13 @@ void BehaviorManagerClass::Step(float control_dt, float rl_dt) {
         impl_->fsm.CurrentState() == StateName::RL;
     const bool switch_timed_out = running_switch &&
         MonotonicTimeSeconds() - impl_->switch_started_s > impl_->switch_timeout_s;
+    // HMI keeps a numbered request in every heartbeat up to its acknowledgement.
+    // Withdrawal during loading (e.g. manual takeover) must not install a late result.
+    const bool withdrawn = impl_->policy_switch_status.sequence != 0 &&
+        impl_->policy_switch_status.phase == robot_base::PolicySwitchStatus::Phase::PREPARING &&
+        impl_->command.switch_policy.empty() && impl_->pending_policy != impl_->active_policy;
     if (running_switch && (impl_->fault.latched || impl_->command.key == -1 ||
-        impl_->command.key == 1 || switch_timed_out)) {
+        impl_->command.key == 1 || switch_timed_out || withdrawn)) {
         if (impl_->pending_policy == impl_->action_target ||
             impl_->pending_policy == impl_->action_owner) impl_->FinishPolicyAction(false);
         impl_->pending_policy = impl_->active_policy;

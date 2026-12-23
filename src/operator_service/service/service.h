@@ -44,6 +44,7 @@ struct Config {
     std::string control_token;
     bool managed_motion = false;
     std::string voice_token, navigation_token;
+    std::map<std::string, std::string> voice_action_routes;
     std::string admin_password_hash;
     std::string connection_file;
     std::string credential_file;
@@ -132,6 +133,7 @@ private:
     Source OwnerSource() const;
     bool Neutral() const;
     bool Settled(Source source) const;
+    bool VoicePolicyReady() const;
     bool VoiceReady() const;
     bool CanResumeNavigation() const;
     void RevokeVoice();
@@ -166,6 +168,7 @@ private:
     bool voice_armed_ = false;
     uint64_t voice_grant_ = 0;
     std::vector<std::string> voice_policies_;
+    std::string voice_origin_;  // Return destination for this lease only.
     double voice_until_ = 0;
     bool navigation_paused_ = false;
     std::optional<Source> returning_;

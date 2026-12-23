@@ -384,6 +384,10 @@ Config LoadConfig(const std::string &path) {
         p.client_smoothing = yaml.Read<bool>(base + ".command.smoothing").value_or(
             yaml.Read<bool>(base + ".command.client_smoothing").value_or(true));
         p.switch_group = yaml.Read<std::string>(base + ".switch_group").value_or("");
+        if (c.managed_motion) {
+            const auto target = yaml.Read<std::string>(base + ".voice_action_policy").value_or("");
+            if (!target.empty()) c.voice_action_routes.emplace(name, target);
+        }
         p.manual_reference =
             yaml.Read<std::string>(base + ".policy_adapter.start_mode")
                 .value_or(yaml.Read<std::string>(base + ".tracker.start_mode").value_or("")) == "manual";
@@ -554,6 +558,8 @@ std::string Service::EnvironmentMessage(const std::string &item) const {
         " environment";
 }
 void Service::Finish(const std::string &phase, const std::string &message) {
+    if (result_.operation == "policy" && OwnerSource() == Source::Voice && phase != "completed")
+        RevokeVoice();
     result_.phase = phase;
     result_.message = message;
     command_.key = 0;
@@ -657,12 +663,17 @@ bool Service::Settled(Source source) const {
         feedback_.age_s + std::max(0.0, Now() - feedback_at_) <= std::min(0.5, config_.status_timeout);
 }
 
-bool Service::VoiceReady() const {
-    return voice_session_ && Now() < voice_until_ && Online() && !owner_ && !returning_ &&
+bool Service::VoicePolicyReady() const {
+    return voice_session_ && Now() < voice_until_ && Online() && !returning_ &&
         std::find(voice_policies_.begin(), voice_policies_.end(), status_.active_policy) != voice_policies_.end() &&
         status_.mode == robot_base::ControlMode::RL && !fault_.active && !fault_.latched &&
         !config_.trajectory_enabled && !motion_rearm_sequence_ && result_.phase != "accepted" &&
+        status_.policy_switch.phase != robot_base::PolicySwitchStatus::Phase::PREPARING &&
         status_.planner.phase == robot_base::PlannerStatus::Phase::IDLE && Settled(Source::Voice);
+}
+
+bool Service::VoiceReady() const {
+    return !owner_ && VoicePolicyReady();
 }
 
 bool Service::CanResumeNavigation() const {
@@ -685,7 +696,8 @@ void Service::UpdateAuthority() {
         ++authority_revision_;
     }
     if (!Online() || fault_.active || fault_.latched || status_.mode != robot_base::ControlMode::RL ||
-        motion_rearm_sequence_ || Engaged(status_.planner.phase)) {
+        motion_rearm_sequence_ || Engaged(status_.planner.phase) ||
+        (OwnerSource() == Source::Voice && !voice_armed_)) {
         RevokeVoice();
         if (OwnerSource() == Source::Voice) ReleaseControl("voice prerequisites changed");
     }
@@ -702,6 +714,7 @@ void Service::UpdateAuthority() {
 }
 
 void Service::ReleaseControl(const std::string &reason) {
+    voice_origin_.clear();
     runtime_logging::Log(runtime_logging::Level::kInfo, "operator control released: " + reason);
     const auto source = OwnerSource();
     const bool recover = source != Source::Manual && !Settled(source);
@@ -830,7 +843,16 @@ void Service::UpdateStatus(const robot_base::ControlStatus &status, const robot_
     status_samples_ = std::min(2, status_samples_ + 1);
     if (changed) {
         ++authority_revision_;
-        RevokeVoice();
+        // Only the exact switch requested under the current voice lease can
+        // carry its grant across a policy change. Manual changes always revoke.
+        const auto &sw = status.policy_switch;
+        using Phase = robot_base::PolicySwitchStatus::Phase;
+        const bool requested = owner_ && owner_ == voice_session_ && voice_armed_ &&
+            status.mode == robot_base::ControlMode::RL && status.planner.phase == PlannerPhase::IDLE &&
+            result_.phase == "accepted" && result_.operation == "policy" &&
+            status.active_policy == pending_target_ && sw.policy == pending_target_ &&
+            sw.sequence == command_.policy_request_sequence && (sw.phase == Phase::PREPARING || sw.phase == Phase::READY);
+        if (!requested) RevokeVoice();
         neutral_since_ = quiet_since_ = 0;
         ClearVelocity(true);
         if (teleop_preset_ != "slow") {
@@ -1080,7 +1102,11 @@ Json Service::Catalog() const {
         visible.planners.erase(std::remove_if(visible.planners.begin(), visible.planners.end(),
             [&](const Planner &planner) { return !PlannerEnabled(planner.name); }), visible.planners.end());
         if (!PlannerEnabled(visible.auto_planner)) visible.auto_planner.clear();
-        policies.push_back(Encode(visible));
+        auto entry = Encode(visible);
+        const auto route = config_.voice_action_routes.find(p.name);
+        if (route != config_.voice_action_routes.end() && PolicyEnabled(route->second))
+            entry["voice_action_policy"] = route->second;
+        policies.push_back(std::move(entry));
     }
     Json actions = Json::array();
     for (const auto &a : config_.actions) {
@@ -1166,7 +1192,7 @@ Json Service::Handle(uint64_t session, const Json &request) {
         const bool automatic = source != Source::Manual;
         if (automatic && op != "status" && op != "catalog" && op != "subscribe_robot_feedback" &&
             op != "acquire" && op != "renew" && op != "release" &&
-            !(source == Source::Voice && (op == "interaction" || op == "cancel" ||
+            !(source == Source::Voice && (op == "interaction" || op == "cancel" || op == "policy" ||
                 op == "voice_register" || op == "voice_disarm")) &&
             !(source == Source::Navigation && op == "velocity"))
             return fail("unsupported", "operation outside client role");
@@ -1459,6 +1485,15 @@ Json Service::Handle(uint64_t session, const Json &request) {
             const auto *active = ActivePolicy();
             const bool hot = status_.mode == M::RL && active && !active->switch_group.empty() &&
                 active->switch_group == selected->switch_group;
+            if (source == Source::Voice) {
+                const auto route = config_.voice_action_routes.find(status_.active_policy);
+                const bool allowed = voice_origin_.empty() ?
+                    route != config_.voice_action_routes.end() && route->second == name : name == voice_origin_;
+                if (!allowed || !hot || session != voice_session_ || !VoicePolicyReady() ||
+                    std::find(voice_policies_.begin(), voice_policies_.end(), name) == voice_policies_.end())
+                    return fail("not_ready", "voice policy handoff unavailable");
+                if (voice_origin_.empty()) voice_origin_ = status_.active_policy;
+            }
             if (status_.mode != M::POWER_OFF && status_.mode != M::DAMP && !hot)
                 return fail("not_ready", "select policy in POWER_OFF/DAMP or a compatible running group");
             ClearVelocity(false);
@@ -1468,6 +1503,8 @@ Json Service::Handle(uint64_t session, const Json &request) {
             command_.policy_request_sequence = policy_sequence_;
             pending_target_ = name;
         } else if (op == "interaction" || op == "cancel") {
+            if (source == Source::Voice && op == "interaction" && !VoicePolicyReady())
+                return fail("not_ready", "wait for the voice policy to settle");
             const auto active_mode = config_.trajectory_enabled ? M::TRAJECTORY : M::RL;
             if (status_.mode != active_mode) return fail("not_ready", "action requires the configured active mode");
             const auto *policy = ActivePolicy();

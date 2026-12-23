@@ -154,6 +154,7 @@ target_include_directories(robot_base
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/logging>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/robot_base
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/common
 )
 
 target_link_libraries(robot_base

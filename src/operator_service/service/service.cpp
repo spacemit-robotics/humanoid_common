@@ -12,15 +12,18 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>  // NOLINT(build/c++17): this module requires C++17.
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem> // NOLINT(build/c++17): this module requires C++17.
 #include <fstream>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 
+#include "capture_command.h"
 #include "planner_catalog.h"
 #include "policy_availability.h"
 #include "policy_command_limits.h"
@@ -226,6 +229,43 @@ std::string PairingSvg(const std::string &url) {
     return svg + "\"/></svg>";
 }
 
+void ResolveHotspotProfile(Config *config, bool real, const ProfileQuery &query) {
+    const auto &name = config->hotspot_profile_name;
+    if (!real || config->terminal_only || !config->hotspot_profile_uuid.empty() || name.empty()) return;
+    if (name.find_first_of("\r\n") != std::string::npos) return;
+    // Resolve once before opening the HMI server. No subprocess runs in the request loop.
+    const auto read = [&](const std::vector<std::string> &args) {
+        return query ? query(args) : runtime_common::CaptureCommand(args);
+    };
+    const std::vector<std::string> prefix = {
+        "/usr/bin/timeout", "-k", "1", "2", "/usr/bin/nmcli", "--colors", "no", "--escape", "no", "--get-values"};
+    auto list = prefix;
+    list.insert(list.end(), {"NAME,UUID", "connection", "show"});
+    std::istringstream profiles(read(list));
+    std::string line, uuid;
+    // NetworkManager connection IDs are not unique. Never pick the first match.
+    while (std::getline(profiles, line)) {
+        const auto split = line.rfind(':');
+        if (split == std::string::npos || line.substr(0, split) != name) continue;
+        if (!uuid.empty()) return;
+        uuid = line.substr(split + 1);
+        if (uuid.size() != 36) return;
+        for (size_t i = 0; i < uuid.size(); ++i) {
+            const bool dash = i == 8 || i == 13 || i == 18 || i == 23;
+            if (dash ? uuid[i] != '-' : !std::isxdigit(static_cast<unsigned char>(uuid[i]))) return;
+        }
+    }
+    if (uuid.empty()) return;
+    auto details = prefix;
+    details.insert(details.end(), {
+        "connection.id,connection.uuid,connection.type,802-11-wireless.mode,802-11-wireless-security.key-mgmt",
+        "connection", "show", "uuid", uuid});
+    const auto profile = read(details);
+    const auto ap = name + "\n" + uuid + "\n802-11-wireless\nap\n";
+    // FromHotspot additionally checks the active interface UUID on discovery and upgrade.
+    if (profile == ap + "wpa-psk" || profile == ap + "sae") config->hotspot_profile_uuid = uuid;
+}
+
 Config LoadConfig(const std::string &path) {
     const auto yaml = robot_base::YamlFile::Load(path);
     Config c;
@@ -240,6 +280,7 @@ Config LoadConfig(const std::string &path) {
     if (port < 1 || port > 65535) throw std::runtime_error("invalid operator port");
     c.port = static_cast<uint16_t>(port);
     c.public_url = yaml.Read<std::string>("operator_service.public_url").value_or("");
+    c.hotspot_profile_name = yaml.Read<std::string>("operator_service.hotspot_profile_name").value_or("");
     c.hotspot_profile_uuid = yaml.Read<std::string>("operator_service.hotspot_profile_uuid").value_or("");
     const std::string preview = "operator_service.camera_preview.";
     if (auto legacy = yaml.Read<std::string>(preview + "policy"); legacy && !legacy->empty())

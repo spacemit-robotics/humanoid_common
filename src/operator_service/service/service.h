@@ -7,6 +7,7 @@
 #ifndef SERVICE_H
 #define SERVICE_H
 #include <cstdint>
+#include <functional>
 #include <future>
 #include <map>
 #include <optional>
@@ -36,7 +37,8 @@ struct Config {
     std::string bind_address = "127.0.0.1";
     uint16_t port = 8765;
     std::string public_url;
-    // Optional, machine-local NetworkManager UUID of the dedicated robot hotspot.
+    // An explicit NetworkManager UUID takes precedence over lookup by connection ID.
+    std::string hotspot_profile_name;
     std::string hotspot_profile_uuid;
     std::string token;
     std::string control_token;
@@ -70,6 +72,8 @@ struct Config {
     std::string feedback_frame_id;
 };
 Config LoadConfig(const std::string &path);
+using ProfileQuery = std::function<std::string(const std::vector<std::string> &)>;
+void ResolveHotspotProfile(Config *config, bool real, const ProfileQuery &query = {});
 std::string DefaultConnectionFile(const std::string &robot);
 void PreparePairing(Config *config);
 std::string Secret();

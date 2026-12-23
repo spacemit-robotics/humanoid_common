@@ -11,11 +11,13 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <iostream>
 #include <memory>
 namespace transport_udp {
@@ -101,34 +103,27 @@ bool Udp::Init(const UdpConfig &cfg) {
     return true;
 }
 
-int Udp::Send(const void *data, std::size_t len) {
+int Udp::Send(const void *data, std::size_t len, int retry_ms) {
     if (!impl_ || impl_->sockfd < 0) {
+        errno = EBADF;
+        return -1;
+    }
+    if (impl_->cfg.role == Role::SERVER && !impl_->connected) {
+        errno = ENOTCONN;
         return -1;
     }
 
-    int sent = -1;
-    if (impl_->cfg.role == Role::SERVER) {
-        // Server：发送给最近一次收到数据的对端
-        if (!impl_->connected) {
-            return -1;
-        }
-        sent = ::sendto(impl_->sockfd,
-                        data,
-                        len,
-                        0,
-                        reinterpret_cast<sockaddr *>(&impl_->remote_addr),
-                        impl_->addr_len);
-    } else {
-        // Client：发送给配置的 remote
-        sent = ::sendto(impl_->sockfd,
-                        data,
-                        len,
-                        0,
-                        reinterpret_cast<sockaddr *>(&impl_->remote_addr),
-                        impl_->addr_len);
-    }
-
-    return sent;
+    const auto send_once = [&]() {
+        return ::sendto(impl_->sockfd, data, len, 0,
+                        reinterpret_cast<sockaddr *>(&impl_->remote_addr), impl_->addr_len);
+    };
+    const auto sent = send_once();
+    if (sent >= 0 || retry_ms <= 0) return sent;
+    if (errno == EINTR) return send_once();
+    if (errno != EAGAIN && errno != EWOULDBLOCK && errno != ENOBUFS) return -1;
+    pollfd socket{impl_->sockfd, POLLOUT, 0};
+    if (::poll(&socket, 1, retry_ms) <= 0 || !(socket.revents & POLLOUT)) return -1;
+    return send_once();
 }
 
 int Udp::Recv(void *data, std::size_t max_len) {

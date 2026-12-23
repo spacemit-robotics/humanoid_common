@@ -68,9 +68,10 @@ public:
      * @brief 发送数据
      * @param data 数据指针
      * @param len 数据长度
+     * @param retry_ms 瞬时错误后等待可写并重试一次的时限，默认不重试
      * @return 实际发送的字节数，失败返回负数
      */
-    int Send(const void *data, std::size_t len);
+    int Send(const void *data, std::size_t len, int retry_ms = 0);
 
     /**
      * @brief 接收数据

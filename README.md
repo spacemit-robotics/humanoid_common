@@ -199,6 +199,12 @@ driver:
 也不覆盖策略、FSM 或硬件安全配置；日志记录实际选择的后端。
 重复、缺值或未知参数在设备初始化前拒绝。
 
+在 x86_64 PC 上运行 MuJoCo 时，若机型配置通过 `robot_base.threads.driver_main`
+的 `cpu_id` 或单元素 `cpu_affinity` 绑定单核，驱动会沿用进程启动时允许的 CPU 范围，
+让物理线程和窗口渲染线程可以分核运行。显式指定的多核列表仍生效。
+需要限制 PC 仿真用核时，可通过 `taskset` 启动默认配置。K3 和 `whole_body` 后端
+仍使用机型配置的绑核策略。
+
 whole_body 设备初始化失败（`WHOLE_BODY_ERR_DEVICE`）、尚未进入命令循环时，driver 返回退出码 `75`
 （启动设备暂不可用）。机型启动器可在有限时间内重建本次启动的进程来重试初始化。
 机型启用 whole_body 的 `communication_tolerance_s` 后，窗口内的收发迟滞返回

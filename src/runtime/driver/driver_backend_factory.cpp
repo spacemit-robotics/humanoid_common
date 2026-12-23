@@ -48,6 +48,18 @@ bool BackendIsCompiled(BackendKind kind) {
     return false;
 }
 
+void ConfigureDriverThread(BackendKind kind, robot_base::ThreadLoop &thread) {
+    if (kind != BackendKind::MUJOCO) return;
+    // A second scene and its rendering buffers can exceed the locked-memory limit.
+    thread.lock_memory = false;
+#if defined(__x86_64__)
+    // Physics and rendering workers inherit driver_main's mask. Keep the launcher's
+    // CPU set on PCs when the shared robot config pins the hardware driver to one CPU.
+    thread.cpu_id = -1;
+    if (thread.cpu_affinity.size() == 1) thread.cpu_affinity.clear();
+#endif
+}
+
 std::unique_ptr<DriverBackend> CreateBackend(BackendKind kind, const std::string &yaml_path,
     const std::string &scene_override) {
     if (!scene_override.empty() && kind != BackendKind::MUJOCO)

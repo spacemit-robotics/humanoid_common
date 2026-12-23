@@ -73,8 +73,7 @@ int main(int argc, char *argv[]) {
             throw std::runtime_error("selected driver backend is unavailable in this build");
         }
         auto driver_thread = robot_base::ThreadLoop::FromYaml(yaml_file, "driver_main");
-        // A second simulation scene and its rendering buffers can exceed the process's locked-memory limit.
-        if (backend_kind == driver_runtime::BackendKind::MUJOCO) driver_thread.lock_memory = false;
+        driver_runtime::ConfigureDriverThread(backend_kind, driver_thread);
         driver_thread.Apply();
         auto backend = driver_runtime::CreateBackend(backend_kind, yaml_path, scene_override);
 

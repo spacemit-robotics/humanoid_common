@@ -36,6 +36,8 @@ struct Config {
     std::string bind_address = "127.0.0.1";
     uint16_t port = 8765;
     std::string public_url;
+    // Optional, machine-local NetworkManager UUID of the dedicated robot hotspot.
+    std::string hotspot_profile_uuid;
     std::string token;
     std::string control_token;
     std::string admin_password_hash;
@@ -43,6 +45,7 @@ struct Config {
     std::string credential_file;
     std::string qr_file;
     std::string web_root;
+    std::string action_preview_root;
     std::map<std::string, std::string> preview_paths;
     uint16_t preview_port = 0;
     int voice_chat_port = 0;  // >0 时网页显示「语音对话」，链到同一主机这个端口的 http 入口
@@ -75,7 +78,7 @@ std::string PairingUrl(const Config &config);
 class Service {
 public:
     explicit Service(Config config);
-    uint64_t Open(std::string preview_ticket = {});
+    uint64_t Open(std::string preview_ticket = {}, bool from_hotspot = false);
     void Disconnect(uint64_t session);
     Json Handle(uint64_t session, const Json &request);
     void Tick();
@@ -105,6 +108,8 @@ private:
     double booth_until_ = 0;
     uint64_t booth_sequence_ = 0;
     struct Session {
+        bool from_hotspot = false;
+        bool hotspot_login = false;
         bool authenticated = false;
         bool admin = false;
         bool feedback_subscribed = false;

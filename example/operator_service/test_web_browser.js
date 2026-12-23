@@ -15,7 +15,7 @@ const root = path.resolve(process.env.OPERATOR_WEB_TEST_ROOT ||
 const output = process.env.OPERATOR_WEB_TEST_OUTPUT;
 const assets = new Map([
     ["/", ["index.html", "text/html"]], ["/app.js", ["app.js", "text/javascript"]],
-    ...["voice_wav.js","booth_recorder.js","booth_scenes.js","forum.js","full_audio.js"]
+    ...["voice_wav.js","booth_recorder.js","booth_scenes.js","forum.js","full_audio.js","action_previews.js"]
         .map(file => ["/" + file, [file, "text/javascript"]]),
     ["/teleop.js", ["teleop.js", "text/javascript"]], ["/style.css", ["style.css", "text/css"]],
     ["/voice/panel.js", ["voice/panel.js", "text/javascript"]],
@@ -27,7 +27,7 @@ const server = http.createServer(async (req, res) => {
     const asset = assets.get(req.url);
     if (!asset) { res.writeHead(404); res.end(); return; }
     res.writeHead(200, {"Content-Type": asset[1], "Cache-Control": "no-store",
-        "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'"});
+        "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; media-src 'self' blob:; frame-ancestors 'none'"});
     res.end(await fs.readFile(path.join(root, asset[0])));
 });
 const catalog = {robot: "Robot · 离线界面测试", policies: [
@@ -370,10 +370,159 @@ async function exercise(browser, name, width, app, direct = false) {
     }
 }
 
+async function checkPreviews(browser, app) {
+    const page = await browser.newPage({viewport:{width:360,height:800}, isMobile:true, hasTouch:true,
+        userAgent:app ? "Android SpaceMITOperatorApp" : "Android Chrome"});
+    const sent = [], errors = [], fetched = [];
+    page.on("pageerror", error => errors.push(error.message));
+    const state = {policy:"poses", state:"POWER_OFF", environment:"real", online:true, owns_control:false,
+        age_ms:0, rl_hz:50, request:{}, interaction:{}, velocity:{vx:0,vy:0,wz:0}};
+    const robot = {...catalog, robot:"test_robot", policies:[
+        {...catalog.policies[0], name:"poses", display_name:"定点动作", actions:[{key:"pose", display_name:"举手"},
+            {key:"extend", display_name:"右臂前伸"}, {key:"other", display_name:"其他"}]},
+        {...catalog.policies[0], name:"no_clips", actions:[{key:"pose", display_name:"举手"}]},
+        {...catalog.policies[0], name:"greeting", actions:[{key:"wave", display_name:"挥手"}]}
+    ]};
+    const files = new Map();
+    function movie(color) {
+        const bytes = require("node:child_process").execFileSync("ffmpeg", ["-v","error","-f","lavfi",
+            "-i","color=c="+color+":s=96x96:d=1","-an","-c:v","libx264","-pix_fmt","yuv420p",
+            "-movflags","frag_keyframe+empty_moov","-f","mp4","pipe:1"]);
+        const sha256 = require("node:crypto").createHash("sha256").update(bytes).digest("hex");
+        files.set(sha256, bytes);
+        return {sha256,bytes:bytes.length,source:"reference"};
+    }
+    const shared = movie("blue");
+    const actions = {"poses.pose":shared, "poses.extend":movie("green"), "greeting.wave":shared};
+    let manifestRobot = "another_robot", manifestReads = 0;
+    await page.route("**/action-previews/manifest.json", route => {
+        manifestReads++;
+        return route.fulfill({json:{robot:manifestRobot, version:1, actions}});
+    });
+    await page.route("**/action-previews/clips/*.mp4", route => {
+        const hash = path.basename(route.request().url(), ".mp4");
+        fetched.push(hash);
+        return route.fulfill({body:files.get(hash), contentType:"video/mp4"});
+    });
+    let emit, sendCatalog;
+    await page.routeWebSocket("**/api/v1/ws", ws => {
+        emit = () => ws.send(JSON.stringify({v:1, event:"status", data:state}));
+        sendCatalog = () => ws.send(JSON.stringify({v:1, event:"catalog", data:robot}));
+        ws.onMessage(raw => {
+            const request = JSON.parse(raw);
+            sent.push(request.op === "client_event" ? request.args.event : request.op);
+            if (request.op === "hello") {
+                ws.send(JSON.stringify({v:1, id:request.id, ok:true, data:{catalog:robot, status:state}}));
+                emit();
+            }
+        });
+    });
+    const ticker = setInterval(() => emit?.(), 250);
+    try {
+        await page.goto(`http://127.0.0.1:${server.address().port}/#token=hotspot`);
+        const preview = page.locator("#preview-action");
+        const dialog = page.locator("#action-preview");
+        async function show(title) {
+            await preview.tap();
+            await dialog.waitFor({state:"visible", timeout:3000});
+            assert.equal(await page.locator("#action-preview-title").textContent(), title);
+            assert.equal(await dialog.evaluate(el => getComputedStyle(el, "::backdrop").backdropFilter), "blur(5px)");
+            assert(await dialog.locator("video").evaluate(v => v.muted && v.loop && v.playsInline && !v.controls));
+            await page.waitForFunction(() => document.querySelector("#action-preview video").currentTime > 0,
+                null, {timeout:4000});
+        }
+        await page.waitForFunction(() => authenticated);
+        assert.equal(manifestReads, 0);
+        assert(!await preview.isVisible());
+        Object.assign(robot, {action_previews:true, environment:"unknown"});
+        sendCatalog();
+        await page.waitForFunction(() => catalog.environment === "unknown");
+        assert.equal(manifestReads, 0);
+        robot.environment = "real";
+        const wrong = page.waitForResponse("**/action-previews/manifest.json");
+        sendCatalog();
+        await (await wrong).finished();
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        assert(!await preview.isVisible());
+        assert.equal(fetched.length, 0);
+        manifestRobot = robot.robot;
+        sendCatalog();
+        await preview.waitFor({state:"visible"});
+        assert(!await page.locator("#pair").isVisible());
+        assert(await page.locator("#start-action").isDisabled());
+        assert.equal(await page.locator("#start-action").textContent(), "实机播放");
+        await show("举手");
+        assert.equal(await page.locator("#action-preview-source").textContent(), "定点动作 · 运动学预览");
+        // The fixture is one second long. It must wrap without another tap.
+        await page.waitForFunction(() => {
+            const v = document.querySelector("#action-preview video");
+            const previous = v.lastTime;
+            v.lastTime = v.currentTime;
+            return previous > v.currentTime && !v.paused;
+        }, null, {timeout:3000});
+        await page.touchscreen.tap(10, 10);
+        await dialog.waitFor({state:"hidden"});
+        await page.locator("#action").selectOption("extend");
+        await show("右臂前伸");
+        await page.locator("#close-action-preview").tap();
+        assert.equal(await page.locator("#action").inputValue(), "extend");
+        await page.locator("#action").selectOption("other");
+        assert(await preview.isDisabled());
+        state.policy = "no_clips";
+        emit();
+        await preview.waitFor({state:"hidden"});
+        assert.equal(await page.locator("#start-action").textContent(), "播放");
+        state.policy = "greeting";
+        state.state = "RL";
+        state.owns_control = true;
+        emit();
+        await page.waitForFunction(() => document.getElementById("action").value === "wave" &&
+            !document.getElementById("start-action").disabled);
+        await show("挥手");
+        await page.keyboard.press("w");
+        state.interaction.phase = "PLAYING";
+        emit();
+        await dialog.waitFor({state:"hidden"});
+        assert(await preview.isDisabled());
+        assert.equal(fetched.length, 2);
+        assert(sent.every(op => ["hello", "renew"].includes(op)), JSON.stringify(sent));
+        state.state = "POWER_OFF";
+        state.owns_control = false;
+        state.interaction.phase = "IDLE";
+        await page.reload();
+        await show("挥手");
+        assert.equal(fetched.length, 2);
+        actions["greeting.wave"] = movie("red");
+        await page.reload();
+        await show("挥手");
+        assert.equal(fetched.length, 3);
+        assert.equal(fetched[2], actions["greeting.wave"].sha256);
+        assert(await page.evaluate(() => window.closeActionPreview()));
+        assert(!await dialog.isVisible());
+        // Machines with a standalone action menu have no active policy.
+        Object.assign(state, {policy:"", environment:"sim", trajectory_enabled:true});
+        Object.assign(robot, {environment:"sim", trajectory_enabled:true, policies:[], actions:[{key:"wave", display_name:"问好"}]});
+        actions.wave = shared;
+        await page.reload();
+        await show("问好");
+        assert.equal(await page.locator("#start-action").textContent(), "播放");
+        assert.equal(await page.locator("#action-preview-source").textContent(), "运动学预览");
+        assert.equal(fetched.length, 3);
+        assert(await page.evaluate(() => window.closeActionPreview()));
+        // Reloading the page also triggers the standard release-on-hide handlers.
+        assert(sent.every(op => ["hello", "renew", "release", "pagehide", "page_hidden"].includes(op)), JSON.stringify(sent));
+        assert.deepEqual(errors, []);
+        assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+        console.log((app ? "App" : "Mobile") + ": preview playback, modal, dedup, incremental cache, no command passed");
+    } finally { clearInterval(ticker); await page.close(); }
+}
+
 async function main() {
     await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
     const browser = await chromium.launch({headless: true, executablePath: process.env.OPERATOR_BROWSER});
     try {
+        await checkPreviews(browser, false);
+        await checkPreviews(browser, true);
         await exercise(browser, "mobile_web", 390, false);
         await exercise(browser, "android_webview_page", 360, true);
         await exercise(browser, "mobile_web_policy_smoothing", 390, false, true);

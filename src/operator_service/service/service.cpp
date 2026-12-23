@@ -240,6 +240,7 @@ Config LoadConfig(const std::string &path) {
     if (port < 1 || port > 65535) throw std::runtime_error("invalid operator port");
     c.port = static_cast<uint16_t>(port);
     c.public_url = yaml.Read<std::string>("operator_service.public_url").value_or("");
+    c.hotspot_profile_uuid = yaml.Read<std::string>("operator_service.hotspot_profile_uuid").value_or("");
     const std::string preview = "operator_service.camera_preview.";
     if (auto legacy = yaml.Read<std::string>(preview + "policy"); legacy && !legacy->empty())
         c.preview_paths.emplace(*legacy, "preview");
@@ -284,6 +285,10 @@ Config LoadConfig(const std::string &path) {
     const auto configured_web = yaml.Read<std::string>("operator_service.web_root");
     c.web_root =
         configured_web.value_or(std::filesystem::exists(installed + "/index.html") ? installed : OPERATOR_WEB_ROOT);
+    if (auto dir = yaml.Read<std::string>("operator_service.action_preview_root"); dir && !dir->empty()) {
+        const auto robot_dir = yaml.ToAbsPath(yaml.Read<std::string>("robot_base.robot_dir").value_or("."));
+        c.action_preview_root = (std::filesystem::path(robot_dir) / *dir).lexically_normal().string();
+    }
     c.heartbeat_hz = yaml.Read<double>("hmi.command_heartbeat_hz").value_or(20);
     c.joint_names = yaml.Read<std::vector<std::string>>("robot_base.joint_names")
         .value_or(std::vector<std::string>{});
@@ -424,10 +429,11 @@ Service::Service(Config config) : config_(std::move(config)) {
     }
     velocity_at_ = Now();
 }
-uint64_t Service::Open(std::string preview_ticket) {
+uint64_t Service::Open(std::string preview_ticket, bool from_hotspot) {
     if (sessions_.size() >= 32) return 0;
     const auto id = ++next_session_;
     sessions_[id].preview_ticket = std::move(preview_ticket);
+    sessions_[id].from_hotspot = from_hotspot && !config_.terminal_only && !config_.hotspot_profile_uuid.empty();
     return id;
 }
 bool Service::Authenticated(uint64_t session) const {
@@ -915,6 +921,7 @@ Json Service::Catalog() const {
     const std::string legacy_preview = config_.preview_paths.size() == 1 ? config_.preview_paths.begin()->first :
         (config_.preview_paths.count(status_.active_policy) ? status_.active_policy : "");
     return {{"robot", config_.robot}, {"policies", policies}, {"lease_ms", config_.lease_ms},
+        {"action_previews", !config_.terminal_only && !config_.action_preview_root.empty()},
         {"velocity_step", Encode(config_.velocity_step)}, {"trajectory_enabled", config_.trajectory_enabled},
         {"full_audio", config_.full_audio && !config_.trajectory_enabled},
         {"booth", {{"title", config_.booth_title}, {"steps", steps}}}, {"actions", actions}, {"teleop", teleop}, {"voice_chat_port", config_.voice_chat_port},
@@ -950,12 +957,16 @@ Json Service::Handle(uint64_t session, const Json &request) {
             if (it->second.authenticated) return fail("bad_request", "already authenticated");
             const auto token = args.value("token", "");
             const bool control = TokenEqual(token, config_.control_token);
-            if (!control && !TokenEqual(token, config_.token)) return fail("unauthorized", "invalid token");
+            // This selector carries no authority outside a verified hotspot socket.
+            const bool hotspot = it->second.from_hotspot && token == "hotspot";
+            if (!hotspot && !control && !TokenEqual(token, config_.token))
+                return fail("unauthorized", "invalid token");
             const auto name = args.value("name", "client");
             if (name.empty() || name.size() > 48 ||
                 std::any_of(name.begin(), name.end(), [](unsigned char c) { return c < 32 || c == 127; }))
                 return fail("bad_request", "invalid client name");
             it->second.authenticated = true;
+            it->second.hotspot_login = hotspot;
             it->second.admin = control || config_.admin_password_hash.empty();
             it->second.name = name;
             Json data = {{"catalog", Catalog()}, {"status", StatusMessage(session)}};
@@ -996,6 +1007,7 @@ Json Service::Handle(uint64_t session, const Json &request) {
         if (op == "status") return ReplyTo(id, true, "ok", "", {{"status", StatusMessage(session)}});
         if (op == "catalog") return ReplyTo(id, true, "ok", "", {{"catalog", Catalog()}});
         if (op == "pairing") {
+            if (it->second.hotspot_login) return fail("unsupported", "hotspot access is session-only");
             if (config_.terminal_only) return fail("unsupported", "terminal-only mode has no pairing entry");
             const std::string url = PairingUrl(config_);
             return ReplyTo(id, true, "ok", "", {{"url", url}, {"qr_svg", PairingSvg(url)}});

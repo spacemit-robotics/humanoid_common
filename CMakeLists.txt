@@ -434,6 +434,9 @@ install(FILES thirdparty/LICENSE.qrcodegen
 install(FILES clients/android/app/build/outputs/apk/debug/app-debug.apk
     DESTINATION share/humanoid_common/operator_web/downloads
     RENAME SpacemiT-Operator.apk OPTIONAL)
+install(FILES clients/android/app/build/outputs/operator/SpacemiT-Operator.meta
+    DESTINATION share/humanoid_common/operator_web/downloads OPTIONAL)
+install(SCRIPT clients/android/tools/attach_update.cmake)
 
 # driver_runtime（按 YAML 选择已编译的 MuJoCo / whole_body backend）
 if(BUILD_MUJOCO_BACKEND OR BUILD_WHOLE_BODY_BACKEND)

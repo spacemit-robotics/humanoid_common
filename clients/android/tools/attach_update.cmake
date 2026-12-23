@@ -1,0 +1,26 @@
+# Copyright (C) 2026 SpacemiT (Hangzhou) Technology Co. Ltd.
+# SPDX-License-Identifier: Apache-2.0
+# Advertise a matching APK in the served page. Only modify the staged HTML.
+if(NOT DEFINED OPERATOR_WEB_ROOT)
+    set(OPERATOR_WEB_ROOT "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/share/humanoid_common/operator_web")
+endif()
+set(_index "${OPERATOR_WEB_ROOT}/index.html")
+set(_app "${OPERATOR_WEB_ROOT}/downloads/SpacemiT-Operator")
+file(READ "${_index}" _html)
+string(REGEX REPLACE "  <meta name=\"spacemit-operator-apk\" content=\"[^\"]*\"/>\n" "" _page "${_html}")
+if(EXISTS "${_app}.apk" AND EXISTS "${_app}.meta")
+    file(READ "${_app}.meta" _info LIMIT 256)
+    string(STRIP "${_info}" _info)
+    file(SIZE "${_app}.apk" _size)
+    file(SHA256 "${_app}.apk" _sha)
+    if(_info MATCHES "^[1-9][0-9]*:[0-9]+[.][0-9]+[.][0-9]+:${_size}:${_sha}$")
+        string(REPLACE "<head>\n" "<head>\n  <meta name=\"spacemit-operator-apk\" content=\"${_info}\"/>\n"
+            _page "${_page}")
+    else()
+        message(WARNING "Operator APK metadata mismatch, omitting update advertisement")
+    endif()
+endif()
+if(NOT _page STREQUAL _html)
+    file(WRITE "${_index}.new" "${_page}")
+    file(RENAME "${_index}.new" "${_index}")
+endif()

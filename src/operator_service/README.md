@@ -25,7 +25,7 @@
 - `clients/terminal/`：独立终端程序 `hmi_tui`，`terminal_ui.cpp` 复用原 ANSI 四页界面。
 - `clients/web/`：服务端提供的静态网页，包含手机布局和扫码配对。
 - `clients/gamepad/`：evdev 输入、可配置按键和摇杆、可选震动。
-- `clients/android/`：Android 扫码、连接和生命周期外壳，使用同一份网页操作台。
+- `clients/android/` 负责 Android 热点连接和扫码配对，动作预览与遥控均使用网页操作台。
 
 Android App 不是第二套控制实现：页面仍通过 WebSocket 调用操作服务。
 浏览器/Android 不直接读写 SHM，C++ 客户端也不链接 transport、RL 或电机库。
@@ -70,11 +70,15 @@ hmi_runtime /absolute/path/robot.yaml --real --export-pairing --public-url http:
 凭据首次随机生成，私有保存为 `credential`，跨重启保留。未配置管理员密码时，二维码等同
 操作钥匙，不应公开发布；扫描后仍须显式申请控制权，扫码本身不触发上电。浏览器只在当前标签页的 sessionStorage
 保留连接凭据，自动移除地址栏中的凭据，不写 localStorage。本机自动连接接口和
-`/pairing.svg` 只允许回环地址、正确 Host 和同源请求；局域网必须通过已有二维码配对。
+`/pairing.svg` 只允许回环地址、正确 Host 和同源请求。普通局域网仍需已有配对凭据。
 
 实机网页可从同一服务下载 `/downloads/SpacemiT-Operator.apk`，支持 GET/HEAD，文件位于
 `operator_web/downloads/`。这是不含凭据的安装包，不要求操作权限；下载不授予控制权。
 APK 缺失时返回 404，网页隐藏下载按钮；`terminal-only` 不提供下载入口。
+从 Android 0.2.3 开始，客户端会在连接前读取网页头部的 `spacemit-operator-apk` 版本信息。
+发布时同时更新安装包和版本文件，见 [App 更新](../../clients/android/README.md#app-更新)。
+更新检查不使用配对凭据，不申请控制权。
+
 YAML `operator_service.voice_chat_port` 大于 0 时，扫码首页默认语音，底部保留管理员入口。
 手机浏览器只在 HTTPS 页面里允许录音，所以语音由机器人上的语音服务提供：它给本控制台套一层 HTTPS
 （除 `/voice/` 外的请求原样转发到本服务，含 WebSocket），并提供语音面板 `/voice/panel.js`。网页在 HTTPS
@@ -83,6 +87,26 @@ YAML `operator_service.voice_chat_port` 大于 0 时，扫码首页默认语音�
 动作尚未收回时管理员页面不允许退出管理；取消并收回后再退出。App 保留管理员控制，语音使用浏览器扫码。
 本版本 HTTP/WS 没有链路加密，只用于受信任局域网，不应暴露公网。网页按钮显示的是
 control 实际回报的状态，不把“已受理”当作“已完成”。
+
+### 专用热点直连
+
+默认关闭。仅在实机的专用、受密码保护的 Wi-Fi 热点上启用。
+启用后能接入该热点的设备均可发起普通操作会话。未配置管理员密码时，
+这些设备也可申请控制权。不要在办公网、共享网络或普通 Wi-Fi 客户端连接上启用。
+
+在机器本地配置 `operator_service.hotspot_profile_uuid` 为 NetworkManager 的专用 AP
+连接 UUID（可通过 `nmcli -f NAME,UUID,DEVICE connection show --active` 核对）。
+将 `operator_service.public_url` 配置为该热点实际的 HTTP IPv4 网关地址及服务端口，
+例如 `http://192.168.50.1:8766`，并确保服务监听该地址。更换热点配置后需重新核对 UUID。
+
+[Android 客户端](../../clients/android/README.md) 只探测 Wi-Fi 网关。
+`GET /api/v1/hotspot` 只返回应用标识和协议版本。服务在探测和 WebSocket 握手时
+分别检查本地地址、Host、对端同网段、无线网卡的 ARP 邻居和 NetworkManager 活动配置。
+握手还要求匹配 Origin。检查通过的会话才可在 hello 使用 `hotspot` 选择直连。
+这类会话不能通过 `pairing` 获取长期二维码，仍执行管理员权限和控制权租约检查。
+缺少网卡信息或配置不匹配时使用常规扫码配对。`terminal-only` 不提供热点入口。
+
+### 管理员权限
 
 配置 `operator_service.admin_password_hash` 可限制公开扫码凭据只能查看状态、访问语音，
 管理员登录后才能申请控制权或发送命令。格式为 `pbkdf2-sha256:100000:<32位盐hex>:<64位摘要hex>`；
@@ -170,6 +194,25 @@ operator_service:
 桌面空格将目标速度归零，不取消动作、不释放控制权。
 页面刷新异常清除输入并提示错误，但不关闭正常连接。诊断 `client_event` 记录方向按下、
 页面离开、脚本异常和速度拒绝，不授予控制权或发送运动命令。
+
+### 动作预览
+
+网页和 [Android](../../clients/android/README.md#动作预览) 共用预览窗口。机型负责选择动作、
+提供清单和视频。在机型配置中用 `operator_service.action_preview_root` 指定资源目录。
+相对路径以 `robot_base.robot_dir` 为基准，支持绝对路径。未指定目录、目录配置为空或使用
+`terminal-only` 模式时关闭预览，客户端不会请求清单或视频。
+
+HMI 通过 GET/HEAD 提供以下静态资源，无需配对凭据。目录中只能放可向局域网公开的内容。
+
+- `/action-previews/manifest.json` 对应根目录的清单。客户端接受最大 256 KiB 的 JSON，
+  要求 `version` 为 1、`robot` 与当前机型一致。`actions` 对象以 `<策略名>.<动作键>` 索引，
+  独立轨迹菜单直接使用动作键。只匹配当前环境的菜单，显示名称取自该菜单。
+- 每条记录提供 `sha256`（64 位小写十六进制）、`bytes`（视频字节数，最小 1 字节，最大 8 MiB）
+  和 `source`（`reference` 运动学、`trace` 仿真轨迹或 `simulation` 闭环仿真）。
+  客户端按哈希读取 `/action-previews/clips/<sha256>.mp4`，多个动作可以复用一个文件。
+
+在同一目录更新视频和清单后，重新连接即可读取新清单，无需重启 HMI。
+缺少清单或没有匹配动作时隐藏入口，播放预览不发送动作命令。
 
 ### 终端
 
@@ -314,7 +357,7 @@ CTest 包含纯服务规则和真实 WebSocket/C++ SDK 往返测试，网络测�
 TUI 客户端可独立退出、重连，无需重启核心进程。完整重启不改变固定二维码。
 
 网页离线回归：`node example/operator_service/test_web.js`。
-浏览器触屏回归：`node example/operator_service/test_web_browser.js`，需要 Playwright；
+浏览器触屏回归使用 `node example/operator_service/test_web_browser.js`，需要 Playwright 和支持 libx264 的 FFmpeg，
 只连接回环测试页面和模拟状态。`OPERATOR_BROWSER` 指定浏览器，
 `OPERATOR_WEB_TEST_OUTPUT` 指定截图目录。
 

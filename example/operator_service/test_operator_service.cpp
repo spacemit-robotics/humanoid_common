@@ -219,6 +219,101 @@ void TestRobotFeedback() {
     }
 }
 
+void TestVoicePrerequisite() {
+    using namespace operator_service;  // NOLINT(build/namespaces)
+    using Phase = robot_base::PolicySwitchStatus::Phase;
+    const auto path = std::filesystem::temp_directory_path() /
+        ("operator_chain_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".yaml");
+    std::ofstream(path) << R"(operator_service: {managed_motion: true}
+robot_base: {joint_names: [hip]}
+rl_policy:
+    onnx_infer:
+        policy_names: [walk, warmup, other, show]
+        policies:
+            walk: {switch_group: body, voice_action_policies: [show]}
+            warmup: {switch_group: body}
+            other: {switch_group: body}
+            show: {switch_group: body, prerequisite: {policy: warmup, duration: 1.0}}
+)";
+    auto config = LoadConfig(path.string());
+    std::filesystem::remove(path);
+    config.token = "operator";
+    config.voice_token = "voice-test";
+    config.lease_ms = 5000;
+
+    enum class Case { Complete, Takeover, WrongPolicy, WrongSequence, WrongTarget, StaleSequence, PrematureReady };
+    for (auto test : {Case::Complete, Case::Takeover, Case::WrongPolicy, Case::WrongSequence, Case::WrongTarget,
+            Case::StaleSequence, Case::PrematureReady}) {
+        Service service(config);
+        robot_base::ControlStatus status;
+        status.mode = robot_base::ControlMode::RL;
+        status.hmi_connected = true;
+        status.active_policy = "walk";
+        robot_base::RobotFeedback feedback;
+        feedback.available = feedback.fresh = feedback.has_base_imu = true;
+        feedback.stream_id = feedback.num_dof = 1;
+        const auto sample = [&]() {
+            service.UpdateStatus(status, {});
+            feedback.sequence = ++feedback.packet_sequence;
+            feedback.received_at_unix_s = UnixTimeSeconds();
+            service.UpdateFeedback(feedback);
+            service.Tick();
+        };
+        sample();
+        std::this_thread::sleep_for(std::chrono::milliseconds(215));
+        sample();
+        const auto web = service.Open(), voice = service.Open();
+        uint64_t id = 0;
+        const auto call = [&](uint64_t session, const std::string &op, const Json &args = Json::object()) {
+            return service.Handle(session, {{"v", 1}, {"id", ++id}, {"op", op}, {"args", args}}).at("ok").get<bool>();
+        };
+        const auto auth = [&]() { return service.StatusMessage(voice).at("automation"); };
+        const auto revision = [&]() { return Json{{"revision", auth().at("revision")}}; };
+        assert(call(web, "hello", {{"token", config.token}}));
+        assert(call(voice, "hello", {{"token", config.voice_token}}));
+        assert(call(voice, "voice_register", {{"policies", {"walk", "show"}}}));
+        assert(call(web, "voice_grant", revision()));
+        const auto grant = auth().at("grant");
+        assert(call(voice, "acquire", revision()));
+        assert(call(voice, "policy", {{"policy", "show"}}));
+        const auto sequence = service.Command().policy_request_sequence;
+        status.active_policy = test == Case::WrongPolicy ? "other" : "warmup";
+        status.policy_switch = {sequence, Phase::PREPARING, "show", {}};
+        if (test == Case::WrongSequence) ++status.policy_switch.sequence;
+        if (test == Case::WrongTarget) status.policy_switch.policy = "other";
+        sample();
+        if (test == Case::WrongPolicy || test == Case::WrongSequence || test == Case::WrongTarget) {
+            assert(auth().at("grant") == 0 && !service.Snapshot(voice).owns_control);
+            continue;
+        }
+        assert(auth().at("grant") == grant && service.Snapshot(voice).owns_control);
+        assert(auth().at("voice_prerequisite") == "warmup" && call(voice, "renew"));
+        assert(!service.StatusMessage(web).at("automation").contains("voice_prerequisite"));
+        assert(!call(voice, "interaction", {{"action", "wave"}}));
+        if (test == Case::StaleSequence) {
+            ++status.policy_switch.sequence;
+            sample();
+            assert(auth().at("grant") == 0 && !service.Snapshot(voice).owns_control);
+            continue;
+        }
+        assert(service.Snapshot(voice).request.phase == "accepted");
+        if (test == Case::Takeover) {
+            assert(call(web, "takeover", revision()));
+            assert(service.Command().switch_policy.empty());
+        }
+        if (test != Case::PrematureReady) status.active_policy = "show";
+        status.policy_switch.phase = Phase::READY;
+        sample();
+        assert(!auth().contains("voice_prerequisite"));
+        if (test == Case::Complete) {
+            assert(auth().at("grant") == grant && service.Snapshot(voice).request.phase == "completed");
+        } else {
+            assert(auth().at("grant") == 0 && !service.Snapshot(voice).owns_control);
+            assert(service.Snapshot(voice).request.phase != "completed");
+        }
+    }
+}
+
 void TestManagedMotion() {
     using namespace operator_service;  // NOLINT(build/namespaces)
     using Phase = robot_base::InteractionStatus::Phase;
@@ -1349,6 +1444,7 @@ int main(int argc, char **argv) {
     TestHotspotLogin();
     TestRobotFeedback();
     TestManagedMotion();
+    TestVoicePrerequisite();
     TestTeleop();
     TestMotionRearm();
     TestAdministrator();

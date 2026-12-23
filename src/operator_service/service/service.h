@@ -45,6 +45,7 @@ struct Config {
     bool managed_motion = false;
     std::string voice_token, navigation_token;
     std::map<std::string, std::vector<std::string>> voice_action_routes;
+    std::map<std::string, std::string> policy_prerequisites;
     std::map<std::string, std::vector<std::string>> voice_actions;
     std::string admin_password_hash;
     std::string connection_file;
@@ -135,6 +136,7 @@ private:
     bool Neutral() const;
     void ObserveMotion(bool restart = false);
     bool Settled(Source source) const;
+    bool VoiceSwitchMatches() const;
     bool VoicePolicyReady() const;
     bool VoiceReady() const;
     bool CanResumeNavigation() const;

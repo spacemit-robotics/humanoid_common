@@ -385,6 +385,10 @@ Config LoadConfig(const std::string &path) {
             yaml.Read<bool>(base + ".command.client_smoothing").value_or(true));
         p.switch_group = yaml.Read<std::string>(base + ".switch_group").value_or("");
         if (c.managed_motion) {
+            const auto prerequisite = yaml.Read<std::string>(base + ".prerequisite.policy");
+            const auto duration = yaml.Read<double>(base + ".prerequisite.duration").value_or(0);
+            if (prerequisite && !prerequisite->empty() && *prerequisite != name && std::isfinite(duration) && duration > 0)
+                c.policy_prerequisites.emplace(name, *prerequisite);
             if (auto routes = yaml.Read<std::vector<std::string>>(base + ".voice_action_policies"))
                 c.voice_action_routes.emplace(name, *routes);
             if (auto actions = yaml.Read<std::vector<std::string>>(base + ".voice_actions"))
@@ -679,6 +683,20 @@ bool Service::Settled(Source source) const {
         feedback_.age_s + std::max(0.0, now - feedback_at_) <= std::min(0.5, config_.status_timeout);
 }
 
+bool Service::VoiceSwitchMatches() const {
+    using Phase = robot_base::PolicySwitchStatus::Phase;
+    const auto &sw = status_.policy_switch;
+    if (!owner_ || owner_ != voice_session_ || !voice_armed_ || status_.mode != robot_base::ControlMode::RL ||
+        status_.planner.phase != robot_base::PlannerStatus::Phase::IDLE || result_.phase != "accepted" ||
+        result_.operation != "policy" || !sw.sequence || sw.sequence != command_.policy_request_sequence ||
+        sw.policy != pending_target_) return false;
+    if (status_.active_policy == pending_target_) return sw.phase == Phase::PREPARING || sw.phase == Phase::READY;
+    // The controller reports the final target throughout the configured intermediate stage.
+    const auto pre = config_.policy_prerequisites.find(pending_target_);
+    return sw.phase == Phase::PREPARING && pre != config_.policy_prerequisites.end() &&
+        pre->second == status_.active_policy && ActivePolicy() && PolicyEnabled(status_.active_policy);
+}
+
 bool Service::VoicePolicyReady() const {
     return voice_session_ && Now() < voice_until_ && Online() && !returning_ &&
         std::find(voice_policies_.begin(), voice_policies_.end(), status_.active_policy) != voice_policies_.end() &&
@@ -837,6 +855,7 @@ void Service::UpdateStatus(const robot_base::ControlStatus &status, const robot_
     const bool preview_changed = config_.preview_paths.size() > 1 && status.active_policy != status_.active_policy &&
         (config_.preview_paths.count(status.active_policy) || config_.preview_paths.count(status_.active_policy));
     if (status.environment != status_.environment || preview_changed) ++catalog_revision_;
+    const bool was_prerequisite = status_.active_policy != pending_target_ && VoiceSwitchMatches();
     status_ = status;
     auto &detail = status_.policy_switch.detail;
     waiting_for_input_ = detail.rfind(robot_base::kWaitingForPolicyInput, 0) == 0;
@@ -859,18 +878,10 @@ void Service::UpdateStatus(const robot_base::ControlStatus &status, const robot_
     fault_ = fault;
     status_at_ = Now();
     status_samples_ = std::min(2, status_samples_ + 1);
+    // A prerequisite must keep acknowledging the same request even if the policy stays unchanged.
+    if ((changed || was_prerequisite) && !VoiceSwitchMatches()) RevokeVoice();
     if (changed) {
         ++authority_revision_;
-        // Only the exact switch requested under the current voice lease can
-        // carry its grant across a policy change. Manual changes always revoke.
-        const auto &sw = status.policy_switch;
-        using Phase = robot_base::PolicySwitchStatus::Phase;
-        const bool requested = owner_ && owner_ == voice_session_ && voice_armed_ &&
-            status.mode == robot_base::ControlMode::RL && status.planner.phase == PlannerPhase::IDLE &&
-            result_.phase == "accepted" && result_.operation == "policy" &&
-            status.active_policy == pending_target_ && sw.policy == pending_target_ &&
-            sw.sequence == command_.policy_request_sequence && (sw.phase == Phase::PREPARING || sw.phase == Phase::READY);
-        if (!requested) RevokeVoice();
         ClearVelocity(true);
         if (teleop_preset_ != "slow") {
             teleop_preset_ = "slow";
@@ -899,7 +910,9 @@ void Service::UpdateStatus(const robot_base::ControlStatus &status, const robot_
         status.policy_switch.sequence == command_.policy_request_sequence &&
         status.policy_switch.policy == pending_target_) {
         using Phase = robot_base::PolicySwitchStatus::Phase;
-        if (status.policy_switch.phase == Phase::READY)
+        if (status.policy_switch.phase == Phase::READY && OwnerSource() == Source::Voice && !VoiceSwitchMatches())
+            Finish("rejected", "voice policy handoff did not reach the requested policy");
+        else if (status.policy_switch.phase == Phase::READY)
             Finish("completed", "control prepared requested policy");
         else if (status.policy_switch.phase == Phase::FAILED)
             Finish("failed", detail);
@@ -1103,6 +1116,8 @@ Json Service::StatusMessage(uint64_t session) const {
             {"navigation_paused", navigation_paused_}, {"can_resume", CanResumeNavigation()},
             {"grant", voice_armed_ ? voice_grant_ : 0},
             {"registered", session != 0 && session == voice_session_}};
+        if (session == voice_session_ && status_.active_policy != pending_target_ && VoiceSwitchMatches())
+            message["automation"]["voice_prerequisite"] = status_.active_policy;
     }
     if (SeatEnabled()) {
         message["startup"] = status_.seated_startup ? "seated" : "suspended";

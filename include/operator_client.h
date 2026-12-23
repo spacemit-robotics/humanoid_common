@@ -23,6 +23,8 @@ public:
     bool Connected() const;
     std::string LastError() const;
     Status LatestStatus() const;
+    // Read the voice grant/ownership flag from the same status frame.
+    Status LatestStatus(bool *voice_active) const;
     // Requires authentication, not a control lease. Re-subscribe after reconnecting.
     Reply SubscribeRobotFeedback(bool enabled = true);
     // Thread-safe snapshot; fresh becomes false on timeout, unsubscribe or disconnect.

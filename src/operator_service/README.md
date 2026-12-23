@@ -289,6 +289,11 @@ operator_audio robot.yaml --once service.ready --dry-run
 均不触发；音频观察器初次连接或重连只记录当前值，不重播旧事件。
 这与 `gamepad.connected/disconnected` 的输入设备连接提示分开，不改变控制权或超时处理。
 
+使用语音控制时，音频进程从同一帧读取 `automation.voice` 与 `automation.source`。
+语音已授权或正在持权期间，由语音前端负责应答。本地播放器终止正在播放的普通提示，
+丢弃队列，并持续跟踪状态，避免回切后补播接管、策略名或动作名。故障、掉电与安全
+状态提示保留。人工接管时立即恢复原有提示。没有 `automation` 的机型沿用原有行为。
+
 ## 外部协议
 
 WebSocket 路径 `/api/v1/ws`；JSON UTF-8 文本，版本 `v: 1`。建立连接后先验证身份：

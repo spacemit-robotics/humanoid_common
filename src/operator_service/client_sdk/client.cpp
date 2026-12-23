@@ -55,12 +55,15 @@ struct Client::Impl {
     uint64_t next_id = 0;
     uint64_t waiting_id = 0;
     Status status;
+    bool voice_active = false;
     NavigationAccess navigation;
     void ApplyStatus(const Json &data) {
         status = DecodeStatus(data);
+        voice_active = false;
         navigation = {};
         if (!data.contains("automation")) return;
         const auto &a = data.at("automation");
+        voice_active = a.at("voice") == "armed" || a.value("source", "") == "voice";
         navigation.inhibited = a.at("navigation_paused").get<bool>() || a.at("voice") == "armed" ||
             (!status.owns_control && !status.owner.empty());
         navigation.hold_idle = a.at("voice") == "offline";
@@ -329,12 +332,16 @@ std::string Client::LastError() const {
     return impl_->error;
 }
 Status Client::LatestStatus() const {
+    return LatestStatus(nullptr);
+}
+Status Client::LatestStatus(bool *voice_active) const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     auto s = impl_->status;
     if (!impl_->connected || std::chrono::steady_clock::now() - impl_->last_status > std::chrono::seconds(1)) {
         s.online = false;
         s.owns_control = false;
     }
+    if (voice_active) *voice_active = s.online && impl_->voice_active;
     return s;
 }
 Reply Client::SubscribeRobotFeedback(bool enabled) {

@@ -122,8 +122,9 @@ int main(int argc, char **argv) {
                 if (!client.Connect(options, &error)) throw std::runtime_error(error);
                 events.Reset();
                 while (!stopped && client.Connected()) {
-                    const auto status = client.LatestStatus();
-                    player.Synchronize(status);
+                    bool voice_active = false;
+                    const auto status = client.LatestStatus(&voice_active);
+                    player.Synchronize(status, voice_active);
                     if (!status.online) player.Clear();
                     else if (announce_ready) {
                         announce_ready = false;

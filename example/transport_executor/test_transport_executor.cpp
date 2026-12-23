@@ -728,13 +728,26 @@ int main(int argc, char *argv[]) {
         all_ok = false;
     }
 
+    for (int key : {1, 4, 2, 0}) {
+        robot_base::Command seat;
+        seat.key = key;
+        seat.seat_request_sequence = 0xabcdef01U;
+        const bool sent = hmi->SendCommandV2(seat, 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (!sent || !control->RecvCommandV2(recv_hmi, recv_fault_ack_sequence) ||
+            recv_hmi.key != key || recv_hmi.seat_request_sequence != seat.seat_request_sequence ||
+            recv_hmi.policy_request_sequence || recv_hmi.motion_rearm_sequence) {
+            std::cerr << "[test] seated request sequence lost or misrouted\n";
+            all_ok = false;
+        }
+    }
     robot_base::Command neutral_cmd;
     neutral_cmd.motion_rearm_sequence = 0x123456789abcdef0ULL;
     bool neutral_ok = hmi->SendCommandV2(neutral_cmd, 0);
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
     neutral_ok = neutral_ok && control->RecvCommandV2(recv_hmi, recv_fault_ack_sequence) &&
         recv_hmi.switch_policy.empty() && recv_hmi.policy_request_sequence == 0 &&
-        recv_hmi.motion_rearm_sequence == neutral_cmd.motion_rearm_sequence;
+        recv_hmi.motion_rearm_sequence == neutral_cmd.motion_rearm_sequence && recv_hmi.seat_request_sequence == 0;
     all_ok = all_ok && neutral_ok;
     std::cout << "[test] 中立速度确认序号: " << (neutral_ok ? "通过" : "失败") << "\n";
 
@@ -884,7 +897,7 @@ int main(int argc, char *argv[]) {
             !latest.has_joint_effort && latest.has_base_imu && latest.angular_velocity[0] == 0.15
         : !latest.available;
     const bool status_ok = recv_status.mode == robot_base::ControlMode::RL &&
-        feedback_ok &&
+        feedback_ok && recv_status.packet_sequence != 0 &&
         recv_status.hmi_connected &&
         recv_status.environment == status.environment &&
         std::abs(recv_status.vx - status.vx) < 1e-4f &&
@@ -917,6 +930,7 @@ int main(int argc, char *argv[]) {
         recv_status_fault.detail == status_fault.detail;
     std::cout << "[test] 状态回传: mode="
         << static_cast<int>(recv_status.mode)
+        << ", seq=" << recv_status.packet_sequence << ", feedback_ok=" << feedback_ok
         << ", policy=" << recv_status.active_policy
         << ", vx=" << recv_status.vx << "\n";
     std::cout << "[test] 状态回传验证: "
@@ -924,9 +938,10 @@ int main(int argc, char *argv[]) {
     all_ok = all_ok && status_ok;
 
     // The core fault heartbeat remains usable without a new driver sample.
+    const auto previous_sequence = recv_status.packet_sequence;
     if (!control->SendStatusV2(status, status_fault)) return 1;
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    if (!hmi->RecvStatusV2(recv_status, recv_status_fault) ||
+    if (!hmi->RecvStatusV2(recv_status, recv_status_fault) || recv_status.packet_sequence != previous_sequence + 1 ||
         recv_status.mode != status.mode || recv_status_fault.code != status_fault.code) return 1;
 
     robot_base::ControlStatus trajectory_status;

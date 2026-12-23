@@ -86,6 +86,8 @@ struct FaultPacket {
  * @brief HMI 命令数据包
  */
 struct HmiCmdPacket {
+    // Wire-only discriminator. A release decodes to key zero, never a state transition.
+    static constexpr int32_t kSeatRelease = 9;
     PacketHeader header{};
     int32_t key = 0;
     float vx = 0.0f;
@@ -632,8 +634,11 @@ inline bool CanEncodeStatus(const robot_base::ControlStatus &status,
 }
 
 inline bool ValidHmiCmdPacket(const HmiCmdPacket &packet) {
+    const bool seat_release = packet.key == HmiCmdPacket::kSeatRelease &&
+        !packet.switch_policy[0] && packet.policy_request_sequence != 0 &&
+        packet.policy_request_sequence <= UINT32_MAX;
     return ValidHeader(packet.header, MsgType::HMI_CMD) &&
-        ValidCommandKey(packet.key) && std::isfinite(packet.vx) &&
+        (ValidCommandKey(packet.key) || seat_release) && std::isfinite(packet.vx) &&
         std::isfinite(packet.vy) && std::isfinite(packet.wz) &&
         HasNullTerminator(packet.switch_policy) &&
         ValidInteractionOperationValue(packet.interaction_operation) &&

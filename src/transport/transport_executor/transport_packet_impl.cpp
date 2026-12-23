@@ -171,8 +171,13 @@ bool TransportPacketImpl::SendCommandV2(const robot_base::Command &cmd,
     p.wz = cmd.wz;
     p.acknowledge_fault_sequence = acknowledge_fault_sequence;
     std::strncpy(p.switch_policy, cmd.switch_policy.c_str(), sizeof(p.switch_policy) - 1);
-    // An empty switch_policy uses the v8 sequence slot for a motion re-arm acknowledgement.
+    // The v8 sequence slot is shared by mutually exclusive operations.
     p.policy_request_sequence = cmd.switch_policy.empty() ? cmd.motion_rearm_sequence : cmd.policy_request_sequence;
+    if (!cmd.key && cmd.seat_request_sequence && cmd.switch_policy.empty() && !cmd.motion_rearm_sequence)
+        p.key = HmiCmdPacket::kSeatRelease;
+    if (cmd.switch_policy.empty() && (cmd.key == 1 || cmd.key == 4 || cmd.key == 2 ||
+            p.key == HmiCmdPacket::kSeatRelease))
+        p.policy_request_sequence = cmd.seat_request_sequence;
     p.interaction_sequence = cmd.interaction.sequence;
     p.interaction_operation = static_cast<uint8_t>(cmd.interaction.operation);
     std::strncpy(p.interaction_action, cmd.interaction.action.c_str(),
@@ -196,14 +201,18 @@ bool TransportPacketImpl::RecvCommandV2(robot_base::Command &cmd,
     if (RecvPacket(Channel::HMI, &p, sizeof(p)) != sizeof(p) || !ValidHmiCmdPacket(p))
         return false;
 
-    cmd.key = p.key;
+    const bool released = p.key == HmiCmdPacket::kSeatRelease;
+    cmd.key = released ? 0 : p.key;
     cmd.vx = p.vx;
     cmd.vy = p.vy;
     cmd.wz = p.wz;
     acknowledge_fault_sequence = p.acknowledge_fault_sequence;
     cmd.switch_policy = DecodeText(p.switch_policy);
     cmd.policy_request_sequence = cmd.switch_policy.empty() ? 0 : p.policy_request_sequence;
-    cmd.motion_rearm_sequence = cmd.switch_policy.empty() ? p.policy_request_sequence : 0;
+    const bool seat_key = released || (cmd.switch_policy.empty() && (cmd.key == 1 || cmd.key == 4 || cmd.key == 2));
+    if (seat_key && p.policy_request_sequence > UINT32_MAX) return false;
+    cmd.seat_request_sequence = seat_key ? static_cast<uint32_t>(p.policy_request_sequence) : 0;
+    cmd.motion_rearm_sequence = !seat_key && cmd.switch_policy.empty() ? p.policy_request_sequence : 0;
     cmd.interaction.sequence = p.interaction_sequence;
     cmd.interaction.operation =
         static_cast<robot_base::InteractionRequest::Operation>(
@@ -227,6 +236,7 @@ bool TransportPacketImpl::SendStatusV2(const robot_base::ControlStatus &status,
     ControlStatusPacket p{};
     p.header.type = static_cast<uint16_t>(MsgType::CONTROL_STATUS);
     p.header.seq = status_seq_ + 1;
+    if (!p.header.seq) ++p.header.seq;  // Zero is reserved for unnumbered input.
     p.control_mode = static_cast<int8_t>(status.mode);
     p.readiness = (status.zero_ready ? ControlStatusPacket::kZeroReady : 0) |
         (status.seated_startup ? ControlStatusPacket::kSeatedStartup : 0) |
@@ -268,6 +278,7 @@ bool TransportPacketImpl::RecvStatusV2(robot_base::ControlStatus &status,
         return false;
     }
 
+    status.packet_sequence = p.header.seq;
     status.mode = static_cast<robot_base::ControlMode>(p.control_mode);
     status.zero_ready = p.readiness & ControlStatusPacket::kZeroReady;
     status.seated_startup = p.readiness & ControlStatusPacket::kSeatedStartup;

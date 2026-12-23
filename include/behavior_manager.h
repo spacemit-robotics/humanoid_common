@@ -100,6 +100,18 @@ public:
     void SetCommand(const robot_base::Command &cmd);
 
     /**
+     * @brief 设置运行时命令，HMI 断连时的中性命令不代表操作员松开了按键
+     * @param cmd 控制命令，断连时由调用方清除过期请求
+     * @param hmi_connected 命令是否来自在线的 HMI
+     */
+    void SetCommand(const robot_base::Command &cmd, bool hmi_connected);
+
+    /**
+     * @brief 在合并同批 HMI 消息前记录坐姿请求结束，防止后到的旧包覆盖松键通知
+     */
+    void ObserveSeatRelease(uint32_t sequence);
+
+    /**
      * @brief 在 POWER_OFF 下确认已经恢复的锁存故障
      */
     void AcknowledgeFault(uint64_t sequence);

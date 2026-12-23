@@ -501,6 +501,8 @@ void Service::Finish(const std::string &phase, const std::string &message) {
     result_.phase = phase;
     result_.message = message;
     command_.key = 0;
+    if (command_.seat_request_sequence) ended_seat_request_ = command_.seat_request_sequence;
+    command_.seat_request_sequence = 0;
     command_.switch_policy.clear();
     command_.policy_request_sequence = 0;
     acknowledge_sequence_ = 0;
@@ -699,9 +701,14 @@ void Service::UpdateStatus(const robot_base::ControlStatus &status, const robot_
         if (status.mode != robot_base::ControlMode::POWER_OFF) Finish("rejected", "startup mode locked");
         else if (status.seated_startup == (pending_target_ == "seated")) Finish("completed", "startup mode changed");
     } else if (result_.operation == "state") {
+        const bool seat_start = (status.mode == robot_base::ControlMode::POWER_OFF && command_.key == 1) ||
+            (status.mode == robot_base::ControlMode::DAMP && command_.key == 4) ||
+            (status.mode == robot_base::ControlMode::HOME && command_.key == 2);
         if (pending_target_ == StateName(status.mode) && (status.mode != source_mode_ || command_sent_))
             Finish("completed", "control entered requested state");
         else if (status.mode != source_mode_) Finish("rejected", "control entered a different state");
+        else if (seat_start && status.seated_startup && !status.seat_ready)
+            Finish("cancelled", "seated startup prerequisites changed");
         else if (command_.key == robot_base::kCommandSitDown && !CanSitDown())
             Finish("cancelled", "seat return prerequisites changed");
     } else if (result_.operation == "policy" &&
@@ -740,7 +747,17 @@ void Service::UpdateStatus(const robot_base::ControlStatus &status, const robot_
         Finish("rejected", fault.detail);
     }
 }
-robot_base::Command Service::Command() const { return command_; }
+robot_base::Command Service::Command() const {
+    auto cmd = command_;
+    // An idle HMI has no pending request from any earlier snapshot, even
+    // after a restart. Keep the current snapshot available for one click.
+    const auto current = status_.packet_sequence;
+    if (!cmd.key && cmd.switch_policy.empty() && !cmd.motion_rearm_sequence && status_.seated_startup && current) {
+        const uint32_t previous = current == 1 ? UINT32_MAX : current - 1;
+        cmd.seat_request_sequence = ended_seat_request_ == current ? current : previous;
+    }
+    return cmd;
+}
 void Service::UpdateFeedback(const robot_base::RobotFeedback &sample) {
     if (sample.stream_id == 0) return;
     const double now = Now();
@@ -1124,7 +1141,12 @@ Json Service::Handle(uint64_t session, const Json &request) {
             const auto mode = status_.mode;
             int key = 0;
             if (target == "POWER_OFF") key = -1;
-            if (target == "DAMP" && mode != M::SAFETY) key = 1;
+            if (target == "DAMP" && mode != M::SAFETY) {
+                if (mode == M::POWER_OFF && status_.seated_startup &&
+                    (!SeatEnabled() || !status_.seat_ready || !status_.hmi_connected || fault_.active || fault_.latched))
+                    return fail("not_ready", "check seated startup posture and faults before enabling damping");
+                key = 1;
+            }
             const bool sit_down = target == "HOME" && args.value("sit_down", false);
             // A generic HOME shortcut (e.g. from a gamepad) must never start a descent.
             if (target == "HOME" && !sit_down && mode == M::DAMP &&
@@ -1144,6 +1166,13 @@ Json Service::Handle(uint64_t session, const Json &request) {
             if (!key) return fail("not_ready", "state prerequisite is not satisfied");
             if (key == 3 && !config_.trajectory_enabled && !PolicyEnabled(status_.active_policy))
                 return fail("unavailable", EnvironmentMessage("policy " + status_.active_policy));
+            // Bind a request to the control snapshot that permitted it. The
+            // counter belongs to control and survives HMI restarts on any host.
+            if (status_.seated_startup && ((key == 1 && mode == M::POWER_OFF) || key == 4 || key == 2)) {
+                if (!status_.packet_sequence || status_.packet_sequence == ended_seat_request_)
+                    return fail("not_ready", "waiting for the next control status");
+                command_.seat_request_sequence = status_.packet_sequence;
+            }
             command_.key = key;
             source_mode_ = mode;
             pending_target_ = target;

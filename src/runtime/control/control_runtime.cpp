@@ -455,6 +455,9 @@ int main(int argc, char *argv[]) {
             robot_base::Command hmi;
             uint64_t hmi_fault_ack_sequence = 0;
             while (transport->RecvCommandV2(hmi, hmi_fault_ack_sequence)) {
+                // A later datagram in this batch can replace the neutral packet.
+                if (hmi.key == 0 && hmi.seat_request_sequence)
+                    bm.ObserveSeatRelease(hmi.seat_request_sequence);
                 cmd = hmi;
                 fault_ack_sequence = hmi_fault_ack_sequence;
                 has_hmi = true;
@@ -549,6 +552,7 @@ int main(int argc, char *argv[]) {
         if (!hmi_connected) {
             // HMI 退出或链路中断后不保留旧速度和一次性请求。
             cmd.key = 0;
+            cmd.seat_request_sequence = 0;
             cmd.vx = 0.0f;
             cmd.vy = 0.0f;
             cmd.wz = 0.0f;
@@ -643,7 +647,7 @@ int main(int argc, char *argv[]) {
                         : latest_state_fault));
             bm.SetSensorData(latest_state);
             bm.SetSensorFault(control_fault);
-            bm.SetCommand(cmd);
+            bm.SetCommand(cmd, hmi_connected);
             bm.AcknowledgeFault(fault_ack_sequence);
             bm.Step(actual_control_dt, rl_dt);
             startup_fault = {};

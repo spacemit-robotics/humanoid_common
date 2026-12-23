@@ -62,11 +62,11 @@ function harness() {
         document: {body: element("body"), getElementById: element, hidden: false,
             querySelector: element, querySelectorAll: selector => {
             if (selector === '[data-state]') {
-                const home = element('[data-state="HOME"]');
-                home.dataset.state = "HOME";
-                const zero = element('[data-state="ZERO"]');
-                zero.dataset.state = "ZERO";
-                return [home, zero];
+                return ["POWER_OFF", "DAMP", "HOME", "ZERO"].map(state => {
+                    const button = element(`[data-state="${state}"]`);
+                    button.dataset.state = state;
+                    return button;
+                });
             }
             if (selector === '[data-motion]') return [...'wsadjl'].map(key => {
                 const button = element('direction-' + key); button.dataset.motion = key; return button;
@@ -145,7 +145,20 @@ async function main() {
         assert.doesNotMatch(h.element("fsm-note").textContent, /等待阻尼/);
         h.status({...seat, environment: "real", fault});
         assert.equal(h.element("fault-detail").textContent, fault.detail);
-        h.status(seat);
+        const damp = h.element('[data-state="DAMP"]');
+        assert.equal(damp.disabled, true);
+        const sent = h.sockets.at(-1).sent.length;
+        h.status({...seat, environment: "real", seat_ready: false});
+        assert.equal(damp.disabled, true);
+        assert.match(h.element("fsm-note").textContent, /掉电.*扶正/);
+        assert.equal(h.element("fault").hidden, true);
+        h.status({...seat, environment: "real", seat_ready: true});
+        assert.equal(damp.disabled, false);
+        assert.match(h.element("startup-hint").textContent, /手动调整坐姿/);
+        assert.equal(h.sockets.at(-1).sent.length, sent);
+        h.status({...seat, seat_ready: false});
+        assert.match(h.element("fsm-note").textContent, /Backspace/);
+        h.status({...seat, seat_ready: true});
         assert.match(h.element("fsm-note").textContent, /等待阻尼/);
         const home = h.element('[data-state="HOME"]');
         h.status({...seat, state: "DAMP", seat_ready: false, request: {operation: "policy", phase: "accepted"}});
@@ -155,6 +168,9 @@ async function main() {
         assert.equal(home.disabled, true);
         assert.equal(h.element("startup-suspended").disabled, true);
         assert.match(h.element("fsm-note").textContent, /Backspace/);
+        h.status({...seat, environment: "real", state: "DAMP", seat_ready: false});
+        assert.equal(home.disabled, true);
+        assert.match(h.element("fsm-note").textContent, /手动调整.*屈膝/);
         h.status({...seat, state: "DAMP", seat_ready: true});
         assert.match(h.element("fsm-note").textContent, /坐姿复位/);
         assert.equal(home.disabled, false);
@@ -166,6 +182,7 @@ async function main() {
         const zero = h.element('[data-state="ZERO"]');
         const holding = {...seat, state: "HOME", interaction: {progress: 1}};
         h.status({...holding, seat_ready: false});
+        assert.equal(damp.disabled, false);
         assert.equal(zero.disabled, true);
         assert.match(h.element("fsm-note").textContent, /等待常规运控/);
         h.status({...holding, seat_ready: true});

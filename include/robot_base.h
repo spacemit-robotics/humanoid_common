@@ -348,6 +348,7 @@ struct Command {
     InteractionRequest interaction;
     PlannerRequest planner;
     uint64_t motion_rearm_sequence = 0;  ///< Confirms neutral input for the reported velocity interlock.
+    uint32_t seat_request_sequence = 0;  ///< 发起坐姿请求时的控制状态包序号；零键带回已结束请求的序号
 };
 
 /**
@@ -472,7 +473,7 @@ struct RobotFeedback {
  */
 struct ControlStatus {
     bool seated_startup = false;  ///< HOME/ZERO 当前执行坐姿流程
-    bool seat_ready = false;      ///< 当前阶段允许坐姿复位、起身或返座，不表示检测到凳子
+    bool seat_ready = false;      ///< 当前阶段允许坐姿上电、复位、起身或返座，不表示检测到凳子
     ControlMode mode = ControlMode::POWER_OFF;  ///< 当前真实 FSM 状态
     bool zero_ready = false;                    ///< ZERO 已完成，可请求进入 RL 或 TRAJECTORY
     bool hmi_connected = false;                 ///< Control 在超时内收到过 HMI 心跳
@@ -485,6 +486,7 @@ struct ControlStatus {
     PolicySwitchStatus policy_switch;           ///< 最近一次策略切换的处理结果
     RuntimeEnvironment environment = RuntimeEnvironment::UNKNOWN;  ///< driver 上报的运行环境
     PlannerStatus planner;                      ///< RL 状态内参考动作规划器的状态
+    uint32_t packet_sequence = 0;                ///< 接收端读取的控制状态包序号，零保留给未编号的来源
 };
 
 /**

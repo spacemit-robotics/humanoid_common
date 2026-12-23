@@ -517,6 +517,46 @@ void TestStartupModes() {
             service.UpdateStatus(status, {});
             assert(service.StatusMessage(session).at("startup") == "seated");
             assert(service.Command().key == 0);
+            const Json damp = {{"state", "DAMP"}};
+            assert(!call("state", damp).at("ok"));
+            status.seat_ready = true;
+            status.packet_sequence = 110;
+            service.UpdateStatus(status, {});
+            assert(service.Command().key == 0);
+            assert(call("state", damp).at("ok"));
+            assert(service.Command().key == 1);
+            const auto refused = service.Command().seat_request_sequence;
+            service.MarkCommandSent();
+            service.Tick();
+            assert(refused == 110 && service.Command().seat_request_sequence == refused);
+            status.seat_ready = false;
+            ++status.packet_sequence;
+            service.UpdateStatus(status, {});
+            assert(service.Snapshot().request.phase == "cancelled" && service.Command().key == 0);
+            assert(service.Command().seat_request_sequence == refused);
+            status.seat_ready = true;
+            ++status.packet_sequence;
+            service.UpdateStatus(status, {});
+            assert(service.Command().key == 0);
+            assert(call("state", damp).at("ok"));
+            assert(service.Command().seat_request_sequence == status.packet_sequence);
+            // A newly started HMI continues in control's sequence space.
+            Service restarted(config);
+            restarted.UpdateStatus(status, {});
+            ++status.packet_sequence;
+            restarted.UpdateStatus(status, {});
+            assert(restarted.Command().key == 0);
+            assert(restarted.Command().seat_request_sequence == service.Command().seat_request_sequence);
+            const auto client = restarted.Open();
+            const auto send = [&](const std::string &op, const Json &args) {
+                return restarted.Handle(client, {{"v", 1}, {"id", ++id}, {"op", op}, {"args", args}}).at("ok");
+            };
+            assert(send("hello", {{"token", config.token}}) && send("acquire", Json::object()));
+            assert(send("state", damp));
+            assert(restarted.Command().seat_request_sequence == status.packet_sequence);
+            assert(restarted.Command().seat_request_sequence > service.Command().seat_request_sequence);
+            status.seat_ready = false;
+            service.UpdateStatus(status, {});
             assert(call("startup", {{"mode", "suspended"}}).at("ok"));
             assert(service.Command().key == robot_base::kCommandSuspendedStartup);
             status.seated_startup = false;
@@ -541,10 +581,12 @@ void TestStartupModes() {
         }
         assert(!call("startup", seated).at("ok"));
         status.seat_ready = seat;
+        ++status.packet_sequence;
         service.UpdateStatus(status, {});
         assert(service.Command().key == 0);  // No delayed execution of an earlier request.
         assert(call("state", home).at("ok"));
         assert(service.Command().key == 4);
+        assert((service.Command().seat_request_sequence != 0) == seat);
         status.mode = Mode::HOME;
         status.seat_ready = false;
         status.interaction.progress = 0;
@@ -582,9 +624,11 @@ void TestStartupModes() {
         service.UpdateStatus(status, {});
         assert(!call("state", {{"state", "ZERO"}}).at("ok"));
         status.seat_ready = true;
+        ++status.packet_sequence;
         service.UpdateStatus(status, {});
         assert(service.Command().key == 0);
         assert(call("state", {{"state", "ZERO"}}).at("ok"));
+        assert(service.Command().seat_request_sequence != 0);
         status.mode = Mode::ZERO;
         status.zero_ready = true;
         service.UpdateStatus(status, {});

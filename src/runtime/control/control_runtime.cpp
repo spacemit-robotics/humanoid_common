@@ -643,7 +643,7 @@ int main(int argc, char *argv[]) {
                         : latest_state_fault));
             bm.SetSensorData(latest_state);
             bm.SetSensorFault(control_fault);
-            bm.SetCommand(cmd);
+            bm.SetCommand(cmd, hmi_connected);
             bm.AcknowledgeFault(fault_ack_sequence);
             bm.Step(actual_control_dt, rl_dt);
             startup_fault = {};

@@ -1367,7 +1367,6 @@ void BehaviorManagerClass::Step(float control_dt, float rl_dt) {
     // The runtime replays the last HMI packet every tick. A refused request must
     // not enable damping or start a recovery later while someone is repositioning the robot.
     auto &key = impl_->command.key;
-    if (key != impl_->blocked_seat_key) impl_->blocked_seat_key = 0;
     const bool seat_start_request = (current == StateName::POWER_OFF && key == 1) ||
         (current == StateName::DAMP && key == 4) || (current == StateName::HOME && key == 2);
     if (impl_->seated_startup && seat_start_request && !SeatReady()) {
@@ -1613,6 +1612,13 @@ void BehaviorManagerClass::SetSensorFault(const robot_base::FaultStatus &fault) 
 }
 
 void BehaviorManagerClass::SetCommand(const robot_base::Command &cmd) {
+    SetCommand(cmd, true);
+}
+
+void BehaviorManagerClass::SetCommand(const robot_base::Command &cmd, bool hmi_connected) {
+    // Only a change in operator input releases a refused key. Neither Step's
+    // local suppression nor a neutral command synthesized on timeout counts.
+    if (hmi_connected && cmd.key != impl_->blocked_seat_key) impl_->blocked_seat_key = 0;
     impl_->command = cmd;
     if (impl_->motion_rearm_sequence != 0 && cmd.motion_rearm_sequence == impl_->motion_rearm_sequence &&
         cmd.key == 0 && cmd.switch_policy.empty() && cmd.vx == 0 && cmd.vy == 0 && cmd.wz == 0 &&

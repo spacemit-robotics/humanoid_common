@@ -82,6 +82,12 @@ int main(int argc, char *argv[]) {
     const auto apk_path = root / "downloads/SpacemiT-Operator.apk";
     const std::string apk_data = "PK" + std::string(65536, 'x');
     std::ofstream(apk_path, std::ios::binary) << apk_data;
+    const auto previews = root / "robot" / "previews";
+    const std::string clip = std::string(64, 'a') + ".mp4";
+    std::filesystem::create_directories(previews / "clips");
+    std::ofstream(previews / "manifest.json") << "{}";
+    std::ofstream(previews / "clips" / clip) << "preview";
+    std::filesystem::create_symlink(apk_path, previews / "clips" / (std::string(64, 'b') + ".mp4"));
     auto yaml = YAML::LoadFile(argv[2]);
     if (shm) {
         yaml["transport"]["type"] = "shm";
@@ -109,6 +115,8 @@ int main(int argc, char *argv[]) {
         adapter["joint_trajectory"]["catalog"] = "arm_actions";
     }
     yaml["operator_service"]["web_root"] = root.string();
+    yaml["robot_base"]["robot_dir"] = "robot";
+    yaml["operator_service"]["action_preview_root"] = simulation ? previews.string() : "previews";
     const auto config_path = (root / "config.yaml").string();
     std::ofstream(config_path) << yaml;
     auto control = transport::CreateV2(config_path);
@@ -254,18 +262,38 @@ int main(int argc, char *argv[]) {
             assert(Wait([&] { return alice.LatestVelocityReply().code == "ok"; }));
         }
         auto pairing = operator_service::LoadConfig(config_path);
+        assert(pairing.action_preview_root == previews.string());
         const auto host = "127.0.0.1:" + std::to_string(pairing.port);
         const std::string apk_url = "/downloads/SpacemiT-Operator.apk";
+        const std::string manifest_url = "/action-previews/manifest.json";
+        const std::string clips_url = "/action-previews/clips/";
+        assert(Get(pairing.port, "/api/v1/hotspot", host).result_int() == 404);
         if (terminal_only) {
             assert(alice.PairingUrl().empty());
             for (const auto *path : {"/", "/app.js", "/teleop.js", "/api/v1/local-session", "/pairing.svg"})
                 assert(Get(pairing.port, path, host).result_int() == 404);
             assert(Get(pairing.port, apk_url, host).result_int() == 404);
+            assert(Get(pairing.port, manifest_url, host).result_int() == 404);
+            assert(Get(pairing.port, clips_url + clip, host).result_int() == 404);
         } else {
             namespace http = boost::beast::http;
             const auto script = Get(pairing.port, "/teleop.js", host);
             assert(script.result_int() == 200 && script.body() == "/* joystick fixture */");
             assert(script[http::field::content_type] == "text/javascript");
+            const auto manifest = Get(pairing.port, manifest_url, host);
+            assert(manifest.result_int() == 200 && manifest.body() == "{}");
+            assert(manifest[http::field::content_type] == "application/json");
+            assert(manifest[http::field::cache_control] == "no-store");
+            const auto movie = Get(pairing.port, clips_url + clip, host);
+            assert(movie.result_int() == 200 && movie.body() == "preview");
+            assert(movie[http::field::content_type] == "video/mp4");
+            assert(Get(pairing.port, clips_url + clip, host, "", http::verb::head).body().empty());
+            assert(Get(pairing.port, clips_url + clip, host, "", http::verb::post).result_int() == 404);
+            for (const auto &bad : {std::string(64, 'b') + ".mp4", std::string(64, 'c') + ".mp4",
+                    clip + "?a=1", "../" + clip, clip.substr(1), std::string("../manifest.json")})
+                assert(Get(pairing.port, clips_url + bad, host).result_int() == 404);
+            std::ofstream(previews / "manifest.json") << "{\"version\":1}";
+            assert(Get(pairing.port, manifest_url, host).body() == "{\"version\":1}");
             const auto header = Get(pairing.port, apk_url, host, "", http::verb::head);
             assert(header.result_int() == 200 && header.body().empty());
             assert(header[http::field::content_length] == std::to_string(apk_data.size()));
@@ -278,6 +306,7 @@ int main(int argc, char *argv[]) {
             assert(Get(pairing.port, apk_url, host).result_int() == 404);
             assert(Get(pairing.port, apk_url, host, "", http::verb::head).result_int() == 404);
             operator_service::PreparePairing(&pairing);
+            assert(operator_service::Service(pairing).Catalog().at("action_previews").get<bool>());
             assert(alice.PairingUrl().find("/#token=" + pairing.token) != std::string::npos);
             const auto bootstrap = Get(pairing.port, "/api/v1/local-session", host);
             assert(bootstrap.result_int() == 200 && bootstrap.body().find(pairing.token) != std::string::npos);

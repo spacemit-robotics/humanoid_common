@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">SpacemiT 控制台</string>
-    <string name="app_title">SpacemiT 进迭时空 · 机器人控制台</string>
+    <string name="current_version">当前版本 %1$s</string>
+    <string name="saved_device">连接上次设备 · %1$s</string>
+    <string name="connect_wifi">请连接机器人 Wi-Fi</string>
+    <string name="connecting">正在连接 %1$s</string>
 </resources>

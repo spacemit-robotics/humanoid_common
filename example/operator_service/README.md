@@ -132,7 +132,8 @@ ctest --test-dir output/build/cmake/pkgs/application_native_humanoid_common --ou
 
 `prepare_simulation.py` 只供自动化测试隔离 SHM/日志，日常启动不需要它。
 
-网页浏览器回归使用编译安装后的完整静态资源目录，需本机已安装 Playwright/Chromium：
+网页浏览器回归使用编译安装后的完整静态资源目录。需安装 Playwright、支持 H.264 解码的
+Chromium 及带 libx264 的 FFmpeg，测试会在内存生成预览视频。
 
 ```bash
 source build/envsetup.sh
@@ -141,7 +142,7 @@ OPERATOR_WEB_TEST_ROOT="$PREFIX/share/humanoid_common/operator_web" \
   node example/operator_service/test_web_browser.js
 ```
 
-该测试验证网页及 WebView 布局和操作交互，不连接机器人。
+该测试模拟手机浏览器和 App 页面，验证布局、遥控、动作预览小窗与缓存更新，不连接机器人。
 
 ## 实机
 

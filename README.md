@@ -831,7 +831,7 @@ TUI、Web、Android 共用此目录，不需要为机型编写新界面。
 
 - [操作服务](src/operator_service/README.md)：连接与配对、控制权、Web/App 遥控、离线音频、协议。
 - [本机手柄](clients/gamepad/README.md)：设备布局、点按/长按、摇杆和震动配置。
-- [Android](clients/android/README.md)：APK 构建、扫码和前后台生命周期。
+- [Android](clients/android/README.md) 介绍 APK 构建、热点连接、扫码配对和交互动作预览。
 
 `operator_audio` 为可选独立进程，播放 `audio_prompts` 配置的离线文件；
 音频解码和播放不在 driver/control 的实时线程执行。

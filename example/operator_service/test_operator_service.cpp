@@ -17,6 +17,40 @@
 #include "service.h"
 
 namespace {
+void TestHotspotLogin() {
+    using namespace operator_service;  // NOLINT(build/namespaces)
+    Config config;
+    config.terminal_only = false;
+    config.token = "pairing-only";
+    const auto verify = [](const Config &cfg, bool allowed) {
+        Service service(cfg);
+        uint64_t id = 0;
+        const auto call = [&](uint64_t session, const std::string &op, const Json &args = Json::object()) {
+            return service.Handle(session, {{"v", 1}, {"id", ++id}, {"op", op}, {"args", args}});
+        };
+        const Json login = {{"token", "hotspot"}, {"name", "android"}};
+        assert(!call(service.Open(), "hello", login).at("ok"));
+        const auto client = service.Open("preview", true);
+        const auto response = call(client, "hello", login);
+        assert(response.at("ok") == allowed);
+        assert(!call(client, "pairing").at("ok"));
+        if (!allowed) return;
+        assert(response.dump().find(cfg.token) == std::string::npos);
+        assert(!service.Snapshot(client).owns_control);
+        assert(service.StatusMessage(client).at("admin") == cfg.admin_password_hash.empty());
+        service.Disconnect(client);
+        assert(!service.Authenticated(client));
+    };
+    verify(config, false);
+    config.hotspot_profile_uuid = "12345678-1234-1234-1234-123456789012";
+    verify(config, true);
+    config.admin_password_hash = "pbkdf2-sha256:100000:00112233445566778899aabbccddeeff:"
+        "ce640bcfa4ac6c9479894ecb9990fe597e6f6e4f6878e84ebbcce384bbb4f7b2";
+    verify(config, true);
+    config.terminal_only = true;
+    verify(config, false);
+}
+
 void TestRobotFeedback() {
     using namespace operator_service;  // NOLINT(build/namespaces)
     Config config;
@@ -1035,6 +1069,7 @@ void TestPlanner() {
 } // namespace
 
 int main(int argc, char **argv) {
+    TestHotspotLogin();
     TestRobotFeedback();
     TestTeleop();
     TestMotionRearm();
@@ -1050,6 +1085,8 @@ int main(int argc, char **argv) {
     using operator_service::Service;
     if (argc > 1) {
         const auto loaded = operator_service::LoadConfig(argv[1]);
+        assert(loaded.action_preview_root.empty());
+        assert(!Service(loaded).Catalog().at("action_previews").get<bool>());
         assert(loaded.teleop.deadzone == 0.08);
         assert(loaded.teleop.acceleration.vy == 0.7);
         assert(loaded.teleop.deceleration.wz == 2.5);

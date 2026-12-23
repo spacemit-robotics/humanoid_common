@@ -353,6 +353,7 @@ function render() {
   $("admin-entry").disabled = !authenticated;
   $("admin-exit").hidden = !managing || !hasPublicPage;
   $("pair").disabled = !authenticated;
+  $("pair").hidden = token === "hotspot";
   $("disconnect").disabled = !authenticated;
   $("disconnect").hidden = !authenticated;
   $("reconnect").hidden = authenticated || !token;
@@ -577,6 +578,9 @@ function motionAllowed(neutral = false) {
     (neutral || !status.motion_rearm_required) && !status.fault?.active && !status.fault?.latched &&
     !suspended && !document.hidden &&
     performance.now() - lastStatusAt < STATUS_PAUSE_MS;
+}
+function hasMotionInput() {
+  return motion.moving || velocityDirty || keys.size || pointers.size || stickPointers.size;
 }
 function motionInput() {
   if (inputMode === 'sticks') return {vx:-stickValues.move.y, vy:-stickValues.move.x, wz:-stickValues.turn.x};
@@ -821,6 +825,7 @@ window.addEventListener('blur', () => endMotion());
 window.addEventListener('error', e => clientEvent('script_error', e.message));
 window.addEventListener('unhandledrejection', e => clientEvent('promise_error', e.reason?.message || String(e.reason)));
 window.addEventListener('keydown', e => {
+  if ($("action-preview").open) return;
   if (['INPUT','SELECT','TEXTAREA'].includes(e.target.tagName) || e.repeat) return;
   if (document.body.dataset.mode !== 'control') return;
   if (e.code === 'Space') { e.preventDefault(); neutralInput(); }

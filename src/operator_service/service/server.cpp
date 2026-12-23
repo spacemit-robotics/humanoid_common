@@ -8,7 +8,11 @@
 #include "whep_proxy.h"
 
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <net/if_arp.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -18,6 +22,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <filesystem> // NOLINT(build/c++17): this module requires C++17.
 #include <fstream>
@@ -35,6 +40,44 @@ namespace http = beast::http;
 namespace ws = beast::websocket;
 using Tcp = net::ip::tcp;
 namespace {
+// Trust only an explicitly enrolled NetworkManager hotspot profile. Neither a
+// client-supplied address nor a matching private subnet proves AP attachment.
+bool FromHotspot(const Config &config, Tcp::socket &socket, const std::string &host) {
+    const auto &uuid = config.hotspot_profile_uuid;
+    if (config.terminal_only || uuid.size() != 36 || config.public_url != "http://" + host) return false;
+    boost::system::error_code ec;
+    const auto local = socket.local_endpoint(ec);
+    if (ec || !local.address().is_v4() || local.address().is_loopback() ||
+        host != local.address().to_string() + ":" + std::to_string(local.port())) return false;
+    const auto peer = socket.remote_endpoint(ec);
+    if (ec || !peer.address().is_v4() || peer.address() == local.address()) return false;
+    ifaddrs *addresses = nullptr;
+    if (getifaddrs(&addresses) != 0) return false;
+    const std::unique_ptr<ifaddrs, decltype(&freeifaddrs)> cleanup(addresses, freeifaddrs);
+    for (auto *it = addresses; it; it = it->ifa_next) {
+        if (!it->ifa_addr || it->ifa_addr->sa_family != AF_INET || !it->ifa_netmask ||
+            !(it->ifa_flags & IFF_UP)) continue;
+        const auto address = reinterpret_cast<sockaddr_in *>(it->ifa_addr)->sin_addr.s_addr;
+        if (address != htonl(local.address().to_v4().to_uint())) continue;
+        const auto mask = reinterpret_cast<sockaddr_in *>(it->ifa_netmask)->sin_addr.s_addr;
+        if (!mask || ((address ^ htonl(peer.address().to_v4().to_uint())) & mask)) return false;
+        const std::string device = it->ifa_name;
+        if (access(("/sys/class/net/" + device + "/phy80211").c_str(), F_OK) != 0) return false;
+        arpreq neighbor{};
+        std::memcpy(&neighbor.arp_pa, peer.data(), sizeof(sockaddr_in));
+        if (device.size() >= sizeof(neighbor.arp_dev)) return false;
+        device.copy(neighbor.arp_dev, device.size());
+        if (ioctl(socket.native_handle(), SIOCGARP, &neighbor) != 0 || !(neighbor.arp_flags & ATF_COM)) return false;
+        const auto index = if_nametoindex(device.c_str());
+        std::ifstream state("/run/NetworkManager/devices/" + std::to_string(index));
+        std::string line;
+        while (std::getline(state, line))
+            if (line == "connection-uuid=" + uuid) return true;
+        return false;
+    }
+    return false;
+}
+
 void SecureParent(const std::string &path) {
     const auto parent = std::filesystem::path(path).parent_path();
     if (parent.empty()) throw std::runtime_error("operator file requires a parent directory");
@@ -158,7 +201,7 @@ public:
 
 private:
     void ReadHttp();
-    void DownloadApk();
+    void Download(const std::string &path, const char *type, bool apk = false);
     void Preview();
     void ReplyPreview(http::status code, std::string sdp = {});
     void ReadWs();
@@ -309,11 +352,21 @@ void Session::ReadHttp() {
             self->Preview();
             return;
         }
-        if (!self->server_.service.Configuration().terminal_only &&
-            target == "/downloads/SpacemiT-Operator.apk" &&
+        const auto &config = self->server_.service.Configuration();
+        if (!config.terminal_only &&
             (self->request_.method() == http::verb::get || self->request_.method() == http::verb::head)) {
-            self->DownloadApk();
-            return;
+            if (target == "/downloads/SpacemiT-Operator.apk")
+                return self->Download(config.web_root + target, "application/vnd.android.package-archive", true);
+            if (!config.action_preview_root.empty()) {
+                if (target == "/action-previews/manifest.json")
+                    return self->Download(config.action_preview_root + "/manifest.json", "application/json");
+                const std::string prefix = "/action-previews/clips/";
+                if (target.size() == prefix.size() + 68 && target.rfind(prefix, 0) == 0 &&
+                    target.compare(prefix.size() + 64, 4, ".mp4") == 0 &&
+                    target.find_first_not_of("0123456789abcdef", prefix.size()) == prefix.size() + 64)
+                    return self->Download(config.action_preview_root + "/clips/" + target.substr(prefix.size()),
+                        "video/mp4");
+            }
         }
         if (ws::is_upgrade(self->request_) && target == "/api/v1/ws") {
             const std::string origin(self->request_[http::field::origin]);
@@ -323,8 +376,8 @@ void Session::ReadHttp() {
                 self->Stop();
                 return;
             }
-            self->id_ = self->server_.service.Open(
-                self->server_.service.Configuration().preview_paths.empty() ? "" : Secret());
+            const bool hotspot = origin == "http://" + host && FromHotspot(config, self->stream_.socket(), host);
+            self->id_ = self->server_.service.Open(config.preview_paths.empty() ? "" : Secret(), hotspot);
             if (!self->id_) {
                 self->Stop();
                 return;
@@ -362,7 +415,7 @@ void Session::ReadHttp() {
             response->set(http::field::content_type, "text/javascript");
         }
         if (target == "/booth_scenes.js" || target == "/booth_recorder.js" || target == "/voice_wav.js" ||
-            target == "/forum.js" || target == "/full_audio.js") {
+            target == "/forum.js" || target == "/full_audio.js" || target == "/action_previews.js") {
             filename = target.substr(1);
             response->set(http::field::content_type, "text/javascript");
         }
@@ -385,6 +438,11 @@ void Session::ReadHttp() {
         if (self->server_.service.Configuration().terminal_only) {
             response->result(http::status::not_found);
             response->body() = "Simulation supports the local terminal only";
+        } else if (target == "/api/v1/hotspot" && self->request_.method() == http::verb::get &&
+            FromHotspot(self->server_.service.Configuration(), self->stream_.socket(),
+                std::string(self->request_[http::field::host]))) {
+            response->set(http::field::content_type, "application/json");
+            response->body() = R"({"application":"spacemit-operator","version":1})";
         } else if (self->request_.method() == http::verb::get &&
             (target == "/api/v1/local-session" || target == "/pairing.svg")) {
             const auto &config = self->server_.service.Configuration();
@@ -461,11 +519,14 @@ void Session::Preview() {
             self->ReplyPreview(ok ? http::status::created : http::status::service_unavailable, std::move(sdp));
         });
 }
-void Session::DownloadApk() {
-    const auto path = server_.service.Configuration().web_root + "/downloads/SpacemiT-Operator.apk";
+void Session::Download(const std::string &path, const char *type, bool apk) {
     auto response = std::make_shared<http::response<http::file_body>>(http::status::ok, 11);
     boost::system::error_code ec;
-    response->body().open(path.c_str(), beast::file_mode::scan, ec);
+    struct stat st {};
+    if (!apk && (lstat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)))
+        ec = boost::system::errc::make_error_code(boost::system::errc::no_such_file_or_directory);
+    else
+        response->body().open(path.c_str(), beast::file_mode::scan, ec);
     if (ec) {
         auto missing = std::make_shared<http::response<http::empty_body>>(http::status::not_found, 11);
         missing->content_length(0);
@@ -474,13 +535,13 @@ void Session::DownloadApk() {
             [self = shared_from_this(), missing](boost::system::error_code, size_t) { self->Stop(); });
         return;
     }
-    response->set(http::field::content_type, "application/vnd.android.package-archive");
-    response->set(http::field::content_disposition, "attachment; filename=\"SpacemiT-Operator.apk\"");
+    response->set(http::field::content_type, type);
+    if (apk) response->set(http::field::content_disposition, "attachment; filename=\"SpacemiT-Operator.apk\"");
     response->set(http::field::cache_control, "no-store");
     response->set("X-Content-Type-Options", "nosniff");
     response->content_length(response->body().size());
     response->keep_alive(false);
-    // Stream the package instead of loading it into the control heartbeat loop.
+    // Stream files instead of loading them into the control heartbeat loop.
     auto serializer = std::make_shared<http::response_serializer<http::file_body>>(*response);
     auto complete = [self = shared_from_this(), response, serializer](boost::system::error_code, size_t) {
         self->Stop();

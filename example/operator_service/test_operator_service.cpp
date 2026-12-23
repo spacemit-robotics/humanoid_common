@@ -4,6 +4,7 @@
  * @file test_operator_service.cpp
  * @brief Operator authentication, lease, freshness and request regression tests
  */
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -17,6 +18,62 @@
 #include "service.h"
 
 namespace {
+void TestHotspotProfile() {
+    using namespace operator_service;  // NOLINT(build/namespaces)
+    Config config;
+    config.terminal_only = false;
+    const std::string name = "Demo: AP";
+    const std::string uuid = "12345678-1234-1234-1234-123456789abc";
+    const auto entry = name + ":" + uuid;
+    const auto identity = name + "\n" + uuid + "\n";
+    const auto ap = identity + "802-11-wireless\nap\n";
+    const auto valid = ap + "wpa-psk";
+    const auto unexpected = [](const std::vector<std::string> &) -> std::string {
+        assert(false);
+        return {};
+    };
+    ResolveHotspotProfile(&config, true, unexpected);
+    config.hotspot_profile_name = name;
+    ResolveHotspotProfile(&config, false, unexpected);
+    config.terminal_only = true;
+    ResolveHotspotProfile(&config, true, unexpected);
+    assert(config.hotspot_profile_uuid.empty());
+    config.terminal_only = false;
+    config.hotspot_profile_uuid = uuid;
+    ResolveHotspotProfile(&config, true, unexpected);
+    assert(config.hotspot_profile_uuid == uuid);
+    config.hotspot_profile_uuid.clear();
+    const auto resolve = [&](const std::string &profiles, const std::string &details, int expected_queries) {
+        auto result = config;
+        int calls = 0;
+        ResolveHotspotProfile(&result, true, [&](const std::vector<std::string> &args) {
+            assert(std::find(args.begin(), args.end(), "--show-secrets") == args.end());
+            if (++calls == 1) {
+                assert(std::find(args.begin(), args.end(), "NAME,UUID") != args.end());
+                return profiles;
+            }
+            assert(args.back() == uuid && args[args.size() - 2] == "uuid");
+            return details;
+        });
+        assert(calls == expected_queries);
+        return result.hotspot_profile_uuid;
+    };
+    assert(resolve("Other:" + uuid + "\n" + entry, valid, 2) == uuid);
+    assert(resolve(entry, ap + "sae", 2) == uuid);
+    assert(resolve("", valid, 1).empty());
+    assert(resolve("Other " + entry, valid, 1).empty());
+    assert(resolve(entry + "\n" + name + ":aaaaaaaa-bbbb-cccc-dddd-ffffffffffff", valid, 1).empty());
+    assert(resolve(name + ":not-a-uuid", valid, 1).empty());
+    assert(resolve(name + ":" + std::string(36, 'x'), valid, 1).empty());
+    assert(resolve(entry, "", 2).empty());
+    assert(resolve(entry, "Other " + valid, 2).empty());
+    assert(resolve(entry, name + "\nother\n802-11-wireless\nap\nwpa-psk", 2).empty());
+    assert(resolve(entry, identity + "802-11-wireless\ninfrastructure\nwpa-psk", 2).empty());
+    assert(resolve(entry, identity + "802-3-ethernet\nap\nwpa-psk", 2).empty());
+    assert(resolve(entry, ap + "none", 2).empty());
+    assert(resolve(entry, ap + "owe", 2).empty());
+}
+
 void TestHotspotLogin() {
     using namespace operator_service;  // NOLINT(build/namespaces)
     Config config;
@@ -384,11 +441,12 @@ void TestTrajectory() {
         "    catalog_file: linglong.yaml\n    catalog: upper_body_actions\n";
     std::ofstream(root / "linglong.yaml") << "upper_body_actions:\n"
         "  action_names: [wave, bow]\n  actions:\n    wave: {display_name: Wave}\n";
-    std::ofstream(path, std::ios::app) << "operator_service: {booth_profile: booth.yaml}\n";
+    std::ofstream(path, std::ios::app) << "operator_service: {booth_profile: booth.yaml, hotspot_profile_name: demo}\n";
     std::ofstream(root / "booth.yaml") << "title: Visitor tour\nsteps:\n"
         "  - {id: intro, label: Welcome, action: wave, text: Hello, aliases: [Welcome]}\n"
         "  - {id: bye, label: Goodbye, action: wave, text: Farewell}\n";
     auto config = LoadConfig(path.string());
+    assert(config.hotspot_profile_name == "demo" && config.hotspot_profile_uuid.empty());
     assert(config.trajectory_enabled && config.policies.empty());
     assert(config.actions.size() == 2 && config.actions[0].key == "wave");
     assert(config.actions[0].display_name == "Wave" && config.actions[1].display_name == "bow");
@@ -1069,6 +1127,7 @@ void TestPlanner() {
 } // namespace
 
 int main(int argc, char **argv) {
+    TestHotspotProfile();
     TestHotspotLogin();
     TestRobotFeedback();
     TestTeleop();

@@ -94,10 +94,16 @@ control 实际回报的状态，不把“已受理”当作“已完成”。
 启用后能接入该热点的设备均可发起普通操作会话。未配置管理员密码时，
 这些设备也可申请控制权。不要在办公网、共享网络或普通 Wi-Fi 客户端连接上启用。
 
-在机器本地配置 `operator_service.hotspot_profile_uuid` 为 NetworkManager 的专用 AP
-连接 UUID（可通过 `nmcli -f NAME,UUID,DEVICE connection show --active` 核对）。
+机型可在 `operator_service.hotspot_profile_name` 填写专用 AP 的 NetworkManager
+连接名（`connection.id`，可能与手机看到的 SSID 不同）。用 `nmcli -f NAME,UUID,DEVICE connection show`
+核对名称是否唯一。HMI 仅在 `--real` 网络模式启动时按名称查找一次，要求连接类型为
+Wi-Fi、模式为 AP、密钥管理为 `wpa-psk` 或 `sae`。查询不读取密码。缺少 `nmcli` 或
+`timeout`、查询失败、重名或配置不符时仍可扫码。更改热点配置后需重启 HMI 重新识别。
+已有的本机配置 `operator_service.hotspot_profile_uuid` 优先于名称查找，仍由部署者核对该 UUID。
+
 将 `operator_service.public_url` 配置为该热点实际的 HTTP IPv4 网关地址及服务端口，
-例如 `http://192.168.50.1:8766`，并确保服务监听该地址。更换热点配置后需重新核对 UUID。
+例如 `http://GATEWAY_IP:8766`（将 `GATEWAY_IP` 替换为实际地址），并确保服务监听该地址。
+指定热点名称不会修改监听地址或创建热点。
 
 [Android 客户端](../../clients/android/README.md) 只探测 Wi-Fi 网关。
 `GET /api/v1/hotspot` 只返回应用标识和协议版本。服务在探测和 WebSocket 握手时

@@ -23,7 +23,8 @@ int main(int argc, char *argv[]) {
     try {
         auto config = operator_service::LoadConfig(argv[1]);
         bool export_pairing = false, show_credential = false;
-        bool selected_mode = false, network_options = false;
+        std::string selected_mode;
+        bool network_options = false;
         bool terminal_only = false;
         for (int i = 2; i < argc; ++i) {
             const std::string option = argv[i];
@@ -32,8 +33,8 @@ int main(int argc, char *argv[]) {
                 continue;
             }
             if (option == "--sim" || option == "--real") {
-                if (selected_mode) throw std::runtime_error("specify only one of --sim or --real");
-                selected_mode = true;
+                if (!selected_mode.empty()) throw std::runtime_error("specify only one of --sim or --real");
+                selected_mode = option;
                 continue;
             }
             if (option == "--export-pairing") {
@@ -66,6 +67,7 @@ int main(int argc, char *argv[]) {
                     config.qr_file.c_str(), config.credential_file.c_str());
             return 0;
         }
+        operator_service::ResolveHotspotProfile(&config, selected_mode == "--real");
         runtime_logging::Session logging(robot_base::YamlFile::Load(argv[1]), argv[1], "hmi");
         return operator_service::Run(config, argv[1]);
     } catch (const std::exception &e) {

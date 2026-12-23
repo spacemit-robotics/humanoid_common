@@ -9,12 +9,10 @@
 #include "runtime_logger.h"
 
 #include <fcntl.h>
-#include <spawn.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -48,9 +46,8 @@
 #include <vector>
 #include <yaml-cpp/yaml.h>
 
+#include "capture_command.h"
 #include "log_storage.h"
-
-extern char **environ;
 
 #ifndef HUMANOID_COMMON_GIT_COMMIT
 #define HUMANOID_COMMON_GIT_COMMIT "unknown"
@@ -266,64 +263,8 @@ CsvShape AnalyzeCsv(const std::string &value) {
     return result;
 }
 
-std::string CaptureCommand(const std::vector<std::string> &arguments) {
-    if (arguments.empty()) return {};
-    int output_pipe[2];
-    if (pipe(output_pipe) != 0) return {};
-
-    posix_spawn_file_actions_t actions;
-    if (posix_spawn_file_actions_init(&actions) != 0) {
-        close(output_pipe[0]);
-        close(output_pipe[1]);
-        return {};
-    }
-    posix_spawn_file_actions_adddup2(&actions, output_pipe[1], STDOUT_FILENO);
-    posix_spawn_file_actions_addclose(&actions, output_pipe[0]);
-    posix_spawn_file_actions_addclose(&actions, output_pipe[1]);
-    posix_spawn_file_actions_addopen(
-        &actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-
-    std::vector<char *> argv;
-    argv.reserve(arguments.size() + 1);
-    for (const auto &argument : arguments)
-        argv.push_back(const_cast<char *>(argument.c_str()));
-    argv.push_back(nullptr);
-
-    pid_t child = -1;
-    const int spawn_result = posix_spawnp(&child, arguments[0].c_str(),
-        &actions, nullptr, argv.data(), environ);
-    posix_spawn_file_actions_destroy(&actions);
-    close(output_pipe[1]);
-    if (spawn_result != 0) {
-        close(output_pipe[0]);
-        return {};
-    }
-
-    std::string output;
-    char buffer[512];
-    for (;;) {
-        const ssize_t count = read(output_pipe[0], buffer, sizeof(buffer));
-        if (count > 0) {
-            output.append(buffer, static_cast<size_t>(count));
-            continue;
-        }
-        if (count < 0 && errno == EINTR) continue;
-        break;
-    }
-    close(output_pipe[0]);
-
-    int status = 0;
-    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return {};
-    while (!output.empty() &&
-        (output.back() == '\n' || output.back() == '\r')) {
-        output.pop_back();
-    }
-    return output;
-}
-
 std::string Sha256File(const std::string &path) {
-    const std::string output = CaptureCommand({"sha256sum", "--", path});
+    const std::string output = runtime_common::CaptureCommand({"sha256sum", "--", path});
     if (output.size() < 64) return {};
     const std::string digest = output.substr(0, 64);
     const bool valid = std::all_of(digest.begin(), digest.end(), [](unsigned char c) {
@@ -342,15 +283,15 @@ GitInfo GitInfoForPath(const std::string &path) {
     std::filesystem::path directory = std::filesystem::absolute(path, error);
     if (error) return {};
     if (!std::filesystem::is_directory(directory, error)) directory = directory.parent_path();
-    const std::string root = CaptureCommand(
+    const std::string root = runtime_common::CaptureCommand(
         {"git", "-C", directory.string(), "rev-parse", "--show-toplevel"});
     if (root.empty()) return {};
 
     GitInfo result;
-    const std::string commit = CaptureCommand(
+    const std::string commit = runtime_common::CaptureCommand(
         {"git", "-C", root, "rev-parse", "HEAD"});
     if (!commit.empty()) result.commit = commit;
-    result.dirty = !CaptureCommand(
+    result.dirty = !runtime_common::CaptureCommand(
         {"git", "-C", root, "status", "--porcelain"}).empty();
     return result;
 }

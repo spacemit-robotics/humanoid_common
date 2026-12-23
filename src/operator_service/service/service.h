@@ -44,7 +44,8 @@ struct Config {
     std::string control_token;
     bool managed_motion = false;
     std::string voice_token, navigation_token;
-    std::map<std::string, std::string> voice_action_routes;
+    std::map<std::string, std::vector<std::string>> voice_action_routes;
+    std::map<std::string, std::vector<std::string>> voice_actions;
     std::string admin_password_hash;
     std::string connection_file;
     std::string credential_file;

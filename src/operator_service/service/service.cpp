@@ -385,8 +385,10 @@ Config LoadConfig(const std::string &path) {
             yaml.Read<bool>(base + ".command.client_smoothing").value_or(true));
         p.switch_group = yaml.Read<std::string>(base + ".switch_group").value_or("");
         if (c.managed_motion) {
-            const auto target = yaml.Read<std::string>(base + ".voice_action_policy").value_or("");
-            if (!target.empty()) c.voice_action_routes.emplace(name, target);
+            if (auto routes = yaml.Read<std::vector<std::string>>(base + ".voice_action_policies"))
+                c.voice_action_routes.emplace(name, *routes);
+            if (auto actions = yaml.Read<std::vector<std::string>>(base + ".voice_actions"))
+                c.voice_actions.emplace(name, *actions);
         }
         p.manual_reference =
             yaml.Read<std::string>(base + ".policy_adapter.start_mode")
@@ -1104,8 +1106,13 @@ Json Service::Catalog() const {
         if (!PlannerEnabled(visible.auto_planner)) visible.auto_planner.clear();
         auto entry = Encode(visible);
         const auto route = config_.voice_action_routes.find(p.name);
-        if (route != config_.voice_action_routes.end() && PolicyEnabled(route->second))
-            entry["voice_action_policy"] = route->second;
+        if (route != config_.voice_action_routes.end()) {
+            for (const auto &target : route->second) {
+                if (PolicyEnabled(target)) entry["voice_action_policies"].push_back(target);
+            }
+        }
+        const auto voice = config_.voice_actions.find(p.name);
+        if (voice != config_.voice_actions.end()) entry["voice_actions"] = voice->second;
         policies.push_back(std::move(entry));
     }
     Json actions = Json::array();
@@ -1487,8 +1494,9 @@ Json Service::Handle(uint64_t session, const Json &request) {
                 active->switch_group == selected->switch_group;
             if (source == Source::Voice) {
                 const auto route = config_.voice_action_routes.find(status_.active_policy);
-                const bool allowed = voice_origin_.empty() ?
-                    route != config_.voice_action_routes.end() && route->second == name : name == voice_origin_;
+                const bool outbound = route != config_.voice_action_routes.end() && name != status_.active_policy &&
+                    std::find(route->second.begin(), route->second.end(), name) != route->second.end();
+                const bool allowed = voice_origin_.empty() ? outbound : name == voice_origin_;
                 if (!allowed || !hot || session != voice_session_ || !VoicePolicyReady() ||
                     std::find(voice_policies_.begin(), voice_policies_.end(), name) == voice_policies_.end())
                     return fail("not_ready", "voice policy handoff unavailable");
@@ -1510,6 +1518,12 @@ Json Service::Handle(uint64_t session, const Json &request) {
             const auto *policy = ActivePolicy();
             const auto *actions = config_.trajectory_enabled ? &config_.actions : (policy ? &policy->actions : nullptr);
             const auto action = args.value("action", "");
+            if (source == Source::Voice && op == "interaction") {
+                const auto allowed = config_.voice_actions.find(status_.active_policy);
+                if (allowed == config_.voice_actions.end() ||
+                    std::find(allowed->second.begin(), allowed->second.end(), action) == allowed->second.end())
+                    return fail("unavailable", "action is not enabled for voice");
+            }
             if (config_.managed_motion && op == "cancel" && !Busy(status_.interaction.phase) &&
                 command_.interaction.operation != robot_base::InteractionRequest::Operation::START)
                 return fail("not_ready", "no action to cancel");

@@ -235,7 +235,9 @@ void TestManagedMotion() {
     config.policies.push_back({"gesture", false, {}, {}, {{"wave", "Wave"}}});
     config.policies.push_back({"other"});
     for (auto &policy : config.policies) policy.switch_group = "body";
-    config.voice_action_routes["walk"] = "gesture";
+    config.voice_action_routes["walk"] = {"other", "gesture"};
+    config.voice_action_routes["gesture"] = {"other"};
+    config.voice_actions["walk"] = {"wave"};
     Service service(config);
     robot_base::ControlStatus status;
     status.mode = robot_base::ControlMode::RL;
@@ -300,12 +302,13 @@ void TestManagedMotion() {
         sample();
         assert(automation().at("grant") == grant);
     };
-    assert(!switch_to("other"));
+    assert(!switch_to("walk"));
     assert(switch_to("gesture"));
     assert(!call(voice, "interaction", wave));
     ready("gesture");
     assert(!call(voice, "interaction", wave));
     settle();
+    assert(!call(voice, "interaction", wave));  // Manual-only on gesture.
     assert(!switch_to("other"));
     assert(switch_to("walk"));
     ready("walk");

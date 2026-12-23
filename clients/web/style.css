@@ -120,6 +120,24 @@ progress:indeterminate::-moz-progress-bar { background: transparent; }
 .request { display: flex; flex-direction: column; gap: 8px; margin-top: 20px; font-size: 11px; }
 .request > span { color: var(--muted); }
 .request strong { color: #58634f; font-weight: 400; overflow-wrap: anywhere; line-height: 1.6; min-height: 18px; }
+.audio-controls {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+}
+#full-audio { grid-column: 1 / -1; min-width: 0; }
+.audio-level { display: flex; align-items: center; gap: 10px; }
+.audio-level input { flex: 1; margin: 0; padding: 0; accent-color: #648814; }
+.audio-level output { min-width: 5ch; text-align: right; font-variant-numeric: tabular-nums; }
+#audio-retry { margin-top: 12px; }
+#audio-note { margin: 12px 0 0; font-size: 12px; color: #58634f; overflow-wrap: anywhere; }
+#audio-note:empty { display: none; }
+@media (max-width: 480px) {
+  .audio-controls { grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+  .audio-controls label { grid-column: 1 / -1; font-size: 12px; }
+  .audio-controls label:not(:first-child) { margin-top: 6px; }
+}
 .motion { background: #202321; color: #e8eddf; border: 1px solid #333b31; border-radius: 8px; padding: 22px; }
 .motion h2 svg { color: #b0e237; }
 .motion .section-heading > span { color: #98ab89; }

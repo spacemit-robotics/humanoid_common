@@ -122,13 +122,26 @@
           <button id="forum-once">播放本段</button><button id="forum-loop">循环节目</button>
           <button id="forum-stop">停止节目</button><p id="forum-note" role="status"></p>
         </section>
-        <section id="full-audio" hidden>
-          <h2>现场音频</h2><button id="audio-refresh">读取输出设备</button>
-          <label>扬声器 <select id="audio-device"></select></label><button id="audio-select">切换输出</button>
-          <label>音量（%） <input id="audio-volume" type="number" min="0" max="100" step="1"></label>
-          <button id="audio-set">设置音量</button>
-          <label>云端朗读 <input id="audio-text" maxlength="4000" autocomplete="off"></label>
-          <button id="audio-speak">朗读</button><button id="audio-retry" hidden>重试上次朗读</button>
+        <section id="full-audio" aria-labelledby="audio-title" hidden>
+          <div class="section-heading">
+            <h2 id="audio-title"><i data-lucide="volume-2"></i>现场音频</h2>
+            <button id="audio-refresh"><i data-lucide="refresh-cw"></i>刷新设备</button>
+          </div>
+          <div class="audio-controls">
+            <label for="audio-device">输出设备</label>
+            <select id="audio-device" disabled><option>请先刷新设备</option></select>
+            <button id="audio-select" disabled>切换输出</button>
+            <label for="audio-volume">音量</label>
+            <div class="audio-level">
+              <input id="audio-volume" type="range" min="0" max="100" step="1" disabled>
+              <output id="audio-value" for="audio-volume">—</output>
+            </div>
+            <button id="audio-set" class="primary" disabled>应用音量</button>
+            <label for="audio-text">云端朗读</label>
+            <input id="audio-text" maxlength="4000" autocomplete="off" placeholder="输入朗读内容">
+            <button id="audio-speak">朗读</button>
+          </div>
+          <button id="audio-retry" hidden>重试上次朗读</button>
           <p id="audio-note" role="status"></p>
         </section>
         <section id="booth-scenes" hidden>

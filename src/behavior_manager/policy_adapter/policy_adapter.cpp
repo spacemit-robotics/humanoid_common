@@ -1754,7 +1754,7 @@ public:
             planner_->Step(robot, command, elapsed_s, switch_requested_ || ActionBusy());
         }
         UpdateInteractionStatus(elapsed_s);
-        UpdateAuxiliaryTargets(elapsed_s);
+        UpdateAuxiliaryTargets(elapsed_s, robot.environment == robot_base::RuntimeEnvironment::SIMULATION);
         if (latent_active_) {
             policy.SetCustomArray(config_.encoder.observation_term,
                 latent_values_.data() + LatentRow(elapsed_s) * encoder_->Latent().size(),
@@ -2069,10 +2069,12 @@ private:
         return static_cast<std::size_t>(std::clamp(row, 0.0, static_cast<double>(latent_rows_ - 1)));
     }
 
-    void UpdateAuxiliaryTargets(double elapsed_s) {
+    void UpdateAuxiliaryTargets(double elapsed_s, bool simulation) {
         const auto &joints = config_.auxiliary_joints;
         const std::size_t count = joints.Count();
-        const bool use_tool = planner_ && planner_->Status().phase == robot_base::PlannerStatus::Phase::RUNNING &&
+        // Request the default hand pose during startup, before the planner needs its first observation.
+        const bool use_tool = planner_ &&
+            (simulation ? planner_->Engaged() : planner_->Status().phase == robot_base::PlannerStatus::Phase::RUNNING) &&
             std::any_of(config_.planners.planners.begin(), config_.planners.planners.end(),
                 [&](const auto &p) { return p.requires_auxiliary && p.name == planner_->Status().planner; });
         if (use_tool) tool_attached_ = true;

@@ -235,9 +235,9 @@ backend 生命周期；MuJoCo 与整机硬件细节分别封装在私有 adapter
 `robot_base.auxiliary_joints` 中按名字声明，最多 32 个。`RobotData.aux_joint_pos /
 aux_joint_vel` 回传它们的位置和速度，`ControlCmd.aux_target_pos` 下发目标位置，
 顺序都与声明一致。未声明时这几个向量为空，状态包和控制包里的附属关节数为 0。
-`ControlCmd.aux_target_pos` 为空表示本帧不给附属关节下发目标，driver backend
-保持已有目标。MuJoCo 后端按 `names` 在场景模型里查找同名执行器；场景里一个都没有时
-（例如不带手的场景）附属关节状态为空、目标被忽略。`whole_body` 后端目前不接附属关节。
+MuJoCo 按 `names` 查找附属执行器。支持动态换装的场景在收到整组目标后装上工具，
+收到空目标后待接触解除再卸下。工具未装上时没有附属关节反馈。固定模型收到空目标时保留已有目标，
+模型中完全没有附属执行器时忽略这些目标。`whole_body` 后端目前不接附属关节。
 RL 状态下的目标来自策略适配器：规划器发布的隐变量段带附属关节目标时，跟踪策略按行
 取出并下发，规划器停止后附属关节回到 `default_pos`；其余状态不下发附属关节目标。
 

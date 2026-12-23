@@ -437,6 +437,7 @@ private:
 
     void Begin(int index, const std::string &argument) {
         ++start_id_;
+        auxiliary_wait_s_ = -1.0;
         active_ = index;
         argument_ = argument;
         ++argument_sequence_;
@@ -606,7 +607,15 @@ private:
 
     void PostStart(const robot_base::RobotData &robot) {
         if (Active().requires_auxiliary && robot.aux_joint_pos.empty()) {
-            Fail("当前模型缺少移动操作所需的附属关节，请选择带灵巧手的场景");
+            if (environment_ == robot_base::RuntimeEnvironment::SIMULATION) {
+                // The request goes to the driver during loading. Start the policy only
+                // after an observation from the equipped physics model arrives.
+                if (auxiliary_wait_s_ < 0.0) auxiliary_wait_s_ = time_s_;
+                if (time_s_ - auxiliary_wait_s_ < 2.0) return;
+                Fail("灵巧手未就绪，请在支持移动操作的场景中站稳并让双手离开物体");
+            } else {
+                Fail("当前模型缺少移动操作所需的附属关节");
+            }
             return;
         }
         job_.kind = JobKind::START;
@@ -953,6 +962,7 @@ private:
     double time_s_ = 0.0;
     double release_started_s_ = 0.0;
     bool loading_ = false;             // The pending start includes loading the planner.
+    double auxiliary_wait_s_ = -1.0;
     double prepare_started_s_ = 0.0;   // RL time at which that load was posted.
     double expected_prepare_s_ = 0.0;  // Estimated duration of that load; 0 when unknown.
     double rate_window_start_s_ = 0.0;

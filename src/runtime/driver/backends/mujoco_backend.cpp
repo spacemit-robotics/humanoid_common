@@ -247,6 +247,7 @@ public:
         const auto auxiliary_joints = robot_base::AuxiliaryJoints::FromYaml(yaml_file);
         mujoco_sim::AuxiliaryActuators auxiliary;
         auxiliary.names = auxiliary_joints.names;
+        auxiliary_count_ = auxiliary.names.size();
         auxiliary.default_pos = auxiliary_joints.default_pos;
         auxiliary.kp = auxiliary_joints.kp;
         auxiliary.kd = auxiliary_joints.kd;
@@ -280,7 +281,13 @@ public:
 #endif
 #if defined(HAS_SIM_DEPTH) || defined(HAS_SIM_TERRAIN)
         // The simulator has one observer. Terrain follows the live model while cameras rebind asynchronously.
-        simulator_->SetObserveCallback([this](const auto &state, const auto &frame) {
+        simulator_->SetObserveCallback([this](const auto &state, auto frame) {
+            // The view layout stays constant across tool exchanges. Sensor publishers
+            // cache body/geometry IDs and own private copies of this model.
+            if (frame.visual_model) {
+                frame.model = frame.visual_model;
+                frame.data = frame.visual_data;
+            }
 #ifdef HAS_SIM_TERRAIN
             if (terrain_) terrain_->Observe(state.time, frame.model, frame.data);
 #endif
@@ -364,8 +371,9 @@ public:
                 control.target_vel = command->target_vel;
                 control.kp = command->kp;
                 control.kd = command->kd;
-                if (!command->aux_target_pos.empty() && !sim_state.aux_joint_pos.empty()) {
-                    if (command->aux_target_pos.size() != sim_state.aux_joint_pos.size()) {
+                // A target can request attachment before there are any measured fingers.
+                if (!command->aux_target_pos.empty()) {
+                    if (command->aux_target_pos.size() != auxiliary_count_) {
                         throw std::runtime_error(
                             "auxiliary target count does not match robot_base.auxiliary_joints");
                     }
@@ -386,6 +394,7 @@ private:
 #endif
     // Destroy the simulator and its render callbacks before their publishers.
     void (*release_support_)(mujoco_sim::Simulator &) = nullptr;
+    std::size_t auxiliary_count_ = 0;
     std::unique_ptr<mujoco_sim::Simulator> simulator_;
 };
 

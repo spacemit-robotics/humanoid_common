@@ -376,6 +376,32 @@ void TestRejections() {
     std::cout << "planner start refusals: PASS" << std::endl;
 }
 
+void TestAuxiliaryStartup() {
+    auto &script = GetScript();
+    script.Reset();
+    auto tool = MakePlanner("tool", "fake_trajectory");
+    tool.requires_auxiliary = true;
+    {
+        Tracker tracker(MakeHost({tool}));
+        tracker.Start("tool");
+        Require(tracker.UntilPhase(Phase::FAILED) && tracker.time_s >= 2.0 &&
+            !tracker.host.Engaged() && script.started == 0,
+            "an unavailable tool must time out and release its request");
+        tracker.Start("tool");
+        tracker.Step(20);
+        Require(tracker.host.Engaged() && script.started == 0, "a retry needs its own attachment window");
+        tracker.robot.aux_joint_pos = {0.0};
+        tracker.robot.aux_joint_vel = {0.0};
+        Require(tracker.UntilPhase(Phase::RUNNING) && script.started == 1, "tool feedback must unblock startup");
+    }
+    script.Reset();
+    Tracker real(MakeHost({tool}));
+    real.robot.environment = robot_base::RuntimeEnvironment::REAL;
+    real.Start("tool");
+    Require(real.UntilPhase(Phase::FAILED) && Contains(real.status().detail, "当前模型缺少") &&
+        script.started == 0, "hardware must not wait for simulated attachment");
+}
+
 void TestBackgroundLoad() {
     auto &script = GetScript();
     script.Reset();
@@ -1192,6 +1218,7 @@ int main() {
         TestRealtimeLifecycle();
         TestUnloadAndSwitch();
         TestRejections();
+        TestAuxiliaryStartup();
         TestBackgroundLoad();
         TestSupersededStart();
         TestFailures();

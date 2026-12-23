@@ -699,6 +699,12 @@ void TestStartupModes() {
         assert(call("velocity", {{"vx", 0.1}, {"vy", 0}, {"wz", 0}}).at("ok"));
         assert(service.Snapshot().request.phase == "cancelled" && service.Command().key == 0);
         assert(call("velocity", {{"vx", 0}, {"vy", 0}, {"wz", 0}}).at("ok"));
+        // Neutral changes the target. Wait for the service ramp before requesting a seat again.
+        for (int i = 0; i < 150 && service.Command().vx != 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            service.Tick();
+        }
+        assert(service.Command().vx == 0);
         assert(call("state", sit).at("ok"));
         service.MarkCommandSent();
         // A delayed acknowledgement can arrive after 500 ms with feedback and control still valid.

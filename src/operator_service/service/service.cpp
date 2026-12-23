@@ -501,6 +501,7 @@ void Service::Finish(const std::string &phase, const std::string &message) {
     result_.phase = phase;
     result_.message = message;
     command_.key = 0;
+    if (command_.seat_request_sequence) ended_seat_request_ = command_.seat_request_sequence;
     command_.seat_request_sequence = 0;
     command_.switch_policy.clear();
     command_.policy_request_sequence = 0;
@@ -746,7 +747,17 @@ void Service::UpdateStatus(const robot_base::ControlStatus &status, const robot_
         Finish("rejected", fault.detail);
     }
 }
-robot_base::Command Service::Command() const { return command_; }
+robot_base::Command Service::Command() const {
+    auto cmd = command_;
+    // An idle HMI has no pending request from any earlier snapshot, even
+    // after a restart. Keep the current snapshot available for one click.
+    const auto current = status_.packet_sequence;
+    if (!cmd.key && cmd.switch_policy.empty() && !cmd.motion_rearm_sequence && status_.seated_startup && current) {
+        const uint32_t previous = current == 1 ? UINT32_MAX : current - 1;
+        cmd.seat_request_sequence = ended_seat_request_ == current ? current : previous;
+    }
+    return cmd;
+}
 void Service::UpdateFeedback(const robot_base::RobotFeedback &sample) {
     if (sample.stream_id == 0) return;
     const double now = Now();
@@ -1155,13 +1166,14 @@ Json Service::Handle(uint64_t session, const Json &request) {
             if (!key) return fail("not_ready", "state prerequisite is not satisfied");
             if (key == 3 && !config_.trajectory_enabled && !PolicyEnabled(status_.active_policy))
                 return fail("unavailable", EnvironmentMessage("policy " + status_.active_policy));
-            command_.key = key;
-            // Allocate once per accepted request, not per heartbeat. A restarted
-            // service on the same host continues on the same monotonic clock.
+            // Bind a request to the control snapshot that permitted it. The
+            // counter belongs to control and survives HMI restarts on any host.
             if (status_.seated_startup && ((key == 1 && mode == M::POWER_OFF) || key == 4 || key == 2)) {
-                command_.seat_request_sequence = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                if (!status_.packet_sequence || status_.packet_sequence == ended_seat_request_)
+                    return fail("not_ready", "waiting for the next control status");
+                command_.seat_request_sequence = status_.packet_sequence;
             }
+            command_.key = key;
             source_mode_ = mode;
             pending_target_ = target;
         } else if (op == "policy") {

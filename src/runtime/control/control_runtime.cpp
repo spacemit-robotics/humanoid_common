@@ -455,6 +455,9 @@ int main(int argc, char *argv[]) {
             robot_base::Command hmi;
             uint64_t hmi_fault_ack_sequence = 0;
             while (transport->RecvCommandV2(hmi, hmi_fault_ack_sequence)) {
+                // A later datagram in this batch can replace the neutral packet.
+                if (hmi.key == 0 && hmi.seat_request_sequence)
+                    bm.ObserveSeatRelease(hmi.seat_request_sequence);
                 cmd = hmi;
                 fault_ack_sequence = hmi_fault_ack_sequence;
                 has_hmi = true;

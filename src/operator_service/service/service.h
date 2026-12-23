@@ -160,6 +160,7 @@ private:
     robot_base::Command command_;
     uint64_t acknowledge_sequence_ = 0;
     uint64_t policy_sequence_ = 0;
+    uint32_t ended_seat_request_ = 0;
     bool command_sent_ = false;
     std::string teleop_preset_ = "slow";
     uint64_t teleop_preset_sequence_ = 0;

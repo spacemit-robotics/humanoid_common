@@ -348,7 +348,7 @@ struct Command {
     InteractionRequest interaction;
     PlannerRequest planner;
     uint64_t motion_rearm_sequence = 0;  ///< Confirms neutral input for the reported velocity interlock.
-    uint64_t seat_request_sequence = 0;  ///< 同一次坐姿上电、复位或起身请求的重发共用序号，零用于旧调用方
+    uint32_t seat_request_sequence = 0;  ///< 发起坐姿请求时的控制状态包序号；零键带回已结束请求的序号
 };
 
 /**
@@ -486,6 +486,7 @@ struct ControlStatus {
     PolicySwitchStatus policy_switch;           ///< 最近一次策略切换的处理结果
     RuntimeEnvironment environment = RuntimeEnvironment::UNKNOWN;  ///< driver 上报的运行环境
     PlannerStatus planner;                      ///< RL 状态内参考动作规划器的状态
+    uint32_t packet_sequence = 0;                ///< 接收端读取的控制状态包序号，零保留给未编号的来源
 };
 
 /**

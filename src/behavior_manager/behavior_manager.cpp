@@ -283,10 +283,19 @@ public:
     bool adjusting_seat = false;
     bool return_from_suspended = false;
     bool seat_release_required = false;
-    uint64_t last_seat_request = 0;
+    uint32_t last_seat_request = 0;
     runtime_timing::ProgressWatchdog seat_feedback;
     double seat_feedback_timeout_s = 0.0;
     double seat_still_s = 0;
+
+    bool ConsumeSeatRequest(uint32_t sequence) {
+        // Control status packet numbers wrap. Repeats and older packets never
+        // move the consumed sequence, including after the operator releases.
+        const uint32_t advance = sequence - last_seat_request;
+        if (!sequence || !advance || (last_seat_request && advance >= (1U << 31))) return false;
+        last_seat_request = sequence;
+        return true;
+    }
 
     // Swap prebuilt, inactive states only. No profile I/O or policy rebuild in Step().
     void SelectStartup(bool seated) {
@@ -1380,10 +1389,8 @@ void BehaviorManagerClass::Step(float control_dt, float rl_dt) {
     const bool seat_start_request = (current == StateName::POWER_OFF && key == 1) ||
         (current == StateName::DAMP && key == 4) || (current == StateName::HOME && key == 2);
     const auto sequence = impl_->command.seat_request_sequence;
-    if (sequence && (key == 1 || key == 4 || key == 2)) {
-        if (sequence <= impl_->last_seat_request || !impl_->seated_startup || !seat_start_request) key = 0;
-        impl_->last_seat_request = std::max(sequence, impl_->last_seat_request);
-    }
+    if (sequence && (key == 1 || key == 4 || key == 2) &&
+        (!impl_->ConsumeSeatRequest(sequence) || !impl_->seated_startup || !seat_start_request)) key = 0;
     if (key && impl_->seated_startup && seat_start_request && !SeatReady()) {
         impl_->seat_release_required = true;
         key = 0;
@@ -1632,9 +1639,14 @@ void BehaviorManagerClass::SetCommand(const robot_base::Command &cmd) {
     SetCommand(cmd, true);
 }
 
+void BehaviorManagerClass::ObserveSeatRelease(uint32_t sequence) {
+    if (!sequence || sequence == impl_->last_seat_request || impl_->ConsumeSeatRequest(sequence))
+        impl_->seat_release_required = false;
+}
+
 void BehaviorManagerClass::SetCommand(const robot_base::Command &cmd, bool hmi_connected) {
     // Neither another key nor a locally synthesized timeout is a release.
-    if (hmi_connected && cmd.key == 0) impl_->seat_release_required = false;
+    if (hmi_connected && cmd.key == 0) ObserveSeatRelease(cmd.seat_request_sequence);
     impl_->command = cmd;
     if (impl_->motion_rearm_sequence != 0 && cmd.motion_rearm_sequence == impl_->motion_rearm_sequence &&
         cmd.key == 0 && cmd.switch_policy.empty() && cmd.vx == 0 && cmd.vy == 0 && cmd.wz == 0 &&

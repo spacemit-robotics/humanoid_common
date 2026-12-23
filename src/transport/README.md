@@ -30,7 +30,9 @@
 | `SendStatus(status)` | 回传真实 FSM、策略、速度和 RL 频率（CONTROL 使用）|
 | `RecvStatus(status)` | 接收 Control 运行状态（HMI 使用）|
 
-HMI v8 命令包的序号字段由互斥操作复用。指定 `switch_policy` 时传递策略请求序号。未指定策略时，按键 1、4、2 对应的坐姿请求传递 `seat_request_sequence`，中性命令传递 `motion_rearm_sequence`。每次坐姿请求使用递增的非零序号，同一次重发保持序号不变。传输包大小不变，使用 C++ `Command` 的程序需一起重新编译。
+HMI v8 命令包的序号字段由互斥操作复用。指定 `switch_policy` 时传递策略请求序号。未指定策略时，按键 1、4、2 对应的坐姿请求传递 `seat_request_sequence`，摇杆回中确认传递 `motion_rearm_sequence`。
+
+坐姿请求采用控制状态包头的 32 位非零序号，重发保持序号不变。带序号的松键通知在传输层使用保留值 9，解码为零键及已结束的请求序号。它不对应新的运动指令。传输包大小不变，使用 C++ `Command` 和 `ControlStatus` 的程序需一起重新编译。
 
 ## 依赖
 

@@ -405,6 +405,24 @@ void TestExchange() {
     rig.Spin();
     Require(rig.model->calls.size() == count, "an inactive planner must not trigger inference");
 
+    // An image buffered just before the next command is inside the pairing
+    // tolerance but must not serve as the new command's first observation.
+    rig.time += 0.06;
+    auto changed = State(rig.time);
+    ++changed.instruction_sequence;
+    changed.instruction = "close the fridge";
+    rig.SendState(changed);
+    rig.Spin();
+    rig.SendFrame(rig.time - 0.01);
+    rig.Spin();
+    Require(rig.model->calls.size() == count, "ignore queued images from the old instruction");
+    rig.SendFrame(rig.time);
+    rig.Spin();
+    const auto updated = rig.Chunk(20);
+    Require(updated && updated->instruction_sequence == changed.instruction_sequence &&
+        rig.model->calls.back().instruction == changed.instruction, "use the next fresh frame after a change");
+    count = rig.Settle();
+
     // A failing model is reported and the loop keeps going.
     rig.model->fail = true;
     rig.time += 0.04;

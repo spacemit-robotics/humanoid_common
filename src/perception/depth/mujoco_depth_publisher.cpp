@@ -86,7 +86,7 @@ class MujocoDepthPublisher::Impl {
             "; synthetic defects=" + (config.enabled ? "enabled" : "disabled") +
             "; seed=" + std::to_string(config.seed), false);
     }
-    void Observe(double time, const void *d) {
+    void Observe(double time, const void *d, const std::vector<std::pair<int, float>> *visibility) {
         std::unique_lock<std::mutex> lock(mutex, std::try_to_lock);
         if (!lock) return;
         if (time < observed) {
@@ -99,6 +99,9 @@ class MujocoDepthPublisher::Impl {
         if (!delayed.empty() && time + 1e-9 >= delayed.front().time + config.latency_s)
             condition.notify_one();
         if (!snapshot || !subscribed || pending || !rate.Due(time)) return;
+        if (visibility) {
+            for (const auto &[id, alpha] : *visibility) model->geom_rgba[4 * id + 3] = alpha;
+        }
         mjv_copyData(snapshot, model, static_cast<const mjData *>(d));
         pending = true;
         condition.notify_one();
@@ -309,7 +312,8 @@ MujocoDepthPublisher::~MujocoDepthPublisher() = default;
 void MujocoDepthPublisher::Prepare(const void *m) {
     impl_->Prepare(static_cast<const mjModel *>(m));
 }
-void MujocoDepthPublisher::Observe(double t, const void *d) {
-    impl_->Observe(t, d);
+void MujocoDepthPublisher::Observe(double t, const void *d,
+        const std::vector<std::pair<int, float>> *visibility) {
+    impl_->Observe(t, d, visibility);
 }
 } // namespace perception

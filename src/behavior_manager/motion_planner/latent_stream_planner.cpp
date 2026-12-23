@@ -50,6 +50,7 @@ struct Settings {
     double max_latency_s = 1.0;
     double first_chunk_timeout_s = 10.0;
     double hold_timeout_s = 0.5;
+    bool instruction_mode = false;
     std::vector<Preset> presets;
     std::string instruction;  // Used when a start request carries no argument.
 };
@@ -82,6 +83,7 @@ Settings LoadSettings(const PlannerContext &context) {
     settings.first_chunk_timeout_s = positive("first_chunk_timeout", settings.first_chunk_timeout_s);
     settings.hold_timeout_s = positive("hold_timeout", settings.hold_timeout_s);
 
+    settings.instruction_mode = yaml.Read<bool>(base + ".command.instruction_mode").value_or(false);
     const std::string presets = base + ".command.presets";
     for (std::size_t i = 0; yaml.Contains(presets + "[" + std::to_string(i) + "]"); ++i) {
         const std::string path = presets + "[" + std::to_string(i) + "]";
@@ -147,6 +149,8 @@ public:
             failure_.clear();
         }
         tracker_output_.reset();
+        requested_ = 0;
+        waiting_ = false;
         tracker_failure_.clear();
         retired_.clear();
         started_s_ = time_s;
@@ -161,6 +165,13 @@ public:
     void Update(const PlannerInput &input) override {
         now_s_ = input.time_s;
         stopping_ = input.stopping;
+        // Withdraw the previous reference on this very step, even if the worker is busy.
+        if (requested_ != input.argument_sequence) {
+            requested_ = input.argument_sequence;
+            waiting_ = settings_.instruction_mode && input.argument.empty();
+            tracker_output_.reset();
+            started_s_ = now_s_;
+        }
         // The worker holds the lock for one copy at a time; a missed step is retried next step.
         std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
         if (!lock.owns_lock()) return;
@@ -173,18 +184,23 @@ public:
         if (box.argument_sequence != input.argument_sequence) {
             box.argument_sequence = input.argument_sequence;
             box.argument.assign(input.argument);
+            if (settings_.instruction_mode) {
+                accepted_.store(0, std::memory_order_release);
+                inference_ms_.store(0.0, std::memory_order_release);
+            }
         }
         box.joint_pos.assign(input.robot.joint_pos.begin(), input.robot.joint_pos.end());
         box.joint_vel.assign(input.robot.joint_vel.begin(), input.robot.joint_vel.end());
         box.aux_joint_pos.assign(input.robot.aux_joint_pos.begin(), input.robot.aux_joint_pos.end());
         box.base_quat = input.robot.base_quat;
         box.gyro = input.robot.gyro;
-        if (tracker_output_ != output_) tracker_output_ = output_;
+        if (output_sequence_ == requested_ && tracker_output_ != output_) tracker_output_ = output_;
         if (tracker_failure_.empty() && !failure_.empty()) tracker_failure_ = failure_;
     }
 
     std::shared_ptr<const PlannerOutput> Output() override {
         if (!tracker_failure_.empty()) throw std::runtime_error(tracker_failure_);
+        if (waiting_) return nullptr;
         if (stopping_) return tracker_output_;
         if (!tracker_output_) {
             if (now_s_ - started_s_ > settings_.first_chunk_timeout_s) {
@@ -223,12 +239,13 @@ private:
 
     // The instruction a start argument stands for: a preset key, or the text itself.
     std::string Instruction(const std::string &argument) const {
+        if (settings_.instruction_mode && argument.empty()) return {};
         if (!settings_.presets.empty()) {
             if (argument.empty()) return settings_.presets.front().instruction;
             for (const Preset &preset : settings_.presets) {
                 if (preset.key == argument) return preset.instruction;
             }
-            throw std::runtime_error("unknown instruction preset: " + argument);
+            if (!settings_.instruction_mode) throw std::runtime_error("unknown instruction preset: " + argument);
         }
         const std::string &instruction = argument.empty() ? settings_.instruction : argument;
         if (instruction.empty()) throw std::runtime_error("the start request carries no instruction");
@@ -282,6 +299,7 @@ private:
             if (fresh) {
                 if (state.argument_sequence != instruction_sequence) {
                     instruction_sequence = state.argument_sequence;
+                    last_observation_s = -std::numeric_limits<double>::infinity();
                     try {
                         sample.instruction = Instruction(state.argument);
                         instruction_valid = true;
@@ -292,7 +310,8 @@ private:
                 }
                 if (instruction_valid) Publish(state, instruction_sequence, sample, packet);
             }
-            if (subscriber_.Receive(message, 2) && state.sequence != 0 && instruction_valid) {
+            if (subscriber_.Receive(message, 2) && state.sequence != 0 && instruction_valid &&
+                sample.active) {
                 try {
                     Accept(brain_link::DecodeActionChunk(message.data(), message.size()),
                         state, sample.clock, instruction_sequence, last_observation_s);
@@ -317,7 +336,7 @@ private:
         sample.clock = state.simulation ? "sim" : "robot";
         ++sample.sequence;
         sample.time = state.robot_time;
-        sample.active = !state.stopping;
+        sample.active = !state.stopping && !sample.instruction.empty();
         sample.instruction_sequence = instruction_sequence;
         sample.joint_pos = state.joint_pos;
         sample.joint_vel = state.joint_vel;
@@ -357,6 +376,7 @@ private:
         }
         last_observation_s = chunk.observation_time;
 
+        uint64_t accepted;
         const int rows = chunk.Rows();
         const double inference_ms = chunk.inference_ms;
         const uint64_t chunk_sequence = chunk.sequence;
@@ -372,11 +392,13 @@ private:
         latent.aux_target_pos = std::move(chunk.aux_target_pos);
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            if (mailbox_.argument_sequence != instruction_sequence || mailbox_.stopping) return;
             if (output_) retired_.push_back(std::move(output_));
+            output_sequence_ = instruction_sequence;
             output_ = std::move(output);
+            accepted = accepted_.fetch_add(1, std::memory_order_acq_rel) + 1;
+            inference_ms_.store(inference_ms, std::memory_order_release);
         }
-        const uint64_t accepted = accepted_.fetch_add(1, std::memory_order_acq_rel) + 1;
-        inference_ms_.store(inference_ms, std::memory_order_release);
 
         std::ostringstream row;
         row << std::fixed << std::setprecision(6) << state.rl_time << ',' << state.robot_time << ','
@@ -414,10 +436,13 @@ private:
 
     std::mutex mutex_;  // The inference thread only tries to lock.
     Snapshot mailbox_;
+    uint64_t output_sequence_ = 0;
     std::shared_ptr<const PlannerOutput> output_;
     std::string failure_;
 
     // Inference thread only.
+    uint64_t requested_ = 0;
+    bool waiting_ = false;
     std::shared_ptr<const PlannerOutput> tracker_output_;
     std::string tracker_failure_;
     double started_s_ = 0.0;

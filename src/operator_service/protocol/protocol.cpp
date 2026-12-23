@@ -23,6 +23,7 @@ Json Encode(const Planner &p) {
     Json result = {{"name", p.name}, {"display_name", p.display_name.empty() ? p.name : p.display_name},
         {"category", p.category}, {"type", p.type}, {"minimum", Encode(p.minimum)},
         {"maximum", Encode(p.maximum)}, {"service_smoothing", p.client_smoothing}};
+    if (p.instruction_mode) result["instruction_mode"] = true;
     for (const auto &preset : p.presets)
         result["presets"].push_back({{"key", preset.key}, {"display_name", preset.display_name},
             {"heights_cm", preset.heights_cm}});
@@ -181,6 +182,7 @@ Policy DecodePolicy(const Json &v) {
         planner.display_name = entry.value("display_name", planner.name);
         planner.category = entry.value("category", "realtime");
         planner.type = entry.value("type", "");
+        planner.instruction_mode = entry.value("instruction_mode", false);
         planner.minimum = ReadVelocity(entry.value("minimum", Json::object()));
         planner.maximum = ReadVelocity(entry.value("maximum", Json::object()));
         planner.client_smoothing = entry.value("service_smoothing", true);

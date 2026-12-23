@@ -1488,6 +1488,39 @@ void TestPlanner() {
     update();
     service.Tick();
     assert(idle() && snapshot().planner.phase == "IDLE");
+
+    // A running instruction must not keep moving after the controlling session disconnects.
+    auto language = config;
+    auto &entry = language.policies[0].planners[0];
+    entry.instruction_mode = true;
+    entry.presets = {{"open", "Open", {}}};
+    Service controlled(language);
+    status.mode = robot_base::ControlMode::RL;
+    status.active_policy = "track";
+    controlled.UpdateStatus(status, {});
+    controlled.UpdateStatus(status, {});
+    const auto peer = controlled.Open();
+    const auto invoke = [&](const std::string &op, const Json &args) {
+        return controlled.Handle(peer, {{"v", 1}, {"id", ++id}, {"op", op}, {"args", args}}).at("ok").get<bool>();
+    };
+    assert(invoke("hello", {{"token", config.token}}) && invoke("acquire", Json::object()));
+    assert(DecodePolicy(controlled.Catalog().at("policies")[0]).planners[0].instruction_mode);
+    assert(invoke("planner", {{"name", entry.name}}));
+    assert(controlled.Command().planner.argument.empty());
+    status.planner.phase = Phase::RUNNING;
+    status.planner.planner = entry.name;
+    status.planner.request_accepted = true;
+    status.planner.sequence = controlled.Command().planner.sequence;
+    controlled.UpdateStatus(status, {});
+    controlled.Tick();
+    assert(!invoke("planner", {{"name", entry.name}, {"argument", "   "}}));
+    assert(invoke("planner", {{"name", entry.name}, {"argument", "close the drawer"}}));
+    status.planner.sequence = controlled.Command().planner.sequence;
+    controlled.UpdateStatus(status, {});
+    controlled.Tick();
+    assert(controlled.Snapshot(peer).planner.preset_argument == "close the drawer");
+    controlled.Disconnect(peer);
+    assert(controlled.Command().planner.operation == Operation::STOP);
 }
 } // namespace
 

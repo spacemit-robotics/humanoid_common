@@ -219,6 +219,65 @@ function commandProfile() {
   if (status?.planner?.phase !== 'RUNNING') return policy;
   return policy?.planners?.find(planner => planner.name === status.planner.name) || policy;
 }
+// Instruction mode keeps one planner session open between commands. Only exit
+// releases the planner. Never infer execution from an HTTP/WebSocket acknowledgement.
+let instructionSignature = "", resumeArgument = "";
+function instructionPlanner() {
+  return activePolicy()?.planners?.find(p => p.instruction_mode);
+}
+function renderInstructions(planner, canControl, busy, actionBusy) {
+  const current = status?.planner;
+  const selected = planner && current?.name === planner.name;
+  const engaged = selected && plannerEngaged();
+  const running = engaged && current.phase === "RUNNING";
+  const argument = running ? current.preset_argument || "" : "";
+  const canSend = running && canControl && !busy;
+  const signature = JSON.stringify([status?.policy, planner?.name, planner?.presets]);
+  if (signature !== instructionSignature) {
+    instructionSignature = signature;
+    resumeArgument = "";
+    $("instruction").value = "";
+    $("instruction-presets").replaceChildren(...(planner?.presets || []).map(preset => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = preset.display_name || preset.key;
+      button.value = preset.key;
+      button.onclick = () => sendInstruction(preset.key);
+      return button;
+    }));
+  }
+  $("instruction-panel").hidden = !planner;
+  if (!planner) return;
+  if (!engaged || !status.owns_control || status.state !== "RL") resumeArgument = "";
+  else if (argument) resumeArgument = argument;
+  const preset = planner.presets?.find(p => p.key === argument);
+  const phase = !selected ? "IDLE" : current.phase;
+  $("instruction-state").textContent = running
+    ? (!argument ? "等待指令" : current.plan_count ? "执行中" : "等待动作")
+    : plannerPhases[phase] || phase;
+  $("instruction-detail").textContent = running
+    ? (argument ? plannerSummary(current, preset?.display_name || argument) : "保持待命，可直接发送下一条指令")
+    : selected && current.detail ? current.detail : plannerHints[phase] || "在当前仿真场景中操作";
+  $("enter-instruction").hidden = !!engaged;
+  $("enter-instruction").disabled = !canControl || busy || actionBusy || plannerEngaged();
+  $("instruction-controls").hidden = !engaged;
+  $("instruction").disabled = !running || !canControl;
+  $("send-instruction").disabled = !canSend;
+  $("stop-instruction").disabled = !canSend || !argument;
+  $("resume-instruction").hidden = !resumeArgument || !!argument;
+  $("resume-instruction").disabled = !canSend;
+  $("exit-instruction").disabled = !canControl || busy || phase === "STOPPING";
+  for (const button of $("instruction-presets").children) {
+    button.disabled = !canSend;
+    button.setAttribute("aria-pressed", String(argument === button.value));
+  }
+}
+function sendInstruction(argument) {
+  const planner = instructionPlanner();
+  if (!planner || !status.owns_control || status.state !== "RL") return;
+  endMotion();
+  return request("planner", {name: planner.name, argument});
+}
 function plannerSummary(planner, name) {
   if (!planner) return '';
   const parts = [];
@@ -521,7 +580,9 @@ function render() {
   $("motion-state").textContent = managed?.returning ? "正在收稳" : rl ? (movable ? '可操作' : '定点站立') : owns ? '等待 RL'
     : online && status.owner ? ownerLabel : '等待接管';
   const actionBusy = ['BLEND_IN','PLAYING','HOLDING','BLEND_OUT'].includes(status?.interaction.phase);
-  const planners = trajectory ? [] : (p?.planners || []);
+  const instructions = trajectory ? null : instructionPlanner();
+  renderInstructions(instructions, rl, busy, actionBusy);
+  const planners = trajectory ? [] : (p?.planners || []).filter(planner => !planner.instruction_mode);
   const plannerSignature = JSON.stringify([status?.policy || '', p?.auto_planner || '',
     planners.map(planner => [planner.name, planner.display_name, planner.category])]);
   if (plannerSignature !== lastPlannerCatalog) {
@@ -529,9 +590,10 @@ function render() {
     $("planner").value = (planners.find(planner => planner.name === p?.auto_planner) || planners[0])?.name || '';
     lastPlannerCatalog = plannerSignature;
   }
-  const plannerPhase = status?.planner?.phase || 'IDLE';
+  const inInstructions = !!instructions && instructions.name === status?.planner?.name;
+  const plannerPhase = inInstructions ? 'IDLE' : status?.planner?.phase || 'IDLE';
   const engaged = plannerEngaged();
-  const plannerShown = engaged || plannerPhase === 'FAILED';
+  const plannerShown = !inInstructions && (engaged || plannerPhase === 'FAILED');
   if (plannerShown && planners.some(planner => planner.name === status.planner.name)) $("planner").value = status.planner.name;
   const selectedPlanner = planners.find(planner => planner.name === $("planner").value);
   $("planner-panel").hidden = !planners.length;
@@ -569,7 +631,8 @@ function render() {
   if (plannerPreparing && !plannerProgress) $("planner-progress").removeAttribute('value');
   else $("planner-progress").value = plannerProgress;
   $("planner-progress-label").textContent = plannerPreparing && !plannerProgress ? '' : `${Math.round(plannerProgress * 100)}%`;
-  $("planner-detail").textContent = plannerSummary(status?.planner, selectedPlanner?.display_name || selectedPlanner?.name);
+  $("planner-detail").textContent = inInstructions ? "" :
+    plannerSummary(status?.planner, selectedPlanner?.display_name || selectedPlanner?.name);
   // 规划器和交互动作共用同一条参考动作：一方占用时另一方不可启动
   $("start-planner").disabled = !rl || busy || engaged || actionBusy || !selectedPlanner;
   $("stop-planner").disabled = !rl || busy || !plannerShown;
@@ -807,6 +870,23 @@ for (const [id, op] of [["takeover", "takeover"], ["grant-voice", "voice_grant"]
 $("acquire").onclick = () => request('acquire');
 $("release").onclick = () => releaseControl();
 $("policy").onchange = () => render();
+$("enter-instruction").onclick = () => sendInstruction("");
+$("stop-instruction").onclick = () => sendInstruction("");
+$("exit-instruction").onclick = () => { endMotion(); request("planner_stop"); };
+$("resume-instruction").onclick = () => sendInstruction(resumeArgument);
+$("instruction-form").onsubmit = async event => {
+  event.preventDefault();
+  const field = $("instruction");
+  const value = field.value.trim();
+  if (!value || $("send-instruction").disabled) return;
+  if (new TextEncoder().encode(value).length > 255) return tell("指令不能超过 255 字节");
+  const preset = instructionPlanner()?.presets?.find(p => p.display_name === value);
+  const stop = /^(停止|停|停止动作|stop)$/i.test(value);
+  const resume = /^(继续|resume)$/i.test(value);
+  if (resume && (!resumeArgument || $("resume-instruction").hidden)) return tell("当前没有可继续的指令");
+  const result = await sendInstruction(stop ? "" : resume ? resumeArgument : preset?.key || value);
+  if (result?.ok && field.value.trim() === value) field.value = "";
+};
 $("planner").onchange = () => render();
 function applyPlannerPreset(useDefaultHeight) {
   const name = status?.planner?.name;
@@ -886,7 +966,12 @@ window.addEventListener('keydown', e => {
   if ($("action-preview").open) return;
   if (['INPUT','SELECT','TEXTAREA'].includes(e.target.tagName) || e.repeat) return;
   if (document.body.dataset.mode !== 'control') return;
-  if (e.code === 'Space') { e.preventDefault(); neutralInput(); }
+  if (e.code === 'Space') {
+    e.preventDefault();
+    if (status?.planner?.name === instructionPlanner()?.name && !$("stop-instruction").disabled &&
+        !$("instruction-panel").hidden) sendInstruction("");
+    else neutralInput();
+  }
   if (e.key.toLowerCase() === 'c' && !$("cancel-action").disabled) request('cancel');
   const key = e.key.toLowerCase();
   if ('wsadjl'.includes(key) && key.length === 1 && motionAllowed()) { e.preventDefault(); keys.add(key); }

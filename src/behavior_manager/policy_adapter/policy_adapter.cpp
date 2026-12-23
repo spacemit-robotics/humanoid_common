@@ -1729,6 +1729,7 @@ public:
         latent_active_ = false;
         aux_releasing_ = false;
         aux_target_.clear();
+        tool_attached_ = false;
         if (planner_) planner_->Reset();
         UpdateHeadingOffset();
     }
@@ -2071,6 +2072,10 @@ private:
     void UpdateAuxiliaryTargets(double elapsed_s) {
         const auto &joints = config_.auxiliary_joints;
         const std::size_t count = joints.Count();
+        const bool use_tool = planner_ && planner_->Status().phase == robot_base::PlannerStatus::Phase::RUNNING &&
+            std::any_of(config_.planners.planners.begin(), config_.planners.planners.end(),
+                [&](const auto &p) { return p.requires_auxiliary && p.name == planner_->Status().planner; });
+        if (use_tool) tool_attached_ = true;
         if (latent_active_ && latent_aux_dim_ > 0) {
             const float *row = latent_aux_.data() + LatentRow(elapsed_s) * count;
             aux_target_.resize(count);
@@ -2081,7 +2086,17 @@ private:
             }
             return;
         }
-        if (!aux_releasing_) return;
+        if (!aux_releasing_) {
+            // Keep the tool attached through standby between instructions. A returning
+            // hand must finish its release before the simulator detaches it.
+            if (use_tool) {
+                aux_target_ = joints.default_pos;
+            } else if (tool_attached_) {
+                tool_attached_ = false;
+                aux_target_.clear();
+            }
+            return;
+        }
         const double duration = config_.reference_motion_catalog.transition_duration;
         const double alpha = duration <= 0.0 ? 1.0
             : SmoothStep01((elapsed_s - aux_release_start_s_) / duration);
@@ -2603,6 +2618,7 @@ private:
     std::vector<double> aux_target_;      // Auxiliary targets of this step; empty: not commanded.
     std::vector<double> aux_release_source_;  // Targets when the latent was handed back.
     double aux_release_start_s_ = 0.0;
+    bool tool_attached_ = false;         // Only planners requesting a detachable tool own its lifetime.
     bool aux_releasing_ = false;          // Auxiliary joints are returning to their defaults.
     Eigen::Quaternionf last_robot_quat_ = Eigen::Quaternionf::Identity();
     Eigen::Quaternionf heading_offset_ = Eigen::Quaternionf::Identity();

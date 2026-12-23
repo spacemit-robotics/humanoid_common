@@ -119,6 +119,24 @@
             <div id="planner-progress-row" class="progress-row" hidden><progress id="planner-progress" max="1" value="0" aria-label="规划器进度"></progress><span id="planner-progress-label"></span></div>
             <p id="planner-detail" class="planner-detail"></p>
           </div>
+          <div id="instruction-panel" class="planner-panel" hidden>
+            <div class="section-heading"><h2><i data-lucide="move"></i>移动操作</h2><span id="instruction-state"></span></div>
+            <button id="enter-instruction" class="primary">进入移动操作</button>
+            <div id="instruction-controls" hidden>
+              <form id="instruction-form" class="select-row">
+                <input id="instruction" type="text" autocomplete="off" maxlength="255" aria-label="移动操作指令"
+                       placeholder="输入指令，或点下方短句">
+                <button id="send-instruction" type="submit" class="primary">发送</button>
+              </form>
+              <div id="instruction-presets"></div>
+              <div class="select-row">
+                <button id="stop-instruction"><i data-lucide="square"></i>停止动作</button>
+                <button id="resume-instruction" hidden>继续</button>
+                <button id="exit-instruction">退出移动操作</button>
+              </div>
+            </div>
+            <p id="instruction-detail" class="planner-detail"></p>
+          </div>
         </section>
         <section class="action-section">
           <div class="section-heading"><h2><i data-lucide="hand"></i>交互动作</h2><span id="action-state">就绪</span></div>

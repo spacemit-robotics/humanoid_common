@@ -167,6 +167,8 @@ HostConfig LoadHostConfig(const std::string &yaml_path,
         PlannerConfig config;
         config.name = entry.name;
         config.type = entry.type;
+        config.instruction_mode = yaml.Read<bool>(entry.base + ".command.instruction_mode").value_or(false);
+        config.requires_auxiliary = yaml.Read<bool>(entry.base + ".requires_auxiliary").value_or(false);
         config.category = type->category;
         config.environments = entry.environments;
         config.minimum_command = {entry.limits.min_vx, entry.limits.min_vy, entry.limits.min_wz};
@@ -500,6 +502,12 @@ private:
                 playback, argument_, argument_sequence_, releasing_};
             planner->Update(input);
             auto output = planner->Output();
+            // A stream can withdraw a reference while remaining available for instructions.
+            if (!output && output_ && !output_->latent.Empty()) {
+                output_.reset();
+                seen_output_.reset();
+                status_.reference_remaining_s = 0.0F;
+            }
             if (output && output != seen_output_ && job_kind_ == JobKind::NONE) {
                 seen_output_ = output;
                 if (output->action.empty() && output->latent.Empty()) {
@@ -597,6 +605,10 @@ private:
     }
 
     void PostStart(const robot_base::RobotData &robot) {
+        if (Active().requires_auxiliary && robot.aux_joint_pos.empty()) {
+            Fail("当前模型缺少移动操作所需的附属关节，请选择带灵巧手的场景");
+            return;
+        }
         job_.kind = JobKind::START;
         job_.robot = robot;
         job_.time_s = time_s_;
@@ -719,7 +731,7 @@ private:
         }
         if (running_) {
             if (releasing_) return Phase::STOPPING;
-            return output_ ? Phase::RUNNING : Phase::WARMING;
+            return output_ || Active().instruction_mode ? Phase::RUNNING : Phase::WARMING;
         }
         if (job_kind_ != JobKind::NONE) return Phase::STOPPING;
         if (loaded_ < 0) return Phase::IDLE;

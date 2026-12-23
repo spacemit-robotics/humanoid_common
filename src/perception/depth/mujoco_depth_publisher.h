@@ -10,6 +10,8 @@
 
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 #include "sim_depth.h"
 namespace perception {
 class MujocoDepthPublisher {
@@ -17,7 +19,8 @@ class MujocoDepthPublisher {
     explicit MujocoDepthPublisher(std::string endpoint, const SimDepthConfig &config = {});
     ~MujocoDepthPublisher();
     void Prepare(const void *model);
-    void Observe(double time, const void *data);
+    void Observe(double time, const void *data,
+            const std::vector<std::pair<int, float>> *visibility = nullptr);
 
     private:
     class Impl;

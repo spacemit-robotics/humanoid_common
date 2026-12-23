@@ -209,20 +209,28 @@ motion_planners:
     display_name: 视觉语言动作模型
     type: latent_stream
     category: realtime
-    state_endpoint: "tcp://*:5572"            # 发布机器人状态和任务指令（绑定）
-    action_endpoint: "tcp://127.0.0.1:5573"   # 接收动作段（连接对端）
+    state_endpoint: "tcp://*:5581"            # 发布机器人状态和任务指令（绑定）
+    action_endpoint: "tcp://127.0.0.1:5582"   # 接收动作段（连接对端）
     max_latency: 1.0           # 动作段到达时距离观测采集的上限 (s)，默认 1.0
-    first_chunk_timeout: 10    # 启动后等待第一段的上限 (s)，默认 10
+    first_chunk_timeout: 10    # 发出指令后等待第一段的上限 (s)，默认 10
     hold_timeout: 0.5          # 最后一段播完后保持末行的上限 (s)，默认 0.5
     command:
-      presets:                 # 可选：操作端可选的任务
+      instruction_mode: true   # 可选，默认关闭。空参数等待指令，支持运行中换指令
+      presets:                 # 可选的快捷指令
         - {key: open_door, display_name: 开门, instruction: "open the door in front of you"}
     # instruction: "..."       # 可选：没有预设且启动请求不带参数时使用的任务指令
 ```
 
-- 任务指令：配置了 `command.presets` 时，启动请求的参数是预设的 `key`，规划器换成对应的
-  `instruction`；未配置时参数本身就是指令（最长 255 字节）。运行中再次发送启动请求只
-  更换指令，换指令之前推理出的动作段被丢弃。未配置 `command.limits`，不接受速度指令。
+- 指令模式使用现有操作端的 `planner` 请求。`argument` 为空时进入或返回等待指令状态，
+  此时规划器处于 `RUNNING`，本体保持待命，`plan_count` 为零，首段计时尚未开始。
+  非空参数匹配预设的 `key` 时使用对应的 `instruction`，否则作为原始文本传递（最长 255 字节）。
+  参数改变时撤回旧参考，按新指令重新计时和统计，丢弃前一条指令的动作段。操作端用
+  `planner.preset_argument` 和 `planner.plan_count` 区分待命、等待首段和执行中。
+  `planner_stop` 或失去控制权结束该模式。未配置 `command.limits` 时不接受速度指令。
+- 关闭指令模式时，配置了预设的规划器只接受预设键，空参数使用第一项。未配置预设时
+  使用原始文本，空参数使用配置的 `instruction`。
+- 若规划器依赖附属执行器，在规划器顶层设置 `requires_auxiliary: true`。宿主在机器人缺少
+  附属关节时拒绝启动。运行时待命也保持默认目标，退出并完成回位后撤销目标。
 - 状态发布：运行期间每个推理步发布一条机器人状态，时间取 `RobotData::time`，时钟域按
   运行环境为 `sim` 或 `robot`。每次启动是一轮新的会话；规划器停止或正在交还参考时
   状态里标明不再等待动作段，对端据此停止推理。
@@ -230,7 +238,7 @@ motion_planners:
   （`start_time_s = 观测时刻 + 当前 RL 时间 − 当前状态时间`），跟踪策略据此跳过推理期间
   已过期的行。以下动作段被丢弃：不属于本轮会话或当前指令的；时钟域不同的；观测时刻
   不晚于已采用的一段的；到达时距观测超过 `max_latency` 或已超出自身行数的。
-- 失败：启动后 `first_chunk_timeout` 内没有收到可用的动作段，或最后一段播完后超过
+- 失败：发出指令后 `first_chunk_timeout` 内没有收到可用的动作段，或最后一段播完后超过
   `hold_timeout` 没有新的一段，规划器进入 `FAILED`，参考回到待命。
 - 停止：不等待对端，立即交还参考。
 - 统计：`plan_count` 为已采用的动作段数，`last_plan_ms` 为对端上报的推理耗时。每采用一段

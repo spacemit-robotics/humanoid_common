@@ -354,6 +354,49 @@ void TestExchange() {
 }
 
 // RL time follows the wall clock here.
+void TestInstructionMode() {
+    const TempYaml yaml(Endpoints("instructions") +
+        "    command:\n      instruction_mode: true\n      presets:\n"
+        "        - {key: fridge, display_name: Fridge, instruction: open the fridge}\n"
+        "    first_chunk_timeout: 2.0\n    hold_timeout: 2.0\n");
+    const auto planner = Create(yaml);
+    Brain brain("instructions");
+    Tracker tracker(*planner);
+    tracker.Start();
+    const auto start = Fresh(tracker, brain);
+    Require(!start.active && start.instruction.empty(), "entering must not issue the first preset");
+    tracker.time_s += 30.0;
+    tracker.Step();
+    Require(!tracker.output, "idle has no first-chunk deadline");
+    tracker.Argument("fridge");
+    const auto open = WaitState(tracker, brain, [](const auto &s) {
+        return s.active && s.instruction == "open the fridge";
+    }, "the selected preset");
+    Connect(tracker, brain);
+    tracker.Argument("close the door");
+    tracker.Step();
+    Require(!tracker.output, "a new instruction must immediately withdraw the previous reference");
+    const auto close = WaitState(tracker, brain, [](const auto &s) {
+        return s.active && s.instruction == "close the door";
+    }, "the replacement instruction");
+    Require(open.session == close.session && open.session == start.session, "instruction restarted the planner");
+    Require(!Deliver(tracker, brain, brain.Chunk(open, 0.1F)), "late result crossed the instruction boundary");
+    Connect(tracker, brain);
+    tracker.Argument("");
+    tracker.Step();
+    Require(!tracker.output, "stop must immediately withdraw active motion");
+    const auto idle = WaitState(tracker, brain, [](const auto &s) { return !s.active; }, "standby");
+    Require(!Deliver(tracker, brain, brain.Chunk(idle, 0.2F)), "idle must ignore even matching chunks");
+    tracker.time_s += 30.0;
+    tracker.Step();
+    tracker.Argument("close the door");
+    const auto resumed = WaitState(tracker, brain, [](const auto &s) { return s.active; }, "resume");
+    Require(resumed.session == close.session && resumed.instruction_sequence > close.instruction_sequence,
+        "resume must request a fresh result from the same session");
+    Connect(tracker, brain);
+    planner->Stop();
+}
+
 void TestTimeouts() {
     const TempYaml yaml(Endpoints("timeouts") + kPresets +
         "    first_chunk_timeout: 1.0\n    hold_timeout: 0.2\n");
@@ -447,6 +490,7 @@ void TestConfiguration() {
 int main() {
     try {
         TestExchange();
+        TestInstructionMode();
         TestTimeouts();
         TestFreeText();
         TestConfiguration();

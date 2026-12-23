@@ -2078,11 +2078,16 @@ void TestSonicLatentPlanner() {
     Require(near(session.action[0], 0.0) && std::abs(session.action[1] - 0.3) < 0.01,
         "the return to standby must start from the measured pose");
     double previous_joint = session.action[1];
-    double previous_finger = (*session.adapter->AuxiliaryTargets())[0];
+    const auto finger_target = [&] {
+        const auto *targets = session.adapter->AuxiliaryTargets();
+        Require(targets && targets->size() == 2, "fixed hands must stay attached during and after release");
+        return targets->front();
+    };
+    double previous_finger = finger_target();
     Require(std::abs(previous_finger + 0.6) < 0.05, "auxiliary joints must start their return where they were");
     for (int index = 0; index < 15; ++index) {
         step(session);
-        const double finger = (*session.adapter->AuxiliaryTargets())[0];
+        const double finger = finger_target();
         Require(session.action[1] <= previous_joint + 1.0e-6 && previous_joint - session.action[1] < 0.02 &&
             finger >= previous_finger - 1.0e-6 && finger - previous_finger < 0.2,
             "the return to standby must be a crossfade");

@@ -61,6 +61,7 @@ struct Planner {
     std::optional<Velocity> slow_limits;
     std::optional<Velocity> fast_limits;
     std::vector<PlannerPreset> presets;
+    bool instruction_mode = false;  // Empty argument waits in standby. Text replaces the current instruction.
     bool HasSpeedModes() const { return SpeedModesDiffer(minimum, maximum, slow_limits, fast_limits); }
 };
 struct Policy {

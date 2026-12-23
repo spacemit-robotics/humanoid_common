@@ -613,15 +613,16 @@ control_runtime ─ StateRL ─ 跟踪策略 ◄─ 隐变量段 ─ latent_stre
 相机帧和机器人状态带同一个时钟域的时间（仿真为仿真时间）。`vla_runtime` 取最新一帧，
 在收到的状态里找时间最近的一条配对，相差超过 `pair_tolerance` 的帧不用；动作段的第 0 行
 对应这一帧的采集时刻。同一时刻只有一次推理，上一次结束后隔 `request_gap` 再开始下一次。
-规划器未运行、正在交还参考，或超过 `state_timeout` 没有新状态时不推理。
+规划器未运行、等待指令、正在交还参考，或超过 `state_timeout` 没有新状态时不推理。
+切换会话或指令时清空配对缓存，丢弃早于这条指令首个状态的图像。迟到的旧动作段由规划器丢弃。
 
 ```yaml
 vla_runtime:
   camera:
-    endpoint: "tcp://127.0.0.1:5565"       # 相机流地址（连接）
+    endpoint: "tcp://127.0.0.1:5580"       # 相机流地址（连接）
     model_input: ego_view                  # 该相机在模型输入里的名字
-  state_endpoint: "tcp://127.0.0.1:5572"   # 规划器发布机器人状态的地址（连接）
-  action_endpoint: "tcp://*:5573"          # 动作段发布地址（绑定）
+  state_endpoint: "tcp://127.0.0.1:5581"   # 规划器发布机器人状态的地址（连接）
+  action_endpoint: "tcp://*:5582"          # 动作段发布地址（绑定）
   request_gap: 0.2        # 上一次推理结束到下一次开始的间隔 (s)，默认 0.2
   pair_tolerance: 0.05    # 相机帧与配对状态的最大时间差 (s)，默认 0.05
   state_timeout: 1.0      # 多久没有新状态就停止推理 (s)，默认 1.0
@@ -648,6 +649,8 @@ vla_runtime:
 
 control 侧在 `motion_planners` 登记一个 `latent_stream` 规划器，并写入跟踪策略的
 `policy_adapter.planners`；跟踪策略须声明相同的隐变量空间（SONIC 为 `encoder.latent_space`）。
+开启 `command.instruction_mode` 后，网页提供独立的移动操作入口。空参数进入待命或停止当前指令，
+非空参数选择预设或发送文本。退出规划器或释放控制权后交还参考。普通步态规划器的行为保持不变。
 字段和收段规则见
 [`motion_planner/README.md`](src/behavior_manager/motion_planner/README.md#隐变量流规划器-latent_stream)。
 

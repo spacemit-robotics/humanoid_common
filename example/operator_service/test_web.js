@@ -85,7 +85,7 @@ function element(key) {
         const attributes = new Map();
         elements.set(key, {value: "", dataset: {}, style: {setProperty() {}},
             classList: {toggle() {}, remove() {}, add() {}},
-            querySelector: part => element(`${key} ${part}`), replaceChildren() {},
+            querySelector: part => element(`${key} ${part}`), children: [], replaceChildren(...items) { this.children = items; },
             setAttribute: (name, value) => attributes.set(name, value), getAttribute: name => attributes.get(name),
                 removeAttribute: name => attributes.delete(name),
             hasPointerCapture: () => false, setPointerCapture() {}, focus() {},
@@ -94,7 +94,8 @@ function element(key) {
     return elements.get(key);
 }
 const context = vm.createContext({
-    document: {body: element("body"), getElementById: element, hidden: false,
+    TextEncoder,
+    document: {createElement: () => element(Symbol()), body: element("body"), getElementById: element, hidden: false,
         querySelector: element, querySelectorAll: selector => {
             if (selector === '[data-state]') return ['POWER_OFF', 'DAMP', 'HOME', 'ZERO', 'RL'].map(state => {
                 const button = element('state-' + state); button.dataset.state = state; return button;
@@ -252,6 +253,46 @@ async function main() {
     for (let i = 0; i < 22; ++i) await tick();
     close(run("motion.value.vx"), 0.6);
     assert.equal(run("pointers.size"), 1, "missing velocity replies must not cancel current input");
+    run("call = async (op, args) => { captured.push({op,args}); return {ok:true}; };");
+    const task = {...walk, name: "brain", category: "realtime", instruction_mode: true,
+        presets: [{key: "open", display_name: "开冰箱"}]};
+    render({...catalog, policies: [{...walk, planners: [task]}]});
+    assert.equal(element("planner-panel").hidden, true);
+    assert.equal(element("instruction-panel").hidden, false);
+    element("enter-instruction").onclick();
+    assert.equal(captured.at(-1).op, "planner");
+    assert.equal(captured.at(-1).args.argument, "");
+    run('status.planner = {phase:"RUNNING",name:"brain",preset_argument:""}; render()');
+    assert.equal(element("instruction-state").textContent, "等待指令");
+    element("instruction-presets").children[0].onclick();
+    assert.equal(captured.at(-1).args.argument, "open");
+    run('status.planner.preset_argument = "open"; render()');
+    assert.equal(element("instruction-state").textContent, "等待动作");
+    element("instruction").value = "close the drawer";
+    await element("instruction-form").onsubmit({preventDefault() {}});
+    assert.equal(captured.at(-1).args.argument, "close the drawer");
+    run('status.planner.preset_argument = "close the drawer"; status.planner.plan_count = 2; render()');
+    assert.equal(element("instruction-state").textContent, "执行中");
+    element("instruction").value = "停止";
+    await element("instruction-form").onsubmit({preventDefault() {}});
+    assert.equal(captured.at(-1).args.argument, "");
+    element("stop-instruction").onclick();
+    assert.equal(captured.at(-1).op, "planner");
+    assert.equal(captured.at(-1).args.argument, "");
+    run('status.planner.preset_argument = ""; render()');
+    assert.equal(element("resume-instruction").hidden, false);
+    element("instruction").value = "继续";
+    await element("instruction-form").onsubmit({preventDefault() {}});
+    assert.equal(captured.at(-1).args.argument, "close the drawer");
+    element("resume-instruction").onclick();
+    assert.equal(captured.at(-1).args.argument, "close the drawer");
+    element("exit-instruction").onclick();
+    assert.equal(captured.at(-1).op, "planner_stop");
+    run("status.owns_control = false; render()");
+    assert.equal(element("send-instruction").disabled, true);
+    assert.equal(element("resume-instruction").hidden, true);
+    render(catalog);
+    assert.equal(element("instruction-panel").hidden, true);
     console.log("Web input regressions passed: ownership, presets, normalized axes, multitouch, neutral input and replies");
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

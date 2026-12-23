@@ -220,8 +220,14 @@ struct Bridge::Impl {
             timeout_ms = 0;
             try {
                 auto sample = brain_link::DecodeRobotState(message.data(), message.size());
-                // One run of the planner is one time axis.
-                if (!history.empty() && history.back().session != sample.session) history.clear();
+                // Never pair the new instruction with an observation from the previous one.
+                if (history.empty() || history.back().session != sample.session ||
+                    history.back().instruction_sequence != sample.instruction_sequence) {
+                    history.clear();
+                    frame.reset();
+                    replied = false;
+                    frame_seen_at = paired_at = Clock::now();
+                }
                 history.push_back(std::move(sample));
                 if (history.size() > kHistoryLength) history.pop_front();
                 last_state_at = Clock::now();
@@ -278,6 +284,13 @@ struct Bridge::Impl {
         }
         if (frame->clock != latest.clock) {
             Warn(warned_clock, "camera frames use the " + frame->clock + " clock, robot states " + latest.clock);
+            frame.reset();
+            return;
+        }
+        // An image queued before the instruction can still fall inside
+        // pair_tolerance. It has no matching state in this interval.
+        if (frame->time < history.front().time) {
+            ++stats.unpaired;
             frame.reset();
             return;
         }
@@ -353,7 +366,7 @@ struct Bridge::Impl {
     brain_link::Publisher actions;
     BridgeStats stats;
 
-    std::deque<brain_link::RobotStateSample> history;  // One planner run, oldest first.
+    std::deque<brain_link::RobotStateSample> history;  // One instruction, oldest first.
     std::optional<perception::CameraFrame> frame;      // Newest frame not used yet.
     Clock::time_point frame_at;
     Clock::time_point last_state_at;

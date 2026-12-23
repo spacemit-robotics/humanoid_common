@@ -118,8 +118,8 @@ public:
     bool Prepared() const { return prepared_; }
     void Observe(const mujoco_sim::SimState &state, const mujoco_sim::ObserveFrame &frame) {
         Prepare(frame.model);
-        for (const auto &depth : depths_) depth->Observe(state.time, frame.data);
-        for (const auto &color : colors_) color->Observe(state.time, frame.model, frame.data);
+        for (const auto &depth : depths_) depth->Observe(state.time, frame.data, frame.geom_alpha);
+        for (const auto &color : colors_) color->Observe(state.time, frame.model, frame.data, frame.geom_alpha);
         task_.Observe(state.time, frame.model, frame.data);
     }
 private:

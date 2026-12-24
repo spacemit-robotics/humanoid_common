@@ -234,6 +234,7 @@ struct RobotData {
 
     // ==================== 数据来源 ====================
     RuntimeEnvironment environment = RuntimeEnvironment::UNKNOWN;  // 提供该状态的后端环境
+    uint32_t sim_goals = 0;  ///< 当前满足的场景条件，仅发给仿真操作台，不进入运控状态包
 
     // ==================== 工厂方法 ====================
 
@@ -483,6 +484,7 @@ struct RobotFeedback {
     uint32_t packet_sequence = 0;
     uint64_t sequence = 0;
     int num_dof = 0;
+    uint32_t sim_goals = 0;
     double source_time_s = 0.0;  ///< Original driver clock, not Unix time.
     double received_at_unix_s = 0.0;  ///< Driver receipt time on the system clock.
     double age_s = 0.0;

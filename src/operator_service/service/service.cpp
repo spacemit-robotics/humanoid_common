@@ -449,6 +449,10 @@ Config LoadConfig(const std::string &path) {
                 if (planner.instruction_mode)
                     preset.aliases = yaml.Read<std::vector<std::string>>(path + ".aliases").value_or(
                         std::vector<std::string>{});
+                const int goal = yaml.Read<int>(path + ".sim_goal").value_or(0);
+                if (goal < 0 || goal > 32 || (goal && !planner.instruction_mode))
+                    throw std::runtime_error("invalid simulation goal: " + path);
+                if (goal) c.sim_goals[{planner.name, preset.key}] = uint32_t{1} << (goal - 1);
                 preset.heights_cm = yaml.Read<std::vector<int>>(path + ".heights_cm").value_or(std::vector<int>{});
                 planner.presets.push_back(std::move(preset));
             }
@@ -890,6 +894,7 @@ void Service::UpdateStatus(const robot_base::ControlStatus &status, const robot_
         const auto *planner = ActivePlanner(command_.planner.planner);
         if (planner && (planner->instruction_mode || !planner->presets.empty()))
             planner_preset_argument_ = command_.planner.argument;
+        preset_since_ = UnixTimeSeconds();
     }
     const bool preview_changed = config_.preview_paths.size() > 1 && status.active_policy != status_.active_policy &&
         (config_.preview_paths.count(status.active_policy) || config_.preview_paths.count(status_.active_policy));
@@ -995,6 +1000,17 @@ robot_base::Command Service::Command() const {
     }
     return cmd;
 }
+void Service::QueuePlanner(bool start, const std::string &name, const std::string &argument) {
+    using Operation = robot_base::PlannerRequest::Operation;
+    command_.planner.sequence = std::max(command_.planner.sequence, status_.planner.sequence) + 1;
+    if (command_.planner.sequence == 0) ++command_.planner.sequence;
+    command_.planner.operation = start ? Operation::START : Operation::STOP;
+    command_.planner.planner = name;
+    command_.planner.argument = argument;
+    pending_target_ = name;
+    sim_stop_sequence_ = 0;
+    sim_goal_label_.clear();
+}
 void Service::UpdateFeedback(const robot_base::RobotFeedback &sample) {
     if (sample.stream_id == 0) return;
     const double now = Now();
@@ -1021,6 +1037,7 @@ void Service::UpdateFeedback(const robot_base::RobotFeedback &sample) {
     if (sample.available)
         feedback_.age_s = std::max({sample.age_s, transit_age, previous_age});
     feedback_at_ = now;
+    if (sample.sim_goals && !same_sample) CheckSimulationGoal(sample, now);
     if (!config_.managed_motion) return;
     // Only advancing driver samples after the controller has returned count as quiet.
     const auto &w = sample.angular_velocity;
@@ -1055,6 +1072,32 @@ void Service::UpdateFeedback(const robot_base::RobotFeedback &sample) {
         if (!neutral_since_.driver_unix_s) neutral_since_ = stamp;
         if (quiet && !quiet_since_.driver_unix_s) quiet_since_ = stamp;
     }
+}
+void Service::CheckSimulationGoal(const robot_base::RobotFeedback &sample, double now) {
+    // Send exactly the ordinary empty instruction. A queued change, stop or lost lease wins.
+    if (!sample.available || !sample.fresh || returning_ ||
+        sample.received_at_unix_s < preset_since_ || feedback_.age_s > config_.status_timeout ||
+        status_.environment != robot_base::RuntimeEnvironment::SIMULATION ||
+        status_.mode != robot_base::ControlMode::RL || !owner_ || now >= lease_until_ || !Online() ||
+        fault_.active || fault_.latched || result_.phase == "accepted" || planner_preset_argument_.empty() ||
+        status_.planner.phase != robot_base::PlannerStatus::Phase::RUNNING ||
+        command_.planner.operation != robot_base::PlannerRequest::Operation::NONE ||
+        !status_.planner.request_accepted || status_.planner.sequence != command_.planner.sequence) return;
+    const auto &name = status_.planner.planner;
+    const auto goal = config_.sim_goals.find({name, planner_preset_argument_});
+    if (goal == config_.sim_goals.end() || !(sample.sim_goals & goal->second)) return;
+    const auto *planner = ActivePlanner(name);
+    if (!planner || !planner->instruction_mode || !PlannerEnabled(name)) return;
+    QueuePlanner(true, name, "");
+    sim_stop_sequence_ = command_.planner.sequence;
+    for (const auto &preset : planner->presets) {
+        if (preset.key == planner_preset_argument_) sim_goal_label_ = preset.display_name;
+    }
+    result_ = {result_.sequence + 1, "planner", "accepted", "simulation goal reached"};
+    command_sent_ = false;
+    request_until_ = now + config_.request_timeout;
+    runtime_logging::Log(runtime_logging::Level::kInfo, "simulation goal " + planner_preset_argument_ +
+        " reached at " + std::to_string(sample.source_time_s) + " s, requesting standby");
 }
 RobotFeedback Service::FeedbackSnapshot() const {
     RobotFeedback result;
@@ -1145,6 +1188,9 @@ Status Service::Snapshot(uint64_t session) const {
     s.planner.reference_remaining_s = status_.planner.reference_remaining_s;
     s.planner.detail = status_.planner.detail;
     s.planner.preset_argument = planner_preset_argument_;
+    if (sim_stop_sequence_ && s.planner.sequence == sim_stop_sequence_ && s.planner.accepted &&
+        s.planner.phase == "RUNNING" && status_.environment == robot_base::RuntimeEnvironment::SIMULATION)
+        s.planner.detail = "仿真目标已达到 · " + sim_goal_label_;
     s.request = result_;
     return s;
 }
@@ -1691,7 +1737,6 @@ Json Service::Handle(uint64_t session, const Json &request) {
             command_.interaction.action = op == "interaction" ? action : "";
             ObserveMotion();
         } else if (op == "planner" || op == "planner_stop") {
-            using Operation = robot_base::PlannerRequest::Operation;
             if (config_.trajectory_enabled || status_.mode != M::RL)
                 return fail("not_ready", "motion planners run inside the RL state");
             const bool start = op == "planner";
@@ -1726,12 +1771,7 @@ Json Service::Handle(uint64_t session, const Json &request) {
                 return ReplyTo(id, true, "ok", "no motion planner is active");
             }
             if (!start || status_.planner.phase != robot_base::PlannerStatus::Phase::RUNNING) ClearVelocity(false);
-            command_.planner.sequence = std::max(command_.planner.sequence, status_.planner.sequence) + 1;
-            if (command_.planner.sequence == 0) ++command_.planner.sequence;
-            command_.planner.operation = start ? Operation::START : Operation::STOP;
-            command_.planner.planner = name;
-            command_.planner.argument = argument;
-            pending_target_ = name;
+            QueuePlanner(start, name, argument);
         } else if (op == "reference_start") {
             const auto *policy = ActivePolicy();
             if (config_.trajectory_enabled || status_.mode != M::RL || !policy || !policy->manual_reference)

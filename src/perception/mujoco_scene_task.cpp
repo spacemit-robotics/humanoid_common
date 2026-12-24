@@ -15,6 +15,8 @@
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 #include "runtime_logger.h"
 #include "snapshot_worker.h"
@@ -40,6 +42,64 @@ std::string Text(const mjModel *model, const char *name) {
     return std::string(model->text_data + model->text_adr[id]);
 }
 
+// The same scene may offer several instructions. These conditions are live, unlike the
+// latched single-task score. Names are resolved once against the scene's stable visual model.
+struct Goal {
+    uint32_t bit = 0;
+    double hold = 0, since = -1;
+    int body = -1, reference = -1;
+    double center[3]{}, half[3]{};
+    bool at_least = false;
+    double threshold = 0;
+    std::vector<int> joints;
+
+    bool Resolve(const mjModel *model, const std::string &definition) {
+        std::istringstream input(definition);
+        std::string type, name;
+        if (!(input >> hold >> type) || !std::isfinite(hold) || hold < 0) return false;
+        if (type == "box") {
+            std::string parent;
+            if (!(input >> name >> parent)) return false;
+            body = mj_name2id(model, mjOBJ_BODY, name.c_str());
+            reference = mj_name2id(model, mjOBJ_BODY, parent.c_str());
+            for (double &x : center) if (!(input >> x) || !std::isfinite(x)) return false;
+            for (double &x : half) if (!(input >> x) || !std::isfinite(x) || x <= 0) return false;
+            return body > 0 && reference >= 0 && !(input >> name);
+        }
+        at_least = type == "max_ge";
+        if (!at_least && type != "max_le") return false;
+        if (!(input >> threshold) || !(threshold >= 0 && threshold <= 1)) return false;
+        while (input >> name) {
+            const int id = mj_name2id(model, mjOBJ_JOINT, name.c_str());
+            if (id < 0 || !model->jnt_limited[id] ||
+                (model->jnt_type[id] != mjJNT_HINGE && model->jnt_type[id] != mjJNT_SLIDE)) return false;
+            joints.push_back(id);
+        }
+        return !joints.empty();
+    }
+
+    bool Met(const mjModel *model, const mjData *data) const {
+        if (body >= 0) {
+            mjtNum delta[3], local[3];
+            mju_sub3(delta, data->xpos + 3 * body, data->xpos + 3 * reference);
+            mju_mulMatTVec3(local, data->xmat + 9 * reference, delta);
+            for (int i = 0; i < 3; ++i) {
+                if (!(std::abs(local[i] - center[i]) <= half[i])) return false;
+            }
+            return true;
+        }
+        double largest = 0;
+        for (const int id : joints) {
+            const auto *range = model->jnt_range + 2 * id;
+            const double travel = std::max(std::abs(range[0]), std::abs(range[1]));
+            const double value = std::abs(data->qpos[model->jnt_qposadr[id]]);
+            if (!(travel > 0) || !std::isfinite(value)) return false;
+            largest = std::max(largest, value / travel);
+        }
+        return at_least ? largest >= threshold : largest <= threshold;
+    }
+};
+
 }  // namespace
 
 class MujocoSceneTask::Impl {
@@ -56,7 +116,19 @@ public:
                     std::string("[scene_task] ") + error.what(), false);
             }
         }
-        if (!active_) return;
+        goals_mask_ = 0;
+        for (auto &goal : goals_) {
+            if (!goal.Met(model, data)) {
+                goal.since = -1;
+                continue;
+            }
+            if (goal.since < 0 || time < last_time_) goal.since = time;
+            if (time - goal.since + 1.0e-9 >= goal.hold) goals_mask_ |= goal.bit;
+        }
+        if (!active_) {
+            last_time_ = time;
+            return;
+        }
         if (time < last_time_) {
             // The simulation was reset: the task starts over.
             succeeded_ = false;
@@ -86,6 +158,7 @@ public:
         }
     }
 
+    uint32_t goals_mask_ = 0;
     bool active_ = false;
     bool succeeded_ = false;
     double fraction_ = 0.0;
@@ -93,7 +166,20 @@ public:
     std::string error_;
 
 private:
+    std::vector<Goal> goals_;
     void Resolve(const mjModel *model) {
+        for (unsigned i = 0; i < 32; ++i) {
+            const auto key = "sim_goal_" + std::to_string(i + 1);
+            const auto definition = Text(model, key.c_str());
+            if (definition.empty()) continue;
+            Goal goal;
+            goal.bit = uint32_t{1} << i;
+            if (!goal.Resolve(model, definition)) {
+                goals_.clear();
+                throw std::runtime_error("invalid scene condition: " + key);
+            }
+            goals_.push_back(std::move(goal));
+        }
         const std::string joint = Text(model, "scene_task_joint");
         const int numeric = mj_name2id(model, mjOBJ_NUMERIC, "scene_task_success");
         if (joint.empty() && numeric < 0) return;  // The scene defines no task.
@@ -170,6 +256,8 @@ MujocoSceneTask::~MujocoSceneTask() = default;
 void MujocoSceneTask::Observe(double time, const void *model, const void *data) {
     impl_->Observe(time, static_cast<const mjModel *>(model), static_cast<const mjData *>(data));
 }
+
+uint32_t MujocoSceneTask::Goals() const { return impl_->goals_mask_; }
 
 bool MujocoSceneTask::Active() const { return impl_->active_; }
 

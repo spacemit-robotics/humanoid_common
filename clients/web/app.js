@@ -343,7 +343,7 @@ function renderInstructions(planner, canControl, busy, actionBusy) {
     ? (!argument ? "等待指令" : current.plan_count ? "执行中" : "等待动作")
     : plannerPhases[phase] || phase;
   $("instruction-detail").textContent = running
-    ? (argument ? plannerSummary(current, preset?.display_name || argument) : "保持待命，点击预设开始动作")
+    ? (argument ? plannerSummary(current, preset?.display_name || argument) : current.detail || "保持待命，点击预设开始动作")
     : selected && current.detail ? current.detail : plannerHints[phase] || "在当前仿真场景中操作";
   $("enter-instruction").hidden = !!engaged;
   $("enter-instruction").disabled = !canControl || busy || actionBusy || plannerEngaged();

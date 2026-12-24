@@ -116,6 +116,7 @@ public:
         prepared_ = true;
     }
     bool Prepared() const { return prepared_; }
+    uint32_t Goals() const { return task_.Goals(); }
     void Observe(const mujoco_sim::SimState &state, const mujoco_sim::ObserveFrame &frame) {
         Prepare(frame.model);
         for (const auto &depth : depths_) depth->Observe(state.time, frame.data, frame.geom_alpha);
@@ -146,10 +147,13 @@ public:
         wake_.notify_one();
     }
     bool Preparing() const { return preparing_; }
+    uint32_t Goals() const { return goals_; }
     void Observe(const mujoco_sim::SimState &state, const mujoco_sim::ObserveFrame &frame) {
         std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+        goals_ = 0;
         if (!lock || active_generation_ != generation_ || !active_) return;
         active_->Observe(state, frame);
+        goals_ = active_->Goals();
         preparing_ = false;
     }
 private:
@@ -190,6 +194,7 @@ private:
     }
     std::string yaml_;
     std::unique_ptr<SceneSensors> active_;
+    uint32_t goals_ = 0;  // Physics thread only.
     bool preparing_, stop_ = false;
     std::uint64_t generation_ = 0, active_generation_ = 0;
     std::string next_;
@@ -327,6 +332,9 @@ public:
                 state.gyro = sim_state.gyro;
                 state.rpy = sim_state.rpy;
                 state.time = sim_state.time;
+#ifdef HAS_SIM_DEPTH
+                state.sim_goals = inputs_->Goals();
+#endif
                 state.environment = robot_base::RuntimeEnvironment::SIMULATION;
                 if (!publish_state(state, {})) {
                     throw std::runtime_error("failed to publish MuJoCo state");

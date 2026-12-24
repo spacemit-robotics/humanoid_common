@@ -130,6 +130,38 @@ void TestWithoutTask() {
     Require(!task.Active() && task.Error().empty() && !task.Succeeded(), "a scene without a task is not an error");
 }
 
+void TestLiveGoals() {
+    Model scene(R"(
+        <text name="sim_goal_1" data="0.1 box ball world 0 0 1 .2 .2 .3"/>
+        <text name="sim_goal_2" data="0 max_ge .5 door_hinge drawer_slide"/>
+        <text name="sim_goal_3" data="0 max_le .1 door_hinge drawer_slide"/>
+        <text name="sim_goal_4" data="0 box ball drawer 0 0 0 .1 .1 .1"/>)");
+    perception::MujocoSceneTask task;
+    const auto observe = [&](double time) {
+        mj_forward(scene.model, scene.data);
+        task.Observe(time, scene.model, scene.data);
+        return task.Goals();
+    };
+    Require(observe(1) == 4 && observe(1.1) == 5, "respect box dwell");
+    scene.Set("door_hinge", -1);
+    Require(observe(1.2) == 3, "negative hinge and simultaneous goals");
+    scene.Set("door_hinge", 0);
+    scene.Set("drawer_slide", .3);
+    Require(observe(1.3) == 3, "a different open joint prevents close");
+    Require(observe(0) == 2, "time reset clears dwell");
+    auto *pos = scene.data->qpos + scene.model->jnt_qposadr[mj_name2id(scene.model, mjOBJ_JOINT, "ball_free")];
+    pos[0] = 1.3;
+    pos[1] = 1;
+    pos[2] = .5;
+    Require(observe(.2) == 10, "the box follows its reference body");
+    scene.Set("drawer_slide", 0);
+    Require(observe(.3) == 4, "moving the reference revokes the box goal");
+    Model invalid(R"(<text name="sim_goal_1" data="0 max_ge .5 missing"/>)");
+    perception::MujocoSceneTask bad;
+    bad.Observe(0, invalid.model, invalid.data);
+    Require(!bad.Goals() && !bad.Error().empty(), "missing goal joint");
+}
+
 void TestRejected() {
     const char *cases[] = {
         // No success numbers.
@@ -169,6 +201,7 @@ int main() {
     TestOpening();
     TestClosing();
     TestWithoutTask();
+    TestLiveGoals();
     TestRejected();
     std::cout << "scene task tests passed" << std::endl;
     return 0;

@@ -381,6 +381,7 @@ void RobotData::Reset() {
     std::fill(aux_joint_pos.begin(), aux_joint_pos.end(), 0.0);
     std::fill(aux_joint_vel.begin(), aux_joint_vel.end(), 0.0);
 
+    sim_goals = 0;
     // 重置时间戳
     time = 0.0;
 }

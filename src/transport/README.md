@@ -119,6 +119,8 @@ SHM 的控制通道为 `state`、`control`、`hmi`、`status`。
 关节和 IMU 反馈从 driver 发往 HMI，SHM 通道名为 `/hmrs_<prefix>_feedback`。
 使用 UDP 时，在两端配置 `transport.udp.feedback_port`，driver 向
 `hmi_ip:feedback_port` 发布反馈。该端口须与其他 UDP 通道的端口不同。
+反馈包在关节数组前增加了 4 字节 `sim_goals`，第 N−1 位表示当前仿真场景的第 N 个目标已达到，实机为零。
+使用反馈通道时应同步更新 driver 和 HMI，旧版反馈包长度不兼容。控制与状态包的布局不变。
 
 ### DDS 配置
 

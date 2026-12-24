@@ -9,6 +9,7 @@
 #ifndef MUJOCO_SCENE_TASK_H
 #define MUJOCO_SCENE_TASK_H
 
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -29,7 +30,9 @@ namespace perception {
  * 开度 = (关节位置 − closed) / (open − closed)，限制在 [0, 1]。开度连续 hold_time 秒
  * 不低于（at_least）或不高于（at_most）fraction 即判定完成，之后保持完成，直到仿真重置。
  *
- * Observe() 在物理线程每步调用，只读取关节位置；日志由后台线程写出。场景没有任务定义时
+ * 连续仿真另支持 custom/text sim_goal_1..32。值依次为保持秒数和条件：
+ * box 物体 参考体 中心xyz 半尺寸xyz；或 max_ge/max_le 阈值 关节名...（从零位算最大行程比例）。
+ * Observe() 在物理线程每步读取位姿和关节；日志由后台线程写出。场景没有任务定义时
  * 观察器不工作；定义不完整或关节不存在时记录一条错误，仿真继续运行。
  */
 class MujocoSceneTask {
@@ -43,6 +46,7 @@ public:
     /** @param model, data 当前物理步的 mjModel / mjData，只在调用期间读取 */
     void Observe(double time, const void *model, const void *data);
 
+    uint32_t Goals() const;   ///< 当前满足的 sim_goal_1..32，离开区域或关节回退时清除对应位
     bool Active() const;       ///< 场景带有可用的任务定义
     bool Succeeded() const;    ///< 本轮仿真中任务已判定完成
     double Fraction() const;   ///< 最近一步的开度

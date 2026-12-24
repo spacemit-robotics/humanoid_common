@@ -196,6 +196,7 @@ struct RobotFeedbackPacket {
     double orientation[4] = {1, 0, 0, 0};
     double angular_velocity[3] = {};
     double acceleration[3] = {};
+    uint32_t sim_goals = 0;  ///< Live scene predicates, zero outside simulation.
     RobotFeedbackJoint joints[kMaxDof]{};
 };
 
@@ -296,6 +297,7 @@ inline void EncodeFeedback(const robot_base::RobotFeedback &value, RobotFeedback
     packet->fresh = value.fresh ? 1 : 0;
     packet->sequence = value.sequence;
     packet->num_dof = value.num_dof;
+    packet->sim_goals = value.sim_goals;
     packet->source_time_s = value.source_time_s;
     packet->received_at_unix_s = value.received_at_unix_s;
     packet->age_s = value.age_s;
@@ -323,6 +325,7 @@ inline robot_base::RobotFeedback DecodeFeedback(const RobotFeedbackPacket &packe
     value.fresh = packet.fresh != 0;
     value.sequence = packet.sequence;
     value.num_dof = packet.num_dof;
+    value.sim_goals = packet.sim_goals;
     value.source_time_s = packet.source_time_s;
     value.received_at_unix_s = packet.received_at_unix_s;
     value.age_s = packet.age_s;

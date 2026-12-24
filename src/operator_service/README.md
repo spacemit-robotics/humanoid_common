@@ -348,6 +348,10 @@ HMI 只向网页公布 `catalog.instruction_asr`。每次按住时，HMI 向控�
 语音服务不持有控制权，网页将整句与预设的 `display_name`、`aliases` 进行唯一匹配，复用同一 `planner` 请求。
 识别期间失权、离开仿真、切换指令或取消都会废弃结果。通道只用于可信专网或点对点 VPN。
 
+指令模式的预设可选配 `sim_goal`（1–32），对应仿真场景 MJCF 的 `<custom>` 中名为 `sim_goal_N` 的文本。
+driver 在当前场景持续检查条件。HMI 确认该预设已被 control 接受后，收到对应条件成立的新反馈时，
+发送同一规划器的空指令，回到待命。已换令、失权或故障时不触发。未配置条件、无反馈或实机运行时保留手动停止。
+
 状态包含 `online/state/zero_ready/policy/velocity/fault/owner/owns_control/interaction/request`，
 以及 `environment`（`sim`、`real` 或 `unknown`）和 `planner`。
 `planner` 的字段为 `name`、`phase`（`IDLE/LOADING/WARMING/READY/GENERATING/RUNNING/STOPPING/FAILED`）、

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * @file action_models.h
- * @brief 大脑进程可用的动作模型：VLA 推理库和动作段回放
+ * @brief VLA 数据源可用的动作模型：VLA 推理库和动作段回放
  */
 
 #ifndef ACTION_MODELS_H

@@ -2,8 +2,8 @@
  * Copyright (C) 2026 SpacemiT (Hangzhou) Technology Co. Ltd.
  * SPDX-License-Identifier: Apache-2.0
  *
- * @file vla_runtime.cpp
- * @brief 大脑进程：订阅相机流和机器人状态，运行动作模型，向 control 的规划器发布动作段
+ * @file brain_runtime.cpp
+ * @brief 大脑进程：加载配置的算法并运行大脑会话
  */
 
 #include <chrono>
@@ -17,10 +17,9 @@
 #include <string>
 #include <utility>
 
-#include "action_models.h"
+#include "session.h"
 #include "robot_base.h"
 #include "runtime_logger.h"
-#include "vla_bridge.h"
 
 namespace {
 
@@ -31,7 +30,7 @@ void OnSignal(int) { g_running = 0; }
 void PrintUsage(const char *program, std::ostream &output) {
     output << "Usage: " << program << " <config.yaml> [--replay FILE.npz [--replay-latency MS]]\n";
     output << "Options:\n";
-    output << "  <config.yaml>         Robot configuration file with a vla_runtime node\n";
+    output << "  <config.yaml>         Robot configuration file with a registered brain source\n";
     output << "  --replay FILE.npz     Publish recorded action chunks instead of running the model\n";
     output << "  --replay-latency MS   Time each replayed chunk takes, default 0\n";
     output << "  -h, --help            Show this help\n";
@@ -70,26 +69,14 @@ int main(int argc, char *argv[]) {
         const auto yaml_file = robot_base::YamlFile::Load(yaml_path);
         logging_session = std::make_unique<runtime_logging::Session>(yaml_file, yaml_path, "vla");
         robot_base::ThreadLoop::FromYaml(yaml_file, "vla_main").Apply();
-        vla_runtime::BridgeConfig config = vla_runtime::BridgeConfig::FromYaml(yaml_file);
-
-        const auto load_started = std::chrono::steady_clock::now();
-        std::unique_ptr<vla_runtime::ActionModel> model = replay.empty()
-            ? vla_runtime::LoadInferenceModel(yaml_file)
-            : vla_runtime::LoadReplayModel(replay, replay_latency_ms);
-        // Initialize lazy kernels before opening any action channel. Never consume a replay chunk.
-        const auto loaded = std::chrono::steady_clock::now();
-        const bool warmed = replay.empty() && vla_runtime::WarmupInferenceModel(yaml_file, config, *model);
+        const auto start = std::chrono::steady_clock::now();
+        auto setup = brain_runtime::LoadSource(yaml_file, {replay, replay_latency_ms});
         std::ostringstream ready;
-        ready << "vla runtime started: " << (replay.empty() ? "model loaded in " : "replay loaded in ")
-            << std::fixed << std::setprecision(1)
-            << std::chrono::duration<double>(loaded - load_started).count() << " s";
-        if (warmed) {
-            ready << "; warmup " << std::chrono::duration<double>(std::chrono::steady_clock::now() - loaded).count()
-                << " s";
-        }
-        ready << "; camera " << config.camera_endpoint << ", robot state " << config.state_endpoint
-            << ", action chunks on " << config.action_endpoint;
-        vla_runtime::Bridge bridge(std::move(config), std::move(model));
+        ready << "vla runtime started, brain ready in " << std::fixed << std::setprecision(1)
+            << std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count()
+            << " s, state " << setup.config.state_endpoint << ", " << setup.config.reference_type
+            << " on " << setup.config.action_endpoint;
+        brain_runtime::Session bridge(std::move(setup));
 
         std::signal(SIGINT, OnSignal);
         std::signal(SIGTERM, OnSignal);

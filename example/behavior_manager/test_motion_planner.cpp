@@ -190,33 +190,33 @@ void TestValidateOutput() {
 
     const auto latent = fake_planners::ConstantLatent(4, 10, 0.5F, 1.0, 2);
     Require(ValidateOutput(latent, kDof).empty(), "a well-formed latent must pass");
-    Require(latent.latent.RowCount() == 10 && std::abs(latent.latent.Duration() - 0.18) < 1.0e-9,
+    Require(latent.reference.Schedule().samples == 10 && std::abs(latent.reference.Schedule().duration - 0.18) < 1.0e-9,
         "a latent of 10 rows at 50 fps spans 0.18 s");
     Require(ValidateOutput(fake_planners::ConstantLatent(4, 1, 0.5F, 1.0, 0), kDof).empty(),
         "a single row without auxiliary targets is a valid latent");
     output = latent;
-    output.latent.space.clear();
+    output.reference.Get<motion_reference::Latent>().space.clear();
     Require(!ValidateOutput(output, kDof).empty(), "a latent must name its space");
     output = latent;
-    output.latent.values.pop_back();
+    output.reference.Get<motion_reference::Latent>().values.pop_back();
     Require(!ValidateOutput(output, kDof).empty(), "latent values must form whole rows");
     output = latent;
-    output.latent.dim = 0;
+    output.reference.Get<motion_reference::Latent>().dim = 0;
     Require(!ValidateOutput(output, kDof).empty(), "a latent needs a positive dimension");
     output = latent;
-    output.latent.fps = -50.0;
+    output.reference.Get<motion_reference::Latent>().fps = -50.0;
     Require(!ValidateOutput(output, kDof).empty(), "a latent needs a positive row rate");
     output = latent;
-    output.latent.aux_target_pos.pop_back();
+    output.reference.Get<motion_reference::Latent>().aux_target_pos.pop_back();
     Require(!ValidateOutput(output, kDof).empty(), "auxiliary targets must cover every latent row");
     output = latent;
-    output.latent.aux_dim = 0;
+    output.reference.Get<motion_reference::Latent>().aux_dim = 0;
     Require(!ValidateOutput(output, kDof).empty(), "auxiliary targets need a declared width");
     output = latent;
-    output.latent.aux_target_pos[3] = std::numeric_limits<float>::infinity();
+    output.reference.Get<motion_reference::Latent>().aux_target_pos[3] = std::numeric_limits<float>::infinity();
     Require(!ValidateOutput(output, kDof).empty(), "a non-finite auxiliary target must fail");
     output = latent;
-    output.latent.values[5] = std::numeric_limits<float>::quiet_NaN();
+    output.reference.Get<motion_reference::Latent>().values[5] = std::numeric_limits<float>::quiet_NaN();
     Require(!ValidateOutput(output, kDof).empty(), "a non-finite latent value must fail");
     output = latent;
     output.trajectory = valid.trajectory;
@@ -916,15 +916,14 @@ public:
         return {};
     }
 
-    std::string FollowLatent(const behavior_manager::motion_planner::LatentTrajectory &latent,
-        bool replace, double time_s) override {
-        if (!accept_latent) {
-            return behavior_manager::motion_planner::ReferenceSink::FollowLatent(latent, replace, time_s);
-        }
-        calls.push_back(std::string("latent") + (replace ? ":replace" : ""));
-        value = latent.values[0];
-        auxiliary = latent.aux_target_pos.empty() ? 0.0F : latent.aux_target_pos[0];
-        return {};
+    RecordingSink() {
+        Bind<motion_reference::Latent>([this](const auto &latent, double, bool replace, double) -> std::string {
+            if (!accept_latent) return "does not accept latent";
+            calls.push_back(std::string("latent") + (replace ? ":replace" : ""));
+            value = latent.values[0];
+            auxiliary = latent.aux_target_pos.empty() ? 0.0F : latent.aux_target_pos[0];
+            return {};
+        });
     }
 
     void FollowStandby(double) override { calls.push_back("standby"); }
@@ -1201,7 +1200,7 @@ void TestBinding() {
         // Latent references are published on the RL time axis, which an offline result lacks.
         tracker.Start("writer", "latent");
         Require(tracker.UntilPhase(Phase::FAILED) && tracker.sink.calls.empty() &&
-            Contains(tracker.binding.Status().detail, "offline planners cannot publish a latent"),
+            Contains(tracker.binding.Status().detail, "offline planners cannot publish a typed reference"),
             "an offline planner must not publish a latent");
     }
     script.Reset();

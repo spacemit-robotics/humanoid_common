@@ -167,6 +167,10 @@ HostConfig LoadHostConfig(const std::string &yaml_path,
         PlannerConfig config;
         config.name = entry.name;
         config.type = entry.type;
+        if (auto id = yaml.Read<std::string>(entry.base + ".reference_type"))
+            config.reference_type = &motion_reference::Lookup(*id);
+        else if (type->default_reference)
+            config.reference_type = &type->default_reference();
         config.instruction_mode = yaml.Read<bool>(entry.base + ".command.instruction_mode").value_or(false);
         config.requires_auxiliary = yaml.Read<bool>(entry.base + ".requires_auxiliary").value_or(false);
         config.category = type->category;
@@ -504,14 +508,18 @@ private:
             planner->Update(input);
             auto output = planner->Output();
             // A stream can withdraw a reference while remaining available for instructions.
-            if (!output && output_ && !output_->latent.Empty()) {
+            if (!output && output_ && !output_->reference.Empty()) {
                 output_.reset();
                 seen_output_.reset();
                 status_.reference_remaining_s = 0.0F;
             }
             if (output && output != seen_output_ && job_kind_ == JobKind::NONE) {
+                if (Active().reference_type && output->reference.Type() != Active().reference_type) {
+                    Fail("planner output differs from configured reference_type");
+                    return;
+                }
                 seen_output_ = output;
-                if (output->action.empty() && output->latent.Empty()) {
+                if (output->action.empty() && output->reference.Empty()) {
                     job_.kind = JobKind::PREPARE;
                     job_.publication = std::move(output);
                     Post();
@@ -555,10 +563,10 @@ private:
         }
         if (output_ && output_->action.empty()) {
             const auto &trajectory = output_->trajectory;
-            const auto &latent = output_->latent;
-            status_.reference_remaining_s = NonNegative(latent.Empty()
-                ? trajectory.start_time_s + trajectory.Duration() - time_s_
-                : latent.start_time_s + latent.Duration() - time_s_);
+            const auto &ref = output_->reference;
+            const double end = ref.Empty() ? trajectory.start_time_s + trajectory.Duration()
+                : ref.start_time_s + ref.Schedule().duration;
+            status_.reference_remaining_s = std::isfinite(end) ? NonNegative(end - time_s_) : 0.0F;
             status_.progress = 0.0F;
         } else {
             status_.reference_remaining_s = 0.0F;
@@ -822,8 +830,8 @@ private:
                     break;
                 case JobKind::GENERATE:
                     result.output = Generate(background);
-                    if (result.output && !result.output->latent.Empty()) {
-                        throw std::runtime_error("offline planners cannot publish a latent reference");
+                    if (result.output && !result.output->reference.Empty()) {
+                        throw std::runtime_error("offline planners cannot publish a typed reference");
                     }
                     if (result.output && result.output->action.empty() && config_.prepare_trajectory) {
                         result.install = config_.prepare_trajectory(result.output->trajectory);

@@ -13,6 +13,8 @@
 #include <string>
 #include <vector>
 
+#include "channel.h"
+
 namespace brain_link {
 
 /**
@@ -21,7 +23,7 @@ namespace brain_link {
  * 绑定 endpoint 后即可发送，不等待订阅端。发送从不阻塞：没有订阅端或发送队列已满时
  * 消息被丢弃。一个对象同一时刻只能由一个线程使用。
  */
-class Publisher {
+class Publisher final : public Sender {
 public:
     /**
      * @param endpoint ZMQ 地址，如 tcp://*:5571
@@ -29,13 +31,13 @@ public:
      * @throws std::runtime_error 创建或绑定失败
      */
     explicit Publisher(const std::string &endpoint, int queue_length = 2);
-    ~Publisher();
+    ~Publisher() override;
 
     Publisher(const Publisher &) = delete;
     Publisher &operator=(const Publisher &) = delete;
 
     /** @brief 发送一条消息；被丢弃时返回 false。 */
-    bool Send(const void *data, std::size_t size);
+    bool Send(const void *data, std::size_t size) override;
 
     /** @brief 当前至少有一个订阅端。 */
     bool Subscribed();
@@ -52,7 +54,7 @@ private:
  * 连接在后台建立和重连，发布端尚未启动时 Receive 只是超时。一个对象同一时刻只能由
  * 一个线程使用。
  */
-class Subscriber {
+class Subscriber final : public Receiver {
 public:
     /**
      * @param endpoint ZMQ 地址，如 tcp://127.0.0.1:5571
@@ -61,13 +63,13 @@ public:
      * @throws std::runtime_error 创建或连接失败
      */
     Subscriber(const std::string &endpoint, std::size_t max_message_bytes, bool latest_only);
-    ~Subscriber();
+    ~Subscriber() override;
 
     Subscriber(const Subscriber &) = delete;
     Subscriber &operator=(const Subscriber &) = delete;
 
     /** @brief 等待下一条消息，最多 timeout_ms 毫秒；超时返回 false。 */
-    bool Receive(std::vector<unsigned char> &message, int timeout_ms);
+    bool Receive(std::vector<unsigned char> &message, int timeout_ms) override;
 
 private:
     void *context_ = nullptr;

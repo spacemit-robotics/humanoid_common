@@ -17,6 +17,18 @@
 namespace brain_link {
 namespace {
 
+const bool registered = [] {
+    RegisterTransport("zmq", {
+        [](const std::string &address) -> std::unique_ptr<Sender> {
+            return std::make_unique<Publisher>(address);
+        },
+        [](const std::string &address, std::size_t limit) -> std::unique_ptr<Receiver> {
+            return std::make_unique<Subscriber>(address, limit, false);
+        },
+    });
+    return true;
+}();
+
 void Close(void *socket, void *context) {
     if (socket) zmq_close(socket);
     if (context) zmq_ctx_term(context);

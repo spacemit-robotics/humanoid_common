@@ -2,7 +2,7 @@
  * Copyright (C) 2026 SpacemiT (Hangzhou) Technology Co. Ltd.
  * SPDX-License-Identifier: Apache-2.0
  *
- * @file test_latent_stream.cpp
+ * @file test_brain_planner.cpp
  * @brief Planner type latent_stream against a scripted brain process
  */
 
@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "brain_link.h"
+#include "motion_reference/latent.h"
 #include "motion_planner/motion_planner.h"
 #include "robot_base.h"
 #include "zmq_channel.h"
@@ -172,12 +173,14 @@ struct Brain {
         chunk.instruction_sequence = state.instruction_sequence;
         chunk.observation_time = state.time;
         chunk.inference_ms = 123.5;
-        chunk.fps = 50.0;
-        chunk.latent_space = "space_a";
-        chunk.latent_dim = 4;
-        chunk.aux_dim = kAux;
-        chunk.latent.assign(16 * 4, value);
-        chunk.aux_target_pos.assign(16 * kAux, -value);
+        motion_reference::Latent payload;
+        payload.fps = 50.0;
+        payload.space = "space_a";
+        payload.dim = 4;
+        payload.aux_dim = kAux;
+        payload.values.assign(16 * 4, value);
+        payload.aux_target_pos.assign(16 * kAux, -value);
+        chunk.reference = motion_reference::Reference::Make(std::move(payload));
         return chunk;
     }
 
@@ -278,13 +281,13 @@ void TestExchange() {
     // A chunk starts at its observation, expressed on the RL time axis.
     const auto chunk = brain.Chunk(Fresh(tracker, brain), 0.25F);
     Require(Deliver(tracker, brain, chunk), "the planner never published the chunk");
-    const auto &latent = tracker.output->latent;
+    const auto &latent = tracker.output->reference.Get<motion_reference::Latent>();
     Require(tracker.output->action.empty() && tracker.output->trajectory.joint_pos.empty(),
         "the publication is a latent only");
     Require(latent.space == "space_a" && latent.dim == 4 && latent.RowCount() == 16 && latent.aux_dim == kAux &&
         Near(latent.fps, 50.0) && latent.values[0] == 0.25F && latent.aux_target_pos[0] == -0.25F,
         "the latent must carry the chunk's content");
-    Require(Near(latent.start_time_s, chunk.observation_time - kClockOffset),
+    Require(Near(tracker.output->reference.start_time_s, chunk.observation_time - kClockOffset),
         "row 0 must sit at the observation time on the RL time axis");
     Require(planner->Stats().plan_count == 1 && Near(planner->Stats().last_plan_ms, 123.5),
         "statistics report accepted chunks and the brain's inference time");
@@ -309,7 +312,7 @@ void TestExchange() {
 
     // A newer chunk replaces the output; one that arrives after its rows expired does not.
     const auto newer = Fresh(tracker, brain);
-    Require(Deliver(tracker, brain, brain.Chunk(newer, 0.75F)) && tracker.output->latent.values[0] == 0.75F &&
+    Require(Deliver(tracker, brain, brain.Chunk(newer, 0.75F)) && tracker.output->reference.Get<motion_reference::Latent>().values[0] == 0.75F &&
         planner->Stats().plan_count == 2, "a newer chunk must replace the output");
     const auto replaced = tracker.output;
     auto late = brain.Chunk(newer, 0.9F);
@@ -328,7 +331,7 @@ void TestExchange() {
     stale.instruction_sequence = first.instruction_sequence;
     Require(!Deliver(tracker, brain, stale), "a chunk for the previous instruction must be ignored");
     Require(Deliver(tracker, brain, brain.Chunk(Fresh(tracker, brain), 0.4F)) &&
-        tracker.output->latent.values[0] == 0.4F, "a chunk for the new instruction must be accepted");
+        tracker.output->reference.Get<motion_reference::Latent>().values[0] == 0.4F, "a chunk for the new instruction must be accepted");
 
     // Releasing tells the brain to stop; stopping leaves an inactive state behind.
     tracker.stopping = true;
@@ -418,7 +421,7 @@ void TestTimeouts() {
     planner->Stop();
     tracker.Start();
     Connect(tracker, brain);
-    const double end_s = tracker.output->latent.start_time_s + tracker.output->latent.Duration();
+    const double end_s = tracker.output->reference.start_time_s + tracker.output->reference.Schedule().duration;
     const std::string stopped = tracker.Failure();
     Require(stopped.find("action chunks stopped arriving") != std::string::npos &&
         tracker.time_s > end_s + 0.2 && tracker.time_s < end_s + 0.3,
@@ -496,9 +499,9 @@ int main() {
         TestFreeText();
         TestConfiguration();
     } catch (const std::exception &error) {
-        std::cerr << "test_latent_stream: FAIL - " << error.what() << "\n";
+        std::cerr << "test_brain_planner: FAIL - " << error.what() << "\n";
         return 1;
     }
-    std::cout << "test_latent_stream: PASS\n";
+    std::cout << "test_brain_planner: PASS\n";
     return 0;
 }

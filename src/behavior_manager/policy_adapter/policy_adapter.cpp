@@ -15,6 +15,7 @@
 #include "history_actor_policy_adapter.h"
 #include "bfm_zero_policy_adapter.h"
 #include "reference_encoder.h"
+#include "motion_reference/latent.h"
 #include "motion_planner/planner_binding.h"
 #include "runtime_logger.h"
 
@@ -1940,6 +1941,11 @@ private:
                 auto frames = ConvertTrajectory(trajectory, mapping);
                 return [target, frames = std::move(frames)]() mutable { target->swap(frames); };
             };
+        if (encoder_ && !config_.encoder.latent_space.empty()) {
+            Bind<motion_reference::Latent>([this](const auto &latent, double start, bool replace, double now) {
+                return FollowLatent(latent, start, replace, now);
+            });
+        }
         motion_planner::ReferenceSink &sink = *this;
         planner_ = std::make_unique<motion_planner::PlannerBinding>(config_.planners, sink);
     }
@@ -1991,9 +1997,8 @@ private:
         return {};
     }
 
-    std::string FollowLatent(const motion_planner::LatentTrajectory &latent,
-        bool replace,
-        double elapsed_s) override {
+    std::string FollowLatent(const motion_reference::Latent &latent,
+        double start_time_s, bool replace, double elapsed_s) {
         const auto &settings = config_.encoder;
         if (!encoder_ || settings.latent_space.empty()) {
             return "the policy does not declare a latent space";
@@ -2017,7 +2022,7 @@ private:
         latent_rows_ = static_cast<int>(rows);
         latent_aux_dim_ = latent.aux_dim;
         latent_fps_ = latent.fps;
-        latent_start_s_ = latent.start_time_s;
+        latent_start_s_ = start_time_s;
         if (!replace || !latent_active_) {
             TakePlannerReference();
             // A latent has no kinematic counterpart to blend with: it takes over at once.
@@ -2683,6 +2688,14 @@ Config LoadConfig(const std::string &yaml_path,
     }
     if (type) {
         config.type = *type;
+        const auto *entry = FindAdapter(config.type);
+        if (entry && entry->load) {
+            config.motion_fps = yaml.Read<double>(adapter_base + ".motion_fps").value_or(50.0);
+            config.auxiliary_joints = robot_base::AuxiliaryJoints::FromYaml(yaml);
+            config.planners = motion_planner::LoadHostConfig(yaml_path, policy_name, robot_dir, config.motion_fps);
+            entry->load(yaml, adapter_base, robot_dir, config);
+            return config;
+        }
         const bool tracking_adapter = config.type == "sonic" || config.type == "supermimic" ||
             config.type == "bfm_zero" || config.type == "instinctmj";
         if (!tracking_adapter &&
@@ -3056,55 +3069,58 @@ Config LoadConfig(const std::string &yaml_path,
     return config;
 }
 
-static std::unique_ptr<PolicyAdapter> CreateBehavior(const Config &config,
-    const rl_policy::PolicyExecutorConfig &policy_config) {
-    if (config.type.empty()) return nullptr;
-    if (config.type == "instinctmj") {
+namespace {
+
+const bool registered = [] {
+    RegisterAdapter("instinctmj", {[](const Config &cfg, const rl_policy::PolicyExecutorConfig &policy)
+            -> std::unique_ptr<PolicyAdapter> {
 #ifdef HAS_PERCEPTIVE_POLICY
-        return CreateInstinctMJPolicyAdapter(config, policy_config);
+        return CreateInstinctMJPolicyAdapter(cfg, policy);
 #else
+        (void)cfg;
+        (void)policy;
         throw std::runtime_error("InstinctMJ requires perception support");
 #endif
+    }, {}});
+    RegisterAdapter("supermimic", {[](const auto &cfg, const auto &policy) {
+        return std::make_unique<SupermimicPolicyAdapter>(cfg, policy);
+    }, {}});
+    RegisterAdapter("bfm_zero", {CreateBfmZeroAdapter, {}});
+    RegisterAdapter("stance_motion", {CreateStanceMotionPolicyAdapter, {}});
+    RegisterAdapter("history_actor", {CreateHistoryActorPolicyAdapter, {}});
+    const auto tracking = [](AdapterType::Factory factory) {
+        return [factory](const Config &config, const rl_policy::PolicyExecutorConfig &policy) {
+            if (config.manual_start)
+                throw std::runtime_error("[policy_adapter] manual start 当前仅支持 MJLab 参考播放");
+            if (config.reference_action.Enabled())
+                throw std::runtime_error("[policy_adapter] reference_action 仅适用于 MJLab adapter");
+            return factory(config, policy);
+        };
+    };
+    RegisterAdapter("joint_trajectory", {tracking(CreateJointTrajectoryPolicyAdapter), {}});
+    for (const auto *name : {"mjlab", "mjlab_tracking"}) {
+        RegisterAdapter(name, {[](const auto &cfg, const auto &policy) {
+            return std::make_unique<MjlabPolicyAdapter>(cfg, policy);
+        }, {}});
     }
-    if (config.type == "supermimic") {
-        return std::make_unique<SupermimicPolicyAdapter>(config, policy_config);
-    }
-    if (config.type == "bfm_zero") return CreateBfmZeroAdapter(config, policy_config);
-    if (config.type == "stance_motion") {
-        return CreateStanceMotionPolicyAdapter(config, policy_config);
-    }
-    if (config.type == "history_actor") {
-        return CreateHistoryActorPolicyAdapter(config, policy_config);
-    }
-    if (config.manual_start && config.type != "mjlab" &&
-        config.type != "mjlab_tracking") {
-        throw std::runtime_error(
-            "[policy_adapter] manual start 当前仅支持 MJLab 参考播放");
-    }
-    if (config.type == "joint_trajectory") {
-        if (config.reference_action.Enabled()) {
-            throw std::runtime_error(
-                "[policy_adapter] joint_trajectory 不支持 reference_action");
-        }
-        return CreateJointTrajectoryPolicyAdapter(config, policy_config);
-    }
-    if (config.type == "mjlab" || config.type == "mjlab_tracking") {
-        return std::make_unique<MjlabPolicyAdapter>(config, policy_config);
-    }
-    if (config.reference_action.Enabled()) {
-        throw std::runtime_error(
-            "[policy_adapter] reference_action 仅适用于 MJLab adapter");
-    }
-    if (config.type == "protomotions") {
-        return std::make_unique<ProtomotionsPolicyAdapter>(
-            config, policy_config);
-    }
-    if (config.type == "sonic") {
-        return std::make_unique<SonicPolicyAdapter>(config, policy_config);
-    }
-    throw std::runtime_error(
-        "[policy_adapter] 不支持的 type: " + config.type);
+    RegisterAdapter("protomotions", {tracking([](const auto &cfg, const auto &policy) {
+        return std::make_unique<ProtomotionsPolicyAdapter>(cfg, policy);
+    }), {}});
+    RegisterAdapter("sonic", {tracking([](const auto &cfg, const auto &policy) {
+        return std::make_unique<SonicPolicyAdapter>(cfg, policy);
+    }), {}});
+    return true;
+}();
+
+std::unique_ptr<PolicyAdapter> CreateBehavior(const Config &config,
+        const rl_policy::PolicyExecutorConfig &policy_config) {
+    if (config.type.empty()) return nullptr;
+    const auto *entry = FindAdapter(config.type);
+    if (!entry) throw std::runtime_error("[policy_adapter] 不支持的 type: " + config.type);
+    return entry->create(config, policy_config);
 }
+
+}  // namespace
 
 std::unique_ptr<PolicyAdapter> Create(const Config &config, const rl_policy::PolicyExecutorConfig &policy_config) {
     auto behavior = CreateBehavior(config, policy_config);

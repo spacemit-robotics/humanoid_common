@@ -18,12 +18,12 @@
 #include <string>
 #include <vector>
 
+#include "motion_reference/reference.h"
+
 namespace brain_link {
 
 constexpr int kMaxJoints = 64;           ///< 状态消息的身体关节数上限
 constexpr int kMaxAuxiliaryJoints = 32;  ///< 附属关节数上限
-constexpr int kMaxLatentDim = 1024;      ///< 隐变量维度上限
-constexpr int kMaxRows = 1024;           ///< 一段动作的行数上限
 constexpr std::size_t kMaxInstructionBytes = 255;  ///< 任务指令的字节上限
 
 /** @brief control 发给大脑进程的机器人状态，每个跟踪步一条 */
@@ -50,16 +50,7 @@ struct ActionChunk {
     uint64_t instruction_sequence = 0;  ///< 推理所用状态样本的指令序号
     double observation_time = 0.0;      ///< 观测采集时刻 (s)；第 0 行对应该时刻
     double inference_ms = 0.0;          ///< 本次推理耗时 (ms)
-    double fps = 50.0;                  ///< 行频 (Hz)
-    std::string latent_space;           ///< 隐变量空间标识
-    int latent_dim = 0;
-    int aux_dim = 0;                    ///< 每行附属关节目标数；0 表示不带附属关节目标
-    std::vector<float> latent;          ///< 行数 × latent_dim
-    std::vector<float> aux_target_pos;  ///< 行数 × aux_dim (rad)
-
-    int Rows() const {
-        return latent_dim > 0 ? static_cast<int>(latent.size() / static_cast<std::size_t>(latent_dim)) : 0;
-    }
+    motion_reference::Reference reference;
 };
 
 /** @brief 状态消息的字节上限，供订阅端设置接收限制。 */

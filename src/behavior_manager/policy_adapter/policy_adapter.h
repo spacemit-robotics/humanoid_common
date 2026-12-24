@@ -9,7 +9,9 @@
 #ifndef POLICY_ADAPTER_H
 #define POLICY_ADAPTER_H
 
+#include <any>
 #include <array>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <set>
@@ -93,6 +95,7 @@ struct ReferenceMotionCatalogConfig {
 
 /** @brief 单个策略的适配器配置，由机型 YAML 提供参数。 */
 struct Config {
+    std::any extension;  ///< 私有配置，由同一注册项读取和消费。
     std::string type;
     std::string reference_file;
     double motion_fps = 50.0;
@@ -343,6 +346,18 @@ public:
     /** @brief 适配器类型，用于日志 */
     virtual const char *Type() const = 0;
 };
+
+struct AdapterType {
+    using Factory = std::function<std::unique_ptr<PolicyAdapter>(
+        const Config &, const rl_policy::PolicyExecutorConfig &)>;
+    using Loader = std::function<void(const robot_base::YamlFile &, const std::string &base,
+        const std::string &robot_dir, Config &config)>;
+    Factory create;
+    Loader load;  // Extensions parse private settings here. Existing policies keep their shared YAML parser.
+};
+
+void RegisterAdapter(const std::string &name, AdapterType type);
+const AdapterType *FindAdapter(const std::string &name);
 
 /**
  * @brief 根据 YAML type 创建适配器

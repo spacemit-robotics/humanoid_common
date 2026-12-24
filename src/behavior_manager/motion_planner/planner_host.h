@@ -37,6 +37,7 @@ struct PlannerConfig {
     MotionCommand minimum_command;
     MotionCommand maximum_command;
     PlannerContext context;
+    const motion_reference::Schema *reference_type = nullptr;
 };
 
 using InstallReference = std::function<void()>;

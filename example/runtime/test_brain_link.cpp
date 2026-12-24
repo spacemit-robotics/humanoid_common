@@ -20,6 +20,8 @@
 #include <vector>
 
 #include "brain_link.h"
+#include "message_framing.h"
+#include "motion_reference/latent.h"
 #include "rgb/camera_stream.h"
 #include "zmq_channel.h"
 
@@ -161,16 +163,18 @@ brain_link::ActionChunk MakeChunk(int rows, int latent_dim, int aux_dim) {
     chunk.instruction_sequence = 2;
     chunk.observation_time = 3.4;
     chunk.inference_ms = 401.5;
-    chunk.fps = 50.0;
-    chunk.latent_space = "space_a";
-    chunk.latent_dim = latent_dim;
-    chunk.aux_dim = aux_dim;
-    chunk.latent.resize(static_cast<std::size_t>(rows) * latent_dim);
-    chunk.aux_target_pos.resize(static_cast<std::size_t>(rows) * aux_dim);
-    for (std::size_t i = 0; i < chunk.latent.size(); ++i) chunk.latent[i] = 0.01F * static_cast<float>(i);
-    for (std::size_t i = 0; i < chunk.aux_target_pos.size(); ++i) {
-        chunk.aux_target_pos[i] = -0.02F * static_cast<float>(i);
+    motion_reference::Latent data;
+    data.fps = 50.0;
+    data.space = "space_a";
+    data.dim = latent_dim;
+    data.aux_dim = aux_dim;
+    data.values.resize(static_cast<std::size_t>(rows) * latent_dim);
+    data.aux_target_pos.resize(static_cast<std::size_t>(rows) * aux_dim);
+    for (std::size_t i = 0; i < data.values.size(); ++i) data.values[i] = 0.01F * static_cast<float>(i);
+    for (std::size_t i = 0; i < data.aux_target_pos.size(); ++i) {
+        data.aux_target_pos[i] = -0.02F * static_cast<float>(i);
     }
+    chunk.reference = motion_reference::Reference::Make(std::move(data));
     return chunk;
 }
 
@@ -179,39 +183,56 @@ void ActionChunkTest() {
     std::vector<unsigned char> packet;
     brain_link::Encode(chunk, packet);
     const auto decoded = brain_link::DecodeActionChunk(packet.data(), packet.size());
+    const auto &result = decoded.reference.Get<motion_reference::Latent>();
+    const auto &data = chunk.reference.Get<motion_reference::Latent>();
+    // Freeze the pre-registry v1 layout independently of the new encoder and decoder.
+    std::vector<unsigned char> legacy;
+    const nlohmann::json header = {
+        {"version", 1}, {"kind", "action_chunk"}, {"clock", "sim"}, {"session", "control-1"},
+        {"sequence", 9}, {"instruction_sequence", 2}, {"observation_time", 3.4}, {"inference_ms", 401.5},
+        {"fps", 50.0}, {"rows", 5}, {"latent_dim", 4}, {"latent_space", "space_a"}, {"aux_dim", 2}};
+    auto *cursor = brain_link::framing::Begin(header, 30 * sizeof(float), legacy);
+    cursor = brain_link::framing::Put(cursor, data.values.data(), data.values.size());
+    brain_link::framing::Put(cursor, data.aux_target_pos.data(), data.aux_target_pos.size());
+    Require(legacy == packet, "v1 action chunk bytes changed");
     Require(decoded.clock == chunk.clock && decoded.session == chunk.session &&
         decoded.sequence == chunk.sequence && decoded.instruction_sequence == chunk.instruction_sequence &&
         decoded.observation_time == chunk.observation_time && decoded.inference_ms == chunk.inference_ms &&
-        decoded.fps == chunk.fps && decoded.latent_space == chunk.latent_space &&
-        decoded.latent_dim == 4 && decoded.aux_dim == 2 && decoded.Rows() == 5 &&
-        decoded.latent == chunk.latent && decoded.aux_target_pos == chunk.aux_target_pos,
+        result.fps == data.fps && result.space == data.space &&
+        result.dim == 4 && result.aux_dim == 2 && result.RowCount() == 5 &&
+        result.values == data.values && result.aux_target_pos == data.aux_target_pos,
         "action chunk round trip");
 
     const brain_link::ActionChunk body_only = MakeChunk(3, 8, 0);
     brain_link::Encode(body_only, packet);
-    const auto decoded_body = brain_link::DecodeActionChunk(packet.data(), packet.size());
-    Require(decoded_body.aux_dim == 0 && decoded_body.aux_target_pos.empty() && decoded_body.Rows() == 3,
+    const auto body = brain_link::DecodeActionChunk(packet.data(), packet.size());
+    const auto &decoded_body = body.reference.Get<motion_reference::Latent>();
+    Require(decoded_body.aux_dim == 0 && decoded_body.aux_target_pos.empty() && decoded_body.RowCount() == 3,
         "action chunk without auxiliary targets");
 
     const brain_link::ActionChunk largest =
-        MakeChunk(brain_link::kMaxRows, brain_link::kMaxLatentDim, brain_link::kMaxAuxiliaryJoints);
+        MakeChunk(motion_reference::Latent::kMaxRows, motion_reference::Latent::kMaxDim, brain_link::kMaxAuxiliaryJoints);
     brain_link::Encode(largest, packet);
     Require(packet.size() <= brain_link::ActionChunkMaxBytes(), "action chunk exceeds its declared maximum");
 
-    const auto rejected = [&](const std::function<void(brain_link::ActionChunk &)> &edit) {
+    const auto rejected = [&](const std::function<void(motion_reference::Latent &)> &edit) {
         brain_link::ActionChunk bad = chunk;
-        edit(bad);
+        edit(bad.reference.Get<motion_reference::Latent>());
         std::vector<unsigned char> out;
         return Throws([&] { brain_link::Encode(bad, out); });
     };
-    Require(rejected([](auto &c) { c.latent.pop_back(); }), "latent size not a multiple of its dimension");
+    Require(rejected([](auto &c) { c.values.pop_back(); }), "latent size not a multiple of its dimension");
     Require(rejected([](auto &c) { c.aux_target_pos.pop_back(); }), "auxiliary rows differ from latent rows");
-    Require(rejected([](auto &c) { c.latent[3] = std::numeric_limits<float>::quiet_NaN(); }),
+    Require(rejected([](auto &c) { c.values[3] = std::numeric_limits<float>::quiet_NaN(); }),
         "non-finite latent value");
-    Require(rejected([](auto &c) { c.latent_space.clear(); }), "missing latent space");
+    Require(rejected([](auto &c) { c.space.clear(); }), "missing latent space");
     Require(rejected([](auto &c) { c.fps = 0.0; }), "zero row rate");
-    Require(rejected([](auto &c) { c.latent.clear(); c.aux_target_pos.clear(); }), "chunk without rows");
-    Require(rejected([](auto &c) { c.observation_time = -1.0; }), "negative observation time");
+    Require(rejected([](auto &c) { c.values.clear(); c.aux_target_pos.clear(); }), "chunk without rows");
+    const auto oversized = MakeChunk(motion_reference::Latent::kMaxRows + 1, 1, 0);
+    Require(Throws([&] { brain_link::Encode(oversized, packet); }), "oversize chunk on the wire");
+    auto invalid = chunk;
+    invalid.observation_time = -1.0;
+    Require(Throws([&] { brain_link::Encode(invalid, packet); }), "negative observation time");
     brain_link::Encode(chunk, packet);
     Require(Throws([&] { brain_link::DecodeActionChunk(packet.data(), packet.size() - 4); }),
         "truncated action chunk must be rejected");

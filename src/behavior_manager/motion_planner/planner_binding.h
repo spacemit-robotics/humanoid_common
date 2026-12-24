@@ -9,7 +9,10 @@
 #ifndef PLANNER_BINDING_H
 #define PLANNER_BINDING_H
 
+#include <functional>
+#include <map>
 #include <memory>
+#include <stdexcept>
 #include <string>
 
 #include "motion_planner.h"
@@ -26,7 +29,7 @@ namespace motion_planner {
  * 都在跟踪策略的推理线程调用。交互动作的状态只描述操作端发起的目录动作，
  * 这里的切换不应改动它。
  *
- * FollowAction / FollowTrajectory / FollowLatent 成功时返回空串；跟踪策略无法采用
+ * FollowAction / FollowTrajectory / FollowReference 成功时返回空串；跟踪策略无法采用
  * 这次发布时返回原因并保持原有参考不变，规划器随即进入 FAILED，参考回到待命。
  */
 class ReferenceSink {
@@ -48,18 +51,25 @@ public:
         bool replace,
         double time_s) = 0;
 
-    /**
-     * @brief 跟随一段隐变量，按 latent.start_time_s 所在的 RL 时间轴取行
-     *
-     * latent 只在调用期间有效，需要的内容由跟踪策略自行保存。不接受隐变量输入的
-     * 跟踪策略不必实现。
-     * @param replace 正在跟随同一规划器的上一段隐变量：原位替换
-     */
-    virtual std::string FollowLatent(const LatentTrajectory &latent, bool replace, double time_s) {
-        (void)latent;
-        (void)replace;
-        (void)time_s;
-        return "the tracker does not accept latent references";
+    // Bind once before constructing PlannerBinding. The typed callback runs on the
+    // inference thread, without deserialization, registry locks or command parsing.
+    template <class T, class Handler>
+    void Bind(Handler handler) {
+        const auto *schema = &motion_reference::Lookup<T>();
+        const bool added = handlers_.emplace(schema,
+            [handler](const motion_reference::Reference &ref, bool replace, double now) {
+                return handler(ref.Get<T>(), ref.start_time_s, replace, now);
+            }).second;
+        if (!added) throw std::invalid_argument("duplicate reference binding: " + schema->id);
+    }
+
+    bool Accepts(const motion_reference::Schema *schema) const { return handlers_.count(schema) != 0; }
+
+    std::string FollowReference(const motion_reference::Reference &ref, bool replace, double now) {
+        if (ref.Empty()) return "empty reference";
+        const auto it = handlers_.find(ref.Type());
+        if (it == handlers_.end()) return "the tracker does not accept " + ref.Type()->id;
+        return it->second(ref, replace, now);
     }
 
     /** @brief 从当前参考过渡回待命参考。 */
@@ -67,6 +77,10 @@ public:
 
     /** @brief 目录动作或有限轨迹的播放进度；跟随连续轨迹时不会调用。 */
     virtual PlaybackState Playback(double time_s) const = 0;
+
+private:
+    using Handler = std::function<std::string(const motion_reference::Reference &, bool, double)>;
+    std::map<const motion_reference::Schema *, Handler> handlers_;
 };
 
 /**
@@ -124,8 +138,8 @@ private:
     robot_base::PlannerRequest request_;
     std::shared_ptr<const PlannerOutput> output_;  // Publication handed to the sink.
     bool following_ = false;
-    bool continuous_ = false;  // Following a realtime trajectory or latent on the RL time axis.
-    bool latent_ = false;      // The continuous reference is a latent.
+    bool continuous_ = false;  // Following a realtime trajectory or typed reference on the RL time axis.
+    const motion_reference::Schema *current_type_ = nullptr;
 };
 
 }  // namespace motion_planner

@@ -142,8 +142,9 @@ bool WarmupInferenceModel(const robot_base::YamlFile &yaml, const BridgeConfig &
     sample.aux_joint_pos.resize(brain_link::kMaxAuxiliaryJoints);
     std::map<std::string, std::vector<float>> state;
     BuildModelState(config, sample, state);
-    brain_link::ActionChunk discarded;
-    FillChunk(config, model.Predict({frame, config.model_camera, state, instruction}), discarded);
+    const auto discarded = config.convert(model.Predict({frame, config.model_camera, state, instruction}));
+    const auto error = discarded.Validate();
+    if (!error.empty()) throw std::runtime_error(error);
     return true;
 }
 

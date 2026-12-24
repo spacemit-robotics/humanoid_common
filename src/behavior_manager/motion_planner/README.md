@@ -16,7 +16,7 @@
 | `planner_host.h/.cpp` | `PlannerHost`：读取机型登记，在后台线程加载、启动、生成、停止规划器，上报阶段、进度和统计 |
 | `planner_binding.h/.cpp` | `PlannerBinding`、`ReferenceSink`：把规划器的发布转换成跟踪策略的参考切换 |
 | `../policy_adapter/sonic_motion_planner.cpp` | 已注册的类型 `sonic_planner` |
-| `latent_stream_planner.cpp` | 已注册的类型 `latent_stream`：把另一进程发布的动作段作为隐变量段交给跟踪策略 |
+| `brain_planner.cpp` | 已注册的类型 `brain`，把另一进程发布的运动参考交给跟踪策略 |
 | `../../runtime/common/planner_catalog.h` | control 与操作服务共用的登记读取 |
 
 ```text
@@ -33,16 +33,15 @@ PlannerStatus → ControlStatus.planner → 操作服务 status.planner → 终�
 | --- | --- | --- | --- | --- |
 | 实时，模型驱动 | `realtime` | `RealtimePlanner`，`Kind::MODEL` | 显式轨迹，沿 RL 时间轴持续更新 | sonic-planner、motion-bricks |
 | 实时，决策 | `realtime` | `RealtimePlanner`，`Kind::BEHAVIOR_TREE` | 跟踪策略动作目录中的动作名，也可以是轨迹 | 行为树在起步、慢走、转向、停步之间选择 |
-| 实时，隐变量 | `realtime` | `RealtimePlanner`，`Kind::MODEL` | 隐变量段，可带同步的附属关节目标 | 视觉-语言-动作模型输出跟踪策略解码器的输入 |
+| 实时，大脑 | `realtime` | `RealtimePlanner`，`Kind::MODEL` | 按类型登记的运动参考 | 视觉-语言-动作模型输出跟踪策略解码器的输入 |
 | 离线 | `offline` | `OfflinePlanner` | 一段有限长度的轨迹或一个动作名，播放一遍 | kimodo、textop 等按任务描述生成 |
 
 实时规划器从启动运行到停止，运行期间速度指令交给它。离线规划器每次请求生成一段
 动作，播放结束后跟踪策略回到待命参考。`Kind` 只写入日志，不影响调度。
 
-一次发布在显式轨迹、动作名和隐变量段中三选一。隐变量段 `LatentTrajectory` 面向
-“参考编码器 + 动作解码器”结构的跟踪策略：跟随期间跟踪策略不再编码参考动作，每步
-把对应行直接交给解码器。只有实时规划器可以发布隐变量段，跟踪策略须声明自己接受的
-隐变量空间，见[隐变量段](#隐变量段)。
+`PlannerOutput` 的三种入口互斥。`trajectory` 和 `action` 保留本地显式轨迹和目录动作，
+`reference` 可携带任意已注册的实时参考。只有实时规划器可以发布 `reference`。
+[隐变量段](#隐变量段) 是内置的一种格式。
 
 ## 机型配置
 
@@ -195,19 +194,25 @@ flowchart TD
 
 普通动作 NPZ 每项为至少 60 帧的 50 Hz 动作，二维 C 连续 float32 数组，列依次为机身坐标的前进、侧移、转向速度，世界根位置 xyz、根四元数 wxyz 和 SDK 顺序的关节角。可选的 `cycle_library` 对每帧追加左右踝的高度差绝对值（米），每项保存完整周期及后续 60 帧，跨周期延续根位置和航向。`arm_joints` 使用机型的 SDK 关节索引。
 
-## 隐变量流规划器 latent_stream
+## 大脑规划器 brain
 
-Common 内置的 `latent_stream` 是 `realtime` 规划器：它不自己规划，而是把机器人状态和任务
-指令发布给另一个进程（如 [`vla_runtime`](../../../README.md#大脑进程vla_runtime)），接收它
-推理出的动作段并作为[隐变量段](#隐变量段)发布。两个方向各用一条发布/订阅通道，对端
-没有启动或中途重启时规划器不阻塞。只在启用感知功能（`HUMANOID_ENABLE_PERCEPTION`）的
-构建里注册。
+`brain` 是实时规划器。它向大脑进程发布机器人状态和任务指令，接收运动参考。
+两个方向各用一条发布/订阅通道，对端未启动或中途重启时规划器不阻塞。
+当前由 `HUMANOID_ENABLE_PERCEPTION` 启用构建。旧机型的 `latent_stream` 仍可用，
+未指定 `reference_type` 时沿用 `latent/v1`。
+
+显式指定 `reference_type` 时，构造 `PlannerBinding` 会核对跟踪器已绑定该类型。
+两端独立启动，跨进程收到版本不明、格式不符或过期的包时丢弃，沿用接收超时处理。
+`max_latency` 和类型声明的 `max_age` 共同限制首次接收的时延，取更小值。
+`duration` 是从观测时刻起算的有效时长。持续目标的时长为正无穷，不触发末段超时，
+直到被替换、撤回或显式停止。需要持续刷新才能安全执行的参考应设有限时长。
 
 ```yaml
 motion_planners:
   vla:
     display_name: 视觉语言动作模型
-    type: latent_stream
+    type: brain
+    reference_type: latent/v1
     category: realtime
     state_endpoint: "tcp://*:5581"            # 发布机器人状态和任务指令（绑定）
     action_endpoint: "tcp://127.0.0.1:5582"   # 接收动作段（连接对端）
@@ -239,11 +244,11 @@ motion_planners:
   （`start_time_s = 观测时刻 + 当前 RL 时间 − 当前状态时间`），跟踪策略据此跳过推理期间
   已过期的行。以下动作段被丢弃：不属于本轮会话或当前指令的；时钟域不同的；观测时刻
   不晚于已采用的一段的；到达时距观测超过 `max_latency` 或已超出自身行数的。
-- 失败：发出指令后 `first_chunk_timeout` 内没有收到可用的动作段，或最后一段播完后超过
+- 失败：发出指令后 `first_chunk_timeout` 内没有收到可用的动作段，或最后一段限时参考结束后超过
   `hold_timeout` 没有新的一段，规划器进入 `FAILED`，参考回到待命。
 - 停止：不等待对端，立即交还参考。
 - 统计：`plan_count` 为已采用的动作段数，`last_plan_ms` 为对端上报的推理耗时。每采用一段
-  在 `control_latent_stream.csv` 记录观测时刻、到达时的延迟、推理耗时和行数。
+  在 `control_brain.csv` 记录观测时刻、到达时的延迟、推理耗时和行数。
 
 收发在规划器自己的工作线程进行，线程配置取 `motion_planners.<名字>.thread`。
 
@@ -284,7 +289,7 @@ motion_planners:
   播放进度，跟随连续轨迹时为 0。
 - `plan_count`、`last_plan_ms`：实时规划器 `Stats()` 给出的规划次数和最近一次耗时。
 - `plan_rate_hz`：按 2 s 窗口统计的规划频率。
-- `reference_remaining_s`：当前轨迹末帧或隐变量段末行相对 RL 时间的余量。
+- `reference_remaining_s`：当前轨迹或限时参考相对 RL 时间的余量。持续目标显示 0。
 
 ## 新增规划器类型
 
@@ -402,12 +407,12 @@ const motion_planner::PlannerTypeRegistration kGaitSelector("gait_selector", {
 | --- | --- |
 | `FollowAction(action, t)` | 从当前参考过渡到目录动作并从首帧起播；目录中没有时返回原因 |
 | `FollowTrajectory(trajectory, install, finite, replace, t)` | `replace` 为 true 时原位替换上一段连续轨迹；否则从当前参考过渡到该轨迹。`finite` 为 true 时从首帧播放一遍，否则按 `start_time_s` 的时间轴取帧 |
-| `FollowLatent(latent, replace, t)` | 可选。把隐变量段复制到自己的缓冲区并交给解码器；`replace` 为 true 时原位替换上一段。默认实现返回“不接受隐变量” |
+| `Bind<T>(handler)` | 构造时绑定。收到参考后调用 `handler(value, start_time_s, replace, t)`，返回空串表示已采用。连续同类型的替换将 `replace` 置为 true |
 | `FollowStandby(t)` | 从当前参考过渡回待命参考 |
 | `Playback(t)` | 目录动作或有限轨迹的播放进度和是否播完 |
 
-`FollowAction` / `FollowTrajectory` / `FollowLatent` 返回非空字符串表示无法采用这次发布，
-此时须保持原有参考不变。`FollowLatent` 收到的对象只在调用期间有效，复制在推理线程
+`FollowAction` / `FollowTrajectory` / `Bind<T>` 绑定的回调 返回非空字符串表示无法采用这次发布，
+此时须保持原有参考不变。`Bind<T>` 绑定的回调 收到的对象只在调用期间有效，复制在推理线程
 进行，缓冲区须预先分配。整段轨迹在宿主后台校验；需要转换帧格式的策略配置 `prepare_trajectory`，返回一个只交换缓冲区的 `install` 操作。跟踪线程在保留过渡起点后调用它，旧缓冲区由后台回收。
 
 adapter 中的调用点：
@@ -440,5 +445,6 @@ ctest -R 'motion_planner|policy_adapter|supermimic|policy_switch' --output-on-fa
 - `test_policy_adapter`、`test_supermimic`：SONIC、SuperMimic adapter 跟随三类规划器；
   SONIC 另覆盖隐变量段的取行、附属关节目标和交还，以及 `v1_1` 的 encoder 输入排布。
 - `test_policy_switch`：未配置规划器的策略对启停请求的处理。
-- `test_latent_stream`（`ctest -R latent_stream`）：`latent_stream` 规划器对脚本化对端的
+- `test_reference_extension` 覆盖独立参考类型和跟踪器注册，验证目标替换、超时与退出。
+- `test_brain_planner`（`ctest -R latent_stream`）用旧版配置验证 `brain` 规划器对脚本化对端的
   状态发布、收段规则、换指令、超时和重启。

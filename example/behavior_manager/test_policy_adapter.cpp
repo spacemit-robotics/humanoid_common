@@ -2130,7 +2130,17 @@ void TestSonicLatentPlanner() {
     undeclared.adapter = Create(config, policy_config);
     undeclared.adapter->Reset(robot);
     step(undeclared);
-    rejected(undeclared, "does not declare a latent space", "a policy without a latent space must refuse latents");
+    rejected(undeclared, "does not accept latent/v1", "a policy without a latent space must refuse latents");
+
+    // A planner declaring the type up front must be rejected before the first control cycle.
+    config.planners.planners.front().reference_type = &motion_reference::Lookup<motion_reference::Latent>();
+    bool refused = false;
+    try {
+        Create(config, policy_config);
+    } catch (const std::invalid_argument &error) {
+        refused = std::string(error.what()).find("cannot consume latent/v1") != std::string::npos;
+    }
+    Require(refused, "unbound reference type must fail when constructing the tracker");
     script.Reset();
 }
 

@@ -594,17 +594,32 @@ rl_policy:
 
 ### 大脑进程（vla_runtime）
 
-视觉-语言-动作模型在独立进程 `vla_runtime` 里运行，输出跟踪策略解码器的输入（隐变量）
-和附属关节目标。它不直接下发关节指令：动作段经 control 侧的规划器类型 `latent_stream`
-进入规划器框架，由跟踪策略按 RL 时间逐行执行，启动、停止、失败后的回退都沿用规划器的
-规则。
+大脑进程和跟踪策略通过有版本的运动参考对接。三处扩展入口相互独立，新增实现随对应的
+CMake 目标一起编译。进程启动时按名称选择实现，推理线程只调用已绑定的回调。
+
+| 要更换的部分 | 扩展入口 | 约定 |
+| --- | --- | --- |
+| 大脑算法 | [Source](src/runtime/brain/source.h) 和 `RegisterSource` | 工厂读取算法自己的配置，`Predict` 读取当前指令的状态历史，返回观测时刻与参考。无结果时返回 `nullopt` |
+| 参考格式 | [Register<T>](src/motion_reference/reference.h) | 两端链接同一类型定义，提供版本标识、校验、时效和编解码。改用新的 VLA 输出格式时通过 `RegisterOutput` 登记字段映射 |
+| 跟踪策略 | [RegisterAdapter](src/behavior_manager/policy_adapter/policy_adapter.h) 和 [Bind<T>](src/behavior_manager/motion_planner/planner_binding.h) | 工厂创建跟踪器，配置回调解析专有字段。构造 `PlannerBinding` 前绑定支持的参考类型 |
+| 传输方式 | [RegisterTransport](src/brain_link/channel.h) | 提供单向发布和订阅的构造函数，双方的 `transport` 默认为 `zmq` |
+
+[Session](src/runtime/brain/session.cpp) 负责状态历史、指令切换、请求间隔和结果发布。
+相机配对、模型加载和输出映射由 [VLA 实现](src/runtime/vla/vla_bridge.cpp) 负责。
+[独立扩展示例](example/runtime/test_reference_extension.cpp) 只读关节状态，通过测试专用的
+`test/target/v1` 传一个标量，覆盖了持续目标、限时目标、换指令、超时和退出。
+同一参考类型的上下游可以独立替换。若含义不同，需要显式的转换实现或能消费该格式的跟踪策略。
+
+以下是随 SDK 提供的 VLA 配置。`brain_runtime.source` 缺省为 `vla`，保留原有可执行文件名、
+启动命令和 `vla_runtime` 配置。`latent/v1` 继续使用原版 `action_chunk` 消息头和二进制布局，
+新格式在消息头中写入 `reference_type` 和独立的 `metadata`，由注册的编解码器处理负载。
 
 ```text
 driver_runtime ── 相机流 ──────────────────────────────┐
      │  ▲                                              ▼
  机器人状态  控制指令（含附属关节目标）              vla_runtime
      ▼  │                                           │  ▲
-control_runtime ─ StateRL ─ 跟踪策略 ◄─ 隐变量段 ─ latent_stream 规划器
+control_runtime ─ StateRL ─ 跟踪策略 ◄─ 隐变量段 ─ brain 规划器
                                          动作段 ◄───┘  └──► 机器人状态、任务指令
 ```
 
@@ -613,7 +628,7 @@ control_runtime ─ StateRL ─ 跟踪策略 ◄─ 隐变量段 ─ latent_stre
 | 数据流 | 发布端 | 内容 | 格式 |
 | --- | --- | --- | --- |
 | 相机流 | driver 的 MuJoCo 后端（`simulation.mujoco.cameras`） | RGB 帧和采集时刻 | `src/perception/rgb/camera_stream.h` |
-| 机器人状态 | `latent_stream` 规划器，运行期间每个 RL 步一条 | 关节、附属关节、基座姿态、状态时间、任务指令、是否在等待动作段 | `src/brain_link/brain_link.h` |
+| 机器人状态 | `brain` 规划器，运行期间每个 RL 步一条 | 关节、附属关节、基座姿态、状态时间、任务指令、是否在等待动作段 | `src/brain_link/brain_link.h` |
 | 动作段 | `vla_runtime` | 隐变量和附属关节目标各若干行、观测采集时刻、推理耗时 | `src/brain_link/brain_link.h` |
 
 相机帧和机器人状态带同一个时钟域的时间（仿真为仿真时间）。`vla_runtime` 取最新一帧，
@@ -623,7 +638,10 @@ control_runtime ─ StateRL ─ 跟踪策略 ◄─ 隐变量段 ─ latent_stre
 切换会话或指令时清空配对缓存，丢弃早于这条指令首个状态的图像。迟到的旧动作段由规划器丢弃。
 
 ```yaml
+brain_runtime:
+  source: vla
 vla_runtime:
+  reference_type: latent/v1
   camera:
     endpoint: "tcp://127.0.0.1:5580"       # 相机流地址（连接）
     model_input: ego_view                  # 该相机在模型输入里的名字
@@ -653,14 +671,14 @@ vla_runtime:
 `projected_gravity`（基座坐标系下的重力方向，3 维）。模型的分组名、输出字段名和关节
 对应关系都在机型 YAML 里，common 不含任何机型或模型的常数。
 
-control 侧在 `motion_planners` 登记一个 `latent_stream` 规划器，并写入跟踪策略的
+control 侧在 `motion_planners` 登记一个 `brain` 规划器，两端配置相同的 `reference_type`。将规划器名写入跟踪策略的
 `policy_adapter.planners`；跟踪策略须声明相同的隐变量空间（SONIC 为 `encoder.latent_space`）。
 开启 `command.instruction_mode` 后，网页提供独立的移动操作入口。空参数进入待命或停止当前指令，
 非空参数只接受预设键。退出规划器或释放控制权后交还参考。普通步态规划器的行为保持不变。
 仿真可通过[操作服务](src/operator_service/README.md)接入板端按住说话，网页将转写结果与预设显示名和
 `aliases` 整句匹配，复用按钮的预设键。语音组件无需链接到运控进程。
 字段和收段规则见
-[`motion_planner/README.md`](src/behavior_manager/motion_planner/README.md#隐变量流规划器-latent_stream)。
+[`motion_planner/README.md`](src/behavior_manager/motion_planner/README.md#大脑规划器-brain)。
 
 ```bash
 vla_runtime <config.yaml>                                    # 加载模型推理

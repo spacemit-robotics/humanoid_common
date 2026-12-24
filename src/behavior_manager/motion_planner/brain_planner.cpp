@@ -2,8 +2,8 @@
  * Copyright (C) 2026 SpacemiT (Hangzhou) Technology Co. Ltd.
  * SPDX-License-Identifier: Apache-2.0
  *
- * @file latent_stream_planner.cpp
- * @brief 实时规划器类型 latent_stream：把另一进程发布的动作段作为隐变量段交给跟踪策略
+ * @file brain_planner.cpp
+ * @brief 大脑规划器：将另一进程发布的有类型参考交给跟踪策略
  *
  * 规划器向大脑进程发布机器人状态和任务指令，接收它推理出的动作段。动作段的第 0 行
  * 对应观测采集时刻，这里换算到 RL 时间轴后发布，跟踪策略据此跳过推理期间已过期的行。
@@ -33,7 +33,7 @@
 #include "motion_planner/motion_planner.h"
 #include "robot_base.h"
 #include "runtime_logger.h"
-#include "zmq_channel.h"
+#include "channel.h"
 
 namespace behavior_manager {
 namespace motion_planner {
@@ -45,6 +45,8 @@ struct Preset {
 };
 
 struct Settings {
+    const brain_link::Transport *transport = nullptr;
+    const motion_reference::Schema *schema = nullptr;
     std::string state_endpoint;   // Bound here; the brain process connects.
     std::string action_endpoint;  // Bound by the brain process; connected here.
     double max_latency_s = 1.0;
@@ -66,6 +68,9 @@ Settings LoadSettings(const PlannerContext &context) {
     const robot_base::YamlFile yaml = robot_base::YamlFile::Load(context.yaml_path);
     const std::string &base = context.config_base;
     Settings settings;
+    settings.transport = &brain_link::GetTransport(yaml.Read<std::string>(base + ".transport").value_or("zmq"));
+    const auto type = yaml.Read<std::string>(base + ".reference_type");
+    settings.schema = type ? &motion_reference::Lookup(*type) : &motion_reference::LegacySchema();
     settings.state_endpoint = yaml.Read<std::string>(base + ".state_endpoint").value_or("");
     settings.action_endpoint = yaml.Read<std::string>(base + ".action_endpoint").value_or("");
     if (settings.state_endpoint.empty() || settings.action_endpoint.empty()) {
@@ -123,19 +128,19 @@ struct Snapshot {
     }
 };
 
-class LatentStreamPlanner final : public RealtimePlanner {
+class BrainPlanner final : public RealtimePlanner {
 public:
-    explicit LatentStreamPlanner(const PlannerContext &context)
+    explicit BrainPlanner(const PlannerContext &context)
         : name_(context.name), settings_(LoadSettings(context)), thread_(context.thread),
-            publisher_(settings_.state_endpoint),
-            subscriber_(settings_.action_endpoint, brain_link::ActionChunkMaxBytes(), false) {
+            publisher_(settings_.transport->publish(settings_.state_endpoint)),
+            subscriber_(settings_.transport->subscribe(settings_.action_endpoint, brain_link::ActionChunkMaxBytes())) {
         mailbox_.Reserve();
         runtime_logging::Log(runtime_logging::Level::kInfo,
-            "latent stream planner " + name_ + ": robot state on " + settings_.state_endpoint +
+            "brain planner " + name_ + ": robot state on " + settings_.state_endpoint +
             ", action chunks from " + settings_.action_endpoint, false);
     }
 
-    ~LatentStreamPlanner() override { Stop(); }
+    ~BrainPlanner() override { Stop(); }
 
     void Start(const robot_base::RobotData &, double time_s) override {
         Stop();
@@ -161,7 +166,7 @@ public:
         accepted_.store(0, std::memory_order_release);
         inference_ms_.store(0.0, std::memory_order_release);
         stop_.store(false, std::memory_order_release);
-        worker_ = std::thread(&LatentStreamPlanner::Run, this);
+        worker_ = std::thread(&BrainPlanner::Run, this);
     }
 
     void Update(const PlannerInput &input) override {
@@ -211,8 +216,8 @@ public:
             }
             return nullptr;
         }
-        const LatentTrajectory &latent = tracker_output_->latent;
-        const double overdue_s = now_s_ - (latent.start_time_s + latent.Duration());
+        const auto &ref = tracker_output_->reference;
+        const double overdue_s = now_s_ - (ref.start_time_s + ref.Schedule().duration);
         if (overdue_s > settings_.hold_timeout_s) {
             throw std::runtime_error("action chunks stopped arriving: the last one ended " +
                 Seconds(overdue_s) + " s ago");
@@ -269,7 +274,7 @@ private:
         const auto now = std::chrono::steady_clock::now();
         if (now - last_warning_ < std::chrono::seconds(1)) return;
         last_warning_ = now;
-        runtime_logging::Log(runtime_logging::Level::kWarning, "latent stream planner " + name_ + ": " +
+        runtime_logging::Log(runtime_logging::Level::kWarning, "brain planner " + name_ + ": " +
             message + (suppressed_ > 1 ? " (" + std::to_string(suppressed_) + " since the last report)" : ""),
             false);
         suppressed_ = 0;
@@ -312,7 +317,7 @@ private:
                 }
                 if (instruction_valid) Publish(state, instruction_sequence, sample, packet);
             }
-            if (subscriber_.Receive(message, 2) && state.sequence != 0 && instruction_valid &&
+            if (subscriber_->Receive(message, 2) && state.sequence != 0 && instruction_valid &&
                 sample.active) {
                 try {
                     Accept(brain_link::DecodeActionChunk(message.data(), message.size()),
@@ -347,7 +352,7 @@ private:
         sample.gyro = state.gyro;
         try {
             brain_link::Encode(sample, packet);
-            publisher_.Send(packet.data(), packet.size());
+            publisher_->Send(packet.data(), packet.size());
         } catch (const std::exception &error) {
             Fail(std::string("cannot publish the robot state: ") + error.what());
         }
@@ -367,31 +372,27 @@ private:
         if (chunk.observation_time <= last_observation_s) return;
         // Row 0 belongs to the observation; rows before the current robot time have expired.
         const double age_s = state.robot_time - chunk.observation_time;
-        const double span_s = static_cast<double>(chunk.Rows()) / chunk.fps;
+        if (chunk.reference.Type() != settings_.schema)
+            throw std::runtime_error("unexpected reference type: " + chunk.reference.Type()->id);
+        const auto timing = chunk.reference.Schedule();
         if (age_s < -kFutureToleranceS) {
             Warn("discarded an action chunk observed " + Seconds(-age_s) + " s after the latest robot state");
             return;
         }
-        if (age_s > std::min(settings_.max_latency_s, span_s)) {
+        if (age_s > std::min(settings_.max_latency_s, timing.max_age)) {
             Warn("discarded an action chunk that arrived " + Seconds(age_s) + " s after its observation");
             return;
         }
         last_observation_s = chunk.observation_time;
 
         uint64_t accepted;
-        const int rows = chunk.Rows();
+        const auto rows = timing.samples;
         const double inference_ms = chunk.inference_ms;
         const uint64_t chunk_sequence = chunk.sequence;
         const double observation_s = chunk.observation_time;
         auto output = std::make_shared<PlannerOutput>();
-        LatentTrajectory &latent = output->latent;
-        latent.space = std::move(chunk.latent_space);
-        latent.dim = chunk.latent_dim;
-        latent.fps = chunk.fps;
-        latent.start_time_s = observation_s + (state.rl_time - state.robot_time);
-        latent.values = std::move(chunk.latent);
-        latent.aux_dim = chunk.aux_dim;
-        latent.aux_target_pos = std::move(chunk.aux_target_pos);
+        output->reference = std::move(chunk.reference);
+        output->reference.start_time_s = observation_s + (state.rl_time - state.robot_time);
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (mailbox_.argument_sequence != instruction_sequence || mailbox_.stopping) return;
@@ -406,12 +407,12 @@ private:
         row << std::fixed << std::setprecision(6) << state.rl_time << ',' << state.robot_time << ','
             << observation_s << ',' << age_s << ',' << std::setprecision(3) << inference_ms << ','
             << rows << ',' << accepted << ',' << chunk_sequence << ',' << instruction_sequence;
-        runtime_logging::RecordCsv("control_latent_stream",
+        runtime_logging::RecordCsv("control_brain",
             "rl_time_s,robot_time_s,observation_time_s,latency_s,inference_ms,rows,accepted,"
             "chunk_sequence,instruction_sequence",
             row.str());
         if (accepted == 1) {
-            runtime_logging::Log(runtime_logging::Level::kInfo, "latent stream planner " + name_ +
+            runtime_logging::Log(runtime_logging::Level::kInfo, "brain planner " + name_ +
                 ": first action chunk, " + std::to_string(rows) + " rows, " + Seconds(age_s) +
                 " s after its observation", false);
         }
@@ -424,8 +425,8 @@ private:
     const Settings settings_;
     const robot_base::ThreadLoop thread_;
     // Worker thread only while it runs.
-    brain_link::Publisher publisher_;
-    brain_link::Subscriber subscriber_;
+    std::unique_ptr<brain_link::Sender> publisher_;
+    std::unique_ptr<brain_link::Receiver> subscriber_;
     std::string session_;
     std::deque<std::shared_ptr<const PlannerOutput>> retired_;
     std::chrono::steady_clock::time_point last_warning_;
@@ -452,13 +453,17 @@ private:
     bool stopping_ = false;
 };
 
-const PlannerTypeRegistration kLatentStreamType("latent_stream", {
+const PlannerType kBrain{
     Category::REALTIME,
     Kind::MODEL,
     [](const PlannerContext &context) -> std::unique_ptr<Planner> {
-        return std::make_unique<LatentStreamPlanner>(context);
+        return std::make_unique<BrainPlanner>(context);
     },
-});
+    motion_reference::LegacySchema,
+};
+
+const PlannerTypeRegistration brain_type("brain", kBrain);
+const PlannerTypeRegistration legacy_type("latent_stream", kBrain);
 
 }  // namespace
 }  // namespace motion_planner

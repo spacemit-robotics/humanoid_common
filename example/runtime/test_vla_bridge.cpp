@@ -30,12 +30,14 @@
 #include "rgb/camera_stream.h"
 #include "robot_base.h"
 #include "vla_bridge.h"
+#include "motion_reference/latent.h"
+#include "runtime/brain/session.h"
 #include "zmq_channel.h"
 
 namespace {
 
 using vla_runtime::ActionModel;
-using vla_runtime::Bridge;
+using Bridge = brain_runtime::Session;
 using vla_runtime::BridgeConfig;
 using vla_runtime::ModelInput;
 using vla_runtime::ModelOutput;
@@ -107,22 +109,22 @@ void TestConfiguration() {
         config.state_endpoint == Endpoint("config_state") && config.action_endpoint == Endpoint("config_action"),
         "endpoints must be read");
     Require(Near(config.request_gap_s, 0.3) && Near(config.pair_tolerance_s, 0.02) &&
-        Near(config.state_timeout_s, 2.0) && Near(config.fps, 25.0), "timing must be read");
+        Near(config.state_timeout_s, 2.0), "timing must be read");
     Require(config.state.size() == 4 && config.state[1].name == "arms" &&
         config.state[1].indices == std::vector<int>({4, 2}) &&
         config.state[2].source == vla_runtime::StateGroup::Source::AUX_JOINT_POS &&
         config.state[3].source == vla_runtime::StateGroup::Source::PROJECTED_GRAVITY,
         "state groups must be read in order");
-    Require(config.latent_field == "token" && config.latent_space == "space_a" && config.aux_dim == 3 &&
-        config.auxiliary.size() == 2 && config.auxiliary[0].joints == std::vector<int>({2, 0}),
-        "the action mapping must be read");
+    Require(config.reference_type == "latent/v1" && config.convert, "the action mapping must be bound");
 
     const BridgeConfig defaults = Load(std::string(kRobot) + Runtime("defaults") +
         "  state:\n    - {name: legs, source: joint_pos, indices: [0]}\n"
         "  action:\n    latent: {field: token, space: space_a}\n");
+    const auto ref = defaults.convert(ModelOutput{1, {{"token", {1.0F}}}});
+    const auto &body = ref.Get<motion_reference::Latent>();
     Require(Near(defaults.request_gap_s, 0.2) && Near(defaults.pair_tolerance_s, 0.05) &&
-        Near(defaults.state_timeout_s, 1.0) && Near(defaults.fps, 50.0) && defaults.aux_dim == 0 &&
-        defaults.auxiliary.empty(), "defaults: 0.2 s between requests, 50 Hz, no auxiliary targets");
+        Near(defaults.state_timeout_s, 1.0) && Near(body.fps, 50.0) && body.aux_dim == 0 &&
+        body.aux_target_pos.empty(), "defaults: 0.2 s between requests, 50 Hz, no auxiliary targets");
 
     const auto rejected = [](const std::string &text, const std::string &message) {
         try {
@@ -207,10 +209,10 @@ void TestMapping() {
     output.fields["token"] = {1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F};
     output.fields["left"] = {10.0F, 11.0F, 12.0F, 13.0F};
     output.fields["right"] = {20.0F, 21.0F};
-    brain_link::ActionChunk chunk;
-    vla_runtime::FillChunk(config, output, chunk);
-    Require(chunk.latent_space == "space_a" && chunk.latent_dim == 3 && chunk.Rows() == 2 &&
-        chunk.latent == output.fields["token"] && Near(chunk.fps, 25.0), "the latent field becomes the chunk rows");
+    const auto mapped = config.convert(output);
+    const auto &chunk = mapped.Get<motion_reference::Latent>();
+    Require(chunk.space == "space_a" && chunk.dim == 3 && chunk.RowCount() == 2 &&
+        chunk.values == output.fields["token"] && Near(chunk.fps, 25.0), "the latent field becomes the chunk rows");
     Require(chunk.aux_dim == 3 && chunk.aux_target_pos == std::vector<float>({11.0F, 20.0F, 10.0F,
         13.0F, 21.0F, 12.0F}), "auxiliary fields must land on their joints");
 
@@ -218,7 +220,7 @@ void TestMapping() {
         ModelOutput other = output;
         change(other);
         try {
-            vla_runtime::FillChunk(config, other, chunk);
+            config.convert(other);
         } catch (const std::runtime_error &) {
             return;
         }
@@ -301,8 +303,8 @@ struct Rig {
             actions(Endpoint(tag + "_action"), brain_link::ActionChunkMaxBytes(), false) {
         auto scripted = std::make_unique<ScriptedModel>();
         model = scripted.get();
-        bridge = std::make_unique<Bridge>(
-            Load(std::string(kRobot) + Runtime(tag, timing) + kMapping), std::move(scripted));
+        bridge = std::make_unique<Bridge>(vla_runtime::MakeSource(
+            Load(std::string(kRobot) + Runtime(tag, timing) + kMapping), std::move(scripted)));
     }
 
     void SendState(const brain_link::RobotStateSample &sample) {
@@ -376,8 +378,9 @@ void TestExchange() {
     const auto &call = rig.model->calls.back();
     Require(first.clock == "sim" && first.session == "run-1" && first.instruction_sequence == 3 &&
         Near(first.observation_time, call.frame_time), "a chunk is stamped with the frame time and the planner's run");
-    Require(first.latent_space == "space_a" && first.latent_dim == 3 && first.Rows() == 4 && first.aux_dim == 3 &&
-        Near(first.fps, 25.0) && first.inference_ms >= 0.0, "a chunk carries the mapped model output");
+    const auto &body = first.reference.Get<motion_reference::Latent>();
+    Require(body.space == "space_a" && body.dim == 3 && body.RowCount() == 4 && body.aux_dim == 3 &&
+        Near(body.fps, 25.0) && first.inference_ms >= 0.0, "a chunk carries the mapped model output");
     Require(call.camera == "ego_view" && call.instruction == "open the fridge" && call.width == 4,
         "the model receives the frame under its input name and the instruction");
     Require(Near(call.state.at("legs")[0], call.frame_time, 0.031) && call.state.at("gravity")[2] == -1.0F,

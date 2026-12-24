@@ -15,8 +15,16 @@
 namespace behavior_manager {
 namespace motion_planner {
 
+static HostConfig CheckBindings(HostConfig config, const ReferenceSink &sink) {
+    for (const auto &entry : config.planners) {
+        if (entry.reference_type && !sink.Accepts(entry.reference_type))
+            throw std::invalid_argument("tracker cannot consume " + entry.reference_type->id + " from " + entry.name);
+    }
+    return config;
+}
+
 PlannerBinding::PlannerBinding(HostConfig config, ReferenceSink &sink)
-    : sink_(sink), host_(std::move(config)) {
+    : sink_(sink), host_(CheckBindings(std::move(config), sink)) {
     // Sized once, so copying a request on the inference thread does not allocate.
     request_.planner.reserve(runtime_config::kPlannerNameMaxLength);
     request_.argument.reserve(robot_base::kPlannerArgumentMaxLength);
@@ -27,7 +35,7 @@ PlannerBinding::~PlannerBinding() = default;
 void PlannerBinding::Reset() {
     following_ = false;
     continuous_ = false;
-    latent_ = false;
+    current_type_ = nullptr;
     output_.reset();
     request_.sequence = 0;
     request_.operation = robot_base::PlannerRequest::Operation::NONE;
@@ -68,13 +76,13 @@ void PlannerBinding::Step(const robot_base::RobotData &robot,
     output_ = output;
 
     const bool named = !output->action.empty();
-    const bool latent = !named && !output->latent.Empty();
+    const auto *type = output->reference.Type();
     const bool finite = host_.OutputFinite();
     // Consecutive plans of a realtime planner replace each other in place; the
     // planner blends them itself.
-    const bool replace = !named && !finite && following_ && continuous_ && latent == latent_;
+    const bool replace = !named && !finite && following_ && continuous_ && type == current_type_;
     const std::string error = named ? sink_.FollowAction(output->action, time_s)
-        : latent ? sink_.FollowLatent(output->latent, replace, time_s)
+        : type ? sink_.FollowReference(output->reference, replace, time_s)
         : sink_.FollowTrajectory(output->trajectory, host_.PreparedReference(), finite, replace, time_s);
     if (!error.empty()) {
         host_.Fail("the tracker cannot follow the published reference: " + error);
@@ -84,13 +92,13 @@ void PlannerBinding::Step(const robot_base::RobotData &robot,
     }
     following_ = true;
     continuous_ = !named && !finite;
-    latent_ = latent;
+    current_type_ = type;
 }
 
 void PlannerBinding::Release(double time_s) {
     following_ = false;
     continuous_ = false;
-    latent_ = false;
+    current_type_ = nullptr;
     sink_.FollowStandby(time_s);
 }
 

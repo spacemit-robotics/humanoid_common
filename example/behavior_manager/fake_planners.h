@@ -20,6 +20,7 @@
 #include <thread>
 
 #include "motion_planner/motion_planner.h"
+#include "motion_reference/latent.h"
 
 namespace fake_planners {
 
@@ -113,11 +114,10 @@ inline PlannerOutput ConstantTrajectory(int num_dof, int frames, float value, do
 // value + 0.001 * i + 0.01 * r. Each row carries `aux_dim` auxiliary targets equal to -value.
 inline PlannerOutput ConstantLatent(int dim, int rows, float value, double start_time_s, int aux_dim) {
     PlannerOutput output;
-    auto &latent = output.latent;
+    motion_reference::Latent latent;
     latent.space = GetScript().latent_other_space ? "space_b" : "space_a";
     latent.dim = dim;
     latent.fps = 50.0;
-    latent.start_time_s = start_time_s;
     latent.values.resize(static_cast<std::size_t>(rows) * dim);
     for (std::size_t index = 0; index < latent.values.size(); ++index) {
         latent.values[index] = value + 0.001F * static_cast<float>(index % dim) +
@@ -126,6 +126,8 @@ inline PlannerOutput ConstantLatent(int dim, int rows, float value, double start
     latent.aux_dim = aux_dim;
     latent.aux_target_pos.assign(static_cast<std::size_t>(rows) * aux_dim, -value);
     if (GetScript().invalid_output) latent.values[0] = std::numeric_limits<float>::quiet_NaN();
+    output.reference = motion_reference::Reference::Make(std::move(latent));
+    output.reference.start_time_s = start_time_s;
     return output;
 }
 

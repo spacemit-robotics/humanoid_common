@@ -9,8 +9,11 @@
 #include "brain_link.h"
 
 #include <cmath>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 
+#include "channel.h"
 #include "message_framing.h"
 
 namespace brain_link {
@@ -33,22 +36,43 @@ void CheckState(const RobotStateSample &sample) {
     }
 }
 
+constexpr std::size_t kMaxPayload = 8 * 1024 * 1024;
+
 void CheckAction(const ActionChunk &chunk) {
-    const int rows = chunk.Rows();
     if (chunk.session.empty() || !framing::ValidClock(chunk.clock) ||
-        !framing::ValidTime(chunk.observation_time) || chunk.latent_space.empty() ||
-        !std::isfinite(chunk.fps) || chunk.fps <= 0.0 ||
-        !std::isfinite(chunk.inference_ms) || chunk.inference_ms < 0.0 ||
-        chunk.latent_dim <= 0 || chunk.latent_dim > kMaxLatentDim || rows <= 0 || rows > kMaxRows ||
-        chunk.latent.size() != static_cast<std::size_t>(rows) * chunk.latent_dim ||
-        chunk.aux_dim < 0 || chunk.aux_dim > kMaxAuxiliaryJoints ||
-        chunk.aux_target_pos.size() != static_cast<std::size_t>(rows) * chunk.aux_dim ||
-        !framing::AllFinite(chunk.latent) || !framing::AllFinite(chunk.aux_target_pos)) {
-        throw std::runtime_error("invalid action chunk");
-    }
+        !framing::ValidTime(chunk.observation_time) || !framing::ValidTime(chunk.inference_ms))
+        throw std::runtime_error("invalid action envelope");
+    const auto error = chunk.reference.Validate();
+    if (!error.empty()) throw std::runtime_error(error);
+}
+
+struct Channels {
+    std::mutex mutex;
+    std::map<std::string, Transport> entries;
+};
+
+Channels &Transports() {
+    static Channels channels;
+    return channels;
 }
 
 }  // namespace
+
+void RegisterTransport(const std::string &name, Transport transport) {
+    auto &channels = Transports();
+    std::lock_guard<std::mutex> lock(channels.mutex);
+    if (name.empty() || !transport.publish || !transport.subscribe ||
+        !channels.entries.emplace(name, transport).second)
+        throw std::invalid_argument("duplicate or incomplete transport: " + name);
+}
+
+const Transport &GetTransport(const std::string &name) {
+    auto &channels = Transports();
+    std::lock_guard<std::mutex> lock(channels.mutex);
+    const auto it = channels.entries.find(name);
+    if (it == channels.entries.end()) throw std::invalid_argument("unknown brain transport: " + name);
+    return it->second;
+}
 
 std::size_t RobotStateMaxBytes() {
     return 4 + framing::kMaxHeaderBytes +
@@ -56,8 +80,7 @@ std::size_t RobotStateMaxBytes() {
 }
 
 std::size_t ActionChunkMaxBytes() {
-    return 4 + framing::kMaxHeaderBytes +
-        sizeof(float) * static_cast<std::size_t>(kMaxRows) * (kMaxLatentDim + kMaxAuxiliaryJoints);
+    return 4 + framing::kMaxHeaderBytes + kMaxPayload;
 }
 
 void Encode(const RobotStateSample &sample, std::vector<unsigned char> &packet) {
@@ -119,7 +142,7 @@ RobotStateSample DecodeRobotState(const void *data, std::size_t size) {
 
 void Encode(const ActionChunk &chunk, std::vector<unsigned char> &packet) {
     CheckAction(chunk);
-    const nlohmann::json header{
+    nlohmann::json header{
         {"version", kVersion},
         {"kind", kActionKind},
         {"clock", chunk.clock},
@@ -128,16 +151,20 @@ void Encode(const ActionChunk &chunk, std::vector<unsigned char> &packet) {
         {"instruction_sequence", chunk.instruction_sequence},
         {"observation_time", chunk.observation_time},
         {"inference_ms", chunk.inference_ms},
-        {"fps", chunk.fps},
-        {"latent_space", chunk.latent_space},
-        {"latent_dim", chunk.latent_dim},
-        {"aux_dim", chunk.aux_dim},
-        {"rows", chunk.Rows()},
     };
-    unsigned char *cursor = framing::Begin(header,
-        (chunk.latent.size() + chunk.aux_target_pos.size()) * sizeof(float), packet);
-    cursor = framing::Put(cursor, chunk.latent.data(), chunk.latent.size());
-    framing::Put(cursor, chunk.aux_target_pos.data(), chunk.aux_target_pos.size());
+    nlohmann::json metadata = nlohmann::json::object();
+    motion_reference::Bytes payload;
+    chunk.reference.Encode(metadata, payload);
+    if (payload.size() > kMaxPayload) throw std::runtime_error("reference payload exceeds limit");
+    const auto &type = *chunk.reference.Type();
+    if (&type == &motion_reference::LegacySchema()) {
+        header.update(metadata);  // Existing v1 peers read their fields at the top level.
+    } else {
+        header["reference_type"] = type.id;
+        header["metadata"] = std::move(metadata);
+    }
+    auto *dest = framing::Begin(header, payload.size(), packet);
+    framing::Put(dest, payload.data(), payload.size());
 }
 
 ActionChunk DecodeActionChunk(const void *data, std::size_t size) {
@@ -150,24 +177,11 @@ ActionChunk DecodeActionChunk(const void *data, std::size_t size) {
     chunk.instruction_sequence = header.at("instruction_sequence").get<uint64_t>();
     chunk.observation_time = header.at("observation_time").get<double>();
     chunk.inference_ms = header.at("inference_ms").get<double>();
-    chunk.fps = header.at("fps").get<double>();
-    chunk.latent_space = header.at("latent_space").get<std::string>();
-    chunk.latent_dim = header.at("latent_dim").get<int>();
-    chunk.aux_dim = header.at("aux_dim").get<int>();
-    const int rows = header.at("rows").get<int>();
-    if (chunk.latent_dim <= 0 || chunk.latent_dim > kMaxLatentDim || rows <= 0 || rows > kMaxRows ||
-        chunk.aux_dim < 0 || chunk.aux_dim > kMaxAuxiliaryJoints) {
-        throw std::runtime_error("action chunk dimensions are out of range");
-    }
-    const std::size_t latent_count = static_cast<std::size_t>(rows) * chunk.latent_dim;
-    const std::size_t aux_count = static_cast<std::size_t>(rows) * chunk.aux_dim;
-    if (parsed.payload_bytes != (latent_count + aux_count) * sizeof(float)) {
-        throw std::runtime_error("action chunk size does not match its header");
-    }
-    chunk.latent.resize(latent_count);
-    chunk.aux_target_pos.resize(aux_count);
-    const unsigned char *cursor = framing::Get(parsed.payload, chunk.latent.data(), latent_count);
-    framing::Get(cursor, chunk.aux_target_pos.data(), aux_count);
+    if (parsed.payload_bytes > kMaxPayload) throw std::runtime_error("reference payload exceeds limit");
+    const bool legacy = !header.contains("reference_type");
+    const auto &type = legacy ? motion_reference::LegacySchema()
+        : motion_reference::Lookup(header.at("reference_type").get<std::string>());
+    chunk.reference = type.decode(legacy ? header : header.at("metadata"), parsed.payload, parsed.payload_bytes);
     CheckAction(chunk);
     return chunk;
 }

@@ -123,6 +123,12 @@
             <div class="section-heading"><h2><i data-lucide="move"></i>移动操作</h2><span id="instruction-state"></span></div>
             <button id="enter-instruction" class="primary">进入移动操作</button>
             <div id="instruction-controls" hidden>
+              <div id="instruction-voice" hidden>
+                <button id="instruction-mic" type="button">
+                  <i data-lucide="mic"></i><span>按住说话</span>
+                </button>
+                <span id="instruction-transcript" role="status">对着控制板麦克风说出下方指令</span>
+              </div>
               <div id="instruction-presets"></div>
               <div class="select-row">
                 <button id="stop-instruction"><i data-lucide="square"></i>停止动作</button>

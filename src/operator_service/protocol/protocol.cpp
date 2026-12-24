@@ -28,6 +28,7 @@ Json Encode(const Planner &p) {
         result["presets"].push_back({{"key", preset.key}, {"display_name", preset.display_name},
             {"heights_cm", preset.heights_cm}});
         if (!preset.group.empty()) result["presets"].back()["group"] = preset.group;
+        if (!preset.aliases.empty()) result["presets"].back()["aliases"] = preset.aliases;
     }
     if (p.slow_limits) result["teleop"]["slow_limits"] = Encode(*p.slow_limits);
     if (p.fast_limits) result["teleop"]["fast_limits"] = Encode(*p.fast_limits);
@@ -193,7 +194,8 @@ Policy DecodePolicy(const Json &v) {
         if (limits.contains("fast_limits")) planner.fast_limits = ReadVelocity(limits.at("fast_limits"));
         for (const auto &preset : entry.value("presets", Json::array()))
             planner.presets.push_back({preset.at("key"), preset.at("display_name"),
-                preset.value("heights_cm", std::vector<int>{}), preset.value("group", "")});
+                preset.value("heights_cm", std::vector<int>{}), preset.value("group", ""),
+                preset.value("aliases", std::vector<std::string>{})});
         p.planners.push_back(std::move(planner));
     }
     p.auto_planner = v.value("auto_planner", "");

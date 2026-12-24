@@ -108,11 +108,11 @@ function scheduleReconnect() {
   reconnectDelay = Math.min(reconnectDelay * 2, 5000);
   tell("连接暂不可用，正在自动重连，无需重新扫码"); render();
 }
-function call(op, args = {}) {
+function call(op, args = {}, timeout = 2000) {
   return new Promise((resolve, reject) => {
     if (!socket || socket.readyState !== WebSocket.OPEN) { reject(new Error("连接已断开")); return; }
     const request = ++id;
-    const timer = setTimeout(() => { pending.delete(request); reject(new Error(messages.timeout)); }, 2000);
+    const timer = setTimeout(() => { pending.delete(request); reject(new Error(messages.timeout)); }, timeout);
     pending.set(request, {resolve, reject, timer});
     socket.send(JSON.stringify({v:1,id:request,op,args}));
   });
@@ -222,6 +222,78 @@ function commandProfile() {
 // Instruction mode keeps one planner session open between commands. Only exit
 // releases the planner. Never infer execution from an HTTP/WebSocket acknowledgement.
 let instructionSignature = "", resumeArgument = "";
+const mic = $("instruction-mic"), transcript = $("instruction-transcript");
+let recording = null;
+function endRecording(note) {
+  if (!recording) return;
+  clearTimeout(recording.limit);
+  recording = null;
+  mic.dataset.recording = "false";
+  mic.querySelector("span").textContent = "按住说话";
+  transcript.textContent = note;
+}
+function cancelRecording(note = "录音已取消") {
+  if (!recording) return;
+  endRecording(note);
+  if (authenticated) call("instruction_mic", {action:"cancel"}).catch(() => {});
+}
+function micAvailable() {
+  return catalog?.instruction_asr && status?.environment === "sim" && status.online && status.owns_control &&
+    status.state === "RL" && status.planner?.phase === "RUNNING" && status.planner.name === instructionPlanner()?.name &&
+    status.request?.phase !== "accepted" && !status.fault?.active && !status.fault?.latched &&
+    authenticated && !suspended && !document.hidden && document.body.dataset.mode === "control" &&
+    performance.now() - lastStatusAt < STATUS_PAUSE_MS;
+}
+mic.oncontextmenu = e => e.preventDefault();
+mic.onpointerdown = async e => {
+  if (e.button !== 0 || !e.isPrimary || recording || mic.disabled || !micAvailable()) return;
+  e.preventDefault();
+  mic.setPointerCapture(e.pointerId);
+  const run = recording = {pointer:e.pointerId, sequence:status.planner.sequence};
+  transcript.textContent = "正在打开麦克风…";
+  try {
+    await call("instruction_mic", {action:"start"}, 2500);
+    if (recording !== run) return;
+    if (!micAvailable() || run.sequence !== status.planner.sequence) return cancelRecording();
+    run.ready = true;
+    run.limit = setTimeout(() => cancelRecording("录音超时，请重试"), 7500);
+    mic.dataset.recording = "true";
+    mic.querySelector("span").textContent = "松开发送";
+    transcript.textContent = "正在录音，请说一条指令";
+  } catch {
+    if (recording === run) cancelRecording("无法录音，请检查控制板麦克风和语音服务");
+  }
+};
+mic.onpointercancel = mic.onlostpointercapture = e => {
+  if (recording?.pointer === e.pointerId) cancelRecording();
+};
+mic.onpointerup = async e => {
+  const run = recording;
+  if (!run || run.pointer !== e.pointerId) return;
+  if (!run.ready) return cancelRecording("请等麦克风就绪再说话");
+  run.pointer = null;
+  clearTimeout(run.limit);
+  mic.dataset.recording = "false";
+  mic.querySelector("span").textContent = "识别中…";
+  transcript.textContent = "正在识别";
+  try {
+    const {data} = await call("instruction_mic", {action:"finish"}, 8500);
+    if (recording !== run) return;
+    if (!micAvailable() || run.sequence !== status.planner.sequence) return endRecording("本次指令已失效");
+    const choices = instructionPlanner().presets.map(p => ({
+      key:p.key, label:p.display_name, aliases:[p.display_name, ...(p.aliases || [])]
+    }));
+    choices.push({key:"", label:"停止动作", aliases:["停", "停下", "停止", "停止动作", "停下来"]});
+    choices.push({key:resumeArgument, label:"继续", resume:true, aliases:["继续", "继续执行"]});
+    const match = window.OperatorBooth.matchStep(choices, data.text);
+    if (!match) return endRecording(data.text ? "未匹配指令 · " + data.text : "未听清，请重试");
+    if (match.resume && (!match.key || status.planner.preset_argument)) return endRecording("没有可继续的动作");
+    endRecording(data.text + " → " + match.label);
+    sendInstruction(match.key);
+  } catch {
+    if (recording === run) cancelRecording("识别失败，请重试");
+  }
+};
 function instructionPlanner() {
   return activePolicy()?.planners?.find(p => p.instruction_mode);
 }
@@ -232,6 +304,10 @@ function renderInstructions(planner, canControl, busy, actionBusy) {
   const running = engaged && current.phase === "RUNNING";
   const argument = running ? current.preset_argument || "" : "";
   const canSend = running && canControl && !busy;
+  $("instruction-voice").hidden = !running || !catalog?.instruction_asr || status?.environment !== "sim";
+  mic.disabled = !canSend || !micAvailable();
+  if (recording && (mic.disabled || recording.sequence !== current?.sequence)) cancelRecording();
+  if (!running || !canControl) transcript.textContent = "对着控制板麦克风说出下方指令";
   const signature = JSON.stringify([status?.policy, planner?.name, planner?.presets]);
   if (signature !== instructionSignature) {
     instructionSignature = signature;
@@ -272,7 +348,7 @@ function renderInstructions(planner, canControl, busy, actionBusy) {
   $("enter-instruction").hidden = !!engaged;
   $("enter-instruction").disabled = !canControl || busy || actionBusy || plannerEngaged();
   $("instruction-controls").hidden = !engaged;
-  $("stop-instruction").disabled = !canSend || !argument;
+  $("stop-instruction").disabled = !canSend || (!argument && !recording);
   $("resume-instruction").hidden = !resumeArgument || !!argument;
   $("resume-instruction").disabled = !canSend;
   $("exit-instruction").disabled = !canControl || busy || phase === "STOPPING";
@@ -282,6 +358,7 @@ function renderInstructions(planner, canControl, busy, actionBusy) {
   }
 }
 function sendInstruction(argument) {
+  cancelRecording();
   const planner = instructionPlanner();
   if (!planner || !status.owns_control || status.state !== "RL") return;
   endMotion();
@@ -888,7 +965,7 @@ $("release").onclick = () => releaseControl();
 $("policy").onchange = () => render();
 $("enter-instruction").onclick = () => sendInstruction("");
 $("stop-instruction").onclick = () => sendInstruction("");
-$("exit-instruction").onclick = () => { endMotion(); request("planner_stop"); };
+$("exit-instruction").onclick = () => { cancelRecording(); endMotion(); request("planner_stop"); };
 $("resume-instruction").onclick = () => sendInstruction(resumeArgument);
 $("planner").onchange = () => render();
 function applyPlannerPreset(useDefaultHeight) {
@@ -949,6 +1026,7 @@ window.operatorReconnect = () => {
   if (token) connect();
 };
 function suspend(reason) {
+  cancelRecording();
   updatePreview(false);
   clientEvent(reason);
   renderVoiceMonitor();
@@ -962,7 +1040,7 @@ document.addEventListener('visibilitychange', () => { if (document.hidden) suspe
 window.addEventListener('pagehide', () => suspend('pagehide'));
 window.addEventListener('pageshow', resume);
 window.addEventListener('online', resume);
-window.addEventListener('blur', () => endMotion());
+window.addEventListener('blur', () => { cancelRecording(); endMotion(); });
 window.addEventListener('error', e => clientEvent('script_error', e.message));
 window.addEventListener('unhandledrejection', e => clientEvent('promise_error', e.reason?.message || String(e.reason)));
 window.addEventListener('keydown', e => {
@@ -971,6 +1049,7 @@ window.addEventListener('keydown', e => {
   if (document.body.dataset.mode !== 'control') return;
   if (e.code === 'Space') {
     e.preventDefault();
+    cancelRecording();
     if (status?.planner?.name === instructionPlanner()?.name && !$("stop-instruction").disabled &&
         !$("instruction-panel").hidden) sendInstruction("");
     else neutralInput();

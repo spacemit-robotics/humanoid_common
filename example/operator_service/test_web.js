@@ -259,8 +259,8 @@ async function main() {
     assert.equal(run("pointers.size"), 1, "missing velocity replies must not cancel current input");
     run("call = async (op, args) => { captured.push({op,args}); return {ok:true}; };");
     const task = {...walk, name: "brain", category: "realtime", instruction_mode: true,
-        presets: [{key: "open", display_name: "开冰箱", group: "冰箱"},
-            {key: "close", display_name: "关冰箱", group: "冰箱"},
+        presets: [{key: "open", display_name: "开冰箱", group: "冰箱", aliases:["打开冰箱", "冰箱"]},
+            {key: "close", display_name: "关冰箱", group: "冰箱", aliases:["冰箱"]},
             {key: "drawer", display_name: "拉开抽屉", group: "抽屉"}]};
     render({...catalog, policies: [{...walk, planners: [task]}]});
     assert.equal(element("planner-panel").hidden, true);
@@ -276,6 +276,49 @@ async function main() {
     assert.equal(element("camera-legend").hidden, true);
     assert.equal(element("instruction-presets").children.length, 2);
     const buttons = element("instruction-presets").querySelectorAll("button");
+    const mic = element("instruction-mic");
+    assert.equal(element("instruction-voice").hidden, true);
+    context.window.OperatorBooth = {matchStep: require(path.join(root, "booth_scenes.js")).matchStep};
+    run("catalog.instruction_asr = true; render()");
+    assert.equal(element("instruction-voice").hidden, false);
+    const press = {...pointer(33, 0, 0), isPrimary:true};
+    const speak = async text => {
+        context.speech = text;
+        run(`call = async (op, args) => {
+            captured.push({op,args});
+            return {ok:true, data:{text:speech}};
+        }`);
+        await mic.onpointerdown(press);
+        assert.equal(captured.at(-1).args.action, "start");
+        await mic.onpointerup(press);
+        return captured.at(-1);
+    };
+    for (const text of ["", "不要打开冰箱", "冰箱", "开冰箱再关冰箱", "继续"])
+        assert.equal((await speak(text)).op, "instruction_mic");
+    assert.equal((await speak("打开 冰箱。")).args.argument, "open");
+    run('status.planner.preset_argument = "open"; render()');
+    assert.equal((await speak("停下！")).args.argument, "");
+    run('status.planner.preset_argument = ""; render()');
+    assert.equal((await speak("继续")).args.argument, "open");
+    for (const invalidate of ["status.owns_control=false; render()", "sendInstruction('')",
+        "status.planner.sequence=17; render()", "status.environment='real'; render()"]) {
+        await mic.onpointerdown(press);
+        let finish;
+        context.pendingTranscript = new Promise(resolve => { finish = resolve; });
+        run('call = async (op,args) => { captured.push({op,args}); return args.action === "finish" ? pendingTranscript : {}; }');
+        const result = mic.onpointerup(press);
+        run(invalidate);
+        const count = captured.length;
+        finish({data:{text:"开冰箱"}});
+        await result;
+        assert.equal(captured.length, count);
+        run('status.owns_control=true; status.environment="sim"; render()');
+    }
+    await mic.onpointerdown(press);
+    mic.onpointercancel(press);
+    assert.equal(captured.at(-1).args.action, "cancel");
+    await mic.onpointerup(press);
+    assert.equal(captured.at(-1).args.action, "cancel");
     buttons[0].onclick();
     assert.equal(captured.at(-1).args.argument, "open");
     run('status.planner.preset_argument = "open"; render()');

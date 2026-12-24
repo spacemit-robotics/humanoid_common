@@ -277,6 +277,7 @@ public:
     void Start();
     void Send(const Json &message, bool status = false);
     void SendFeedback(const std::string &message);
+    void CheckMic();
     void Stop();
     uint64_t Id() const { return id_; }
     bool AuthenticationExpired() const { return std::chrono::steady_clock::now() - created_ > std::chrono::seconds(5); }
@@ -287,6 +288,16 @@ private:
     void Preview();
     void ReplyPreview(http::status code, std::string sdp = {});
     void ReadWs();
+    void Microphone(const std::string &action, Json reply);
+    struct Recording {
+        explicit Recording(net::io_context &io) : stream(io) {}
+        beast::tcp_stream stream;
+        std::string line;
+        std::optional<uint64_t> sequence;
+        bool ready = false;
+        std::chrono::steady_clock::time_point deadline;
+    };
+    std::shared_ptr<Recording> mic_;
     void Write();
     Server &server_;
     beast::tcp_stream stream_;
@@ -369,6 +380,7 @@ public:
                 continue;
             }
             if (service.Authenticated(session->Id())) {
+                session->CheckMic();
                 if (publish_catalog)
                     session->Send({{"v", 1}, {"event", "catalog"}, {"data", service.Catalog()}});
                 if (publish)
@@ -412,6 +424,7 @@ void Session::Stop() {
     if (stopped_) return;
     stopped_ = true;
     server_.service.Disconnect(id_);
+    CheckMic();
     boost::system::error_code ec;
     auto &tcp = socket_ ? beast::get_lowest_layer(*socket_).socket() : stream_.socket();
     tcp.shutdown(Tcp::socket::shutdown_both, ec);
@@ -633,6 +646,72 @@ void Session::Download(const std::string &path, const char *type, bool apk) {
     else
         http::async_write(stream_, *serializer, std::move(complete));
 }
+// A TCP connection spans one hold only. Closing it without the explicit end
+// byte discards audio. Never block the control heartbeat on the mic or ASR.
+void Session::CheckMic() {
+    if (mic_ && (stopped_ || !mic_->sequence || std::chrono::steady_clock::now() >= mic_->deadline ||
+        mic_->sequence != server_.service.InstructionSession(id_))) {
+        mic_->stream.close();
+        mic_.reset();
+    }
+}
+void Session::Microphone(const std::string &action, Json reply) {
+    CheckMic();
+    if (action == "cancel") {
+        if (mic_) mic_->stream.close();
+        mic_.reset();
+        return Send(reply);
+    }
+    const bool start = action == "start";
+    const auto &config = server_.service.Configuration();
+    boost::system::error_code ec;
+    const auto ip = net::ip::make_address_v4(config.asr_host, ec);
+    if (ec || (start ? mic_ != nullptr : !mic_ || !mic_->ready)) {
+        reply["ok"] = false;
+        reply["code"] = "not_ready";
+        reply["message"] = "microphone not ready";
+        return Send(reply);
+    }
+    if (start) {
+        mic_ = std::make_shared<Recording>(server_.io);
+        mic_->sequence = server_.service.InstructionSession(id_);
+    }
+    auto mic = mic_;
+    mic->ready = false;
+    mic->deadline = std::chrono::steady_clock::now() + std::chrono::seconds(start ? 10 : 8);
+    mic->stream.expires_after(std::chrono::seconds(start ? 2 : 8));
+    auto done = [self = shared_from_this(), mic, start, reply = std::move(reply)](bool ok) mutable {
+        self->CheckMic();
+        if (self->mic_ != mic) return;
+        if (start) {
+            mic->ready = ok = ok && mic->line == "ready\n";
+        } else if (ok) {
+            auto data = Json::parse(mic->line, nullptr, false);
+            ok = data.contains("text") && data["text"].is_string();
+            if (ok) reply["data"]["text"] = data["text"];
+        }
+        if (!start || !ok) self->mic_.reset();
+        if (!ok) {
+            reply["ok"] = false;
+            reply["code"] = "unavailable";
+            reply["message"] = "microphone or transcription unavailable";
+        }
+        self->Send(reply);
+    };
+    mic->line = start ? config.asr_token + "\n" : "E";
+    auto write = [mic, done](boost::system::error_code error) mutable {
+        if (error) return done(false);
+        net::async_write(mic->stream, net::buffer(mic->line),
+            [mic, done](boost::system::error_code err, size_t) mutable {
+                if (err) return done(false);
+                mic->line.clear();
+                net::async_read_until(mic->stream, net::dynamic_buffer(mic->line, 1024), '\n',
+                    [done](boost::system::error_code e, size_t) mutable { done(!e); });
+            });
+    };
+    if (start) mic->stream.async_connect(Tcp::endpoint(ip, config.asr_port), std::move(write));
+    else write({});
+}
 void Session::ReadWs() {
     socket_->async_read(buffer_, [self = shared_from_this()](boost::system::error_code ec, size_t) {
         if (ec) {
@@ -649,8 +728,12 @@ void Session::ReadWs() {
             return;
         }
         try {
-            self->Send(
-                self->server_.service.Handle(self->id_, Json::parse(beast::buffers_to_string(self->buffer_.data()))));
+            auto request = Json::parse(beast::buffers_to_string(self->buffer_.data()));
+            auto reply = self->server_.service.Handle(self->id_, request);
+            if (reply.at("ok").get<bool>() && request.at("op") == "instruction_mic")
+                self->Microphone(request.at("args").at("action"), std::move(reply));
+            else
+                self->Send(reply);
         } catch (const Json::exception &) {
             self->Send({{"v", 1}, {"id", 0}, {"ok", false}, {"code", "bad_request"}, {"message", "invalid JSON"},
                 {"data", Json::object()}});

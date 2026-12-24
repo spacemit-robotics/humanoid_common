@@ -338,8 +338,15 @@ WebSocket 路径 `/api/v1/ws`；JSON UTF-8 文本，版本 `v: 1`。建立连接
 | preset | `{"name":"fast"}` | 持有者选择 slow/fast，成功后在状态和语音中确认 |
 | interaction / cancel | `{"action":"key"}` / `{}` | 开始、取消交互动作 |
 | planner / planner_stop | `{"name":"key","argument":"..."}` / `{}` | 启动、停止当前策略登记的规划器；`argument` 可省略，离线规划器用它传任务描述，最长 255 字节 |
+| instruction_mic | `{"action":"start"}`、`{"action":"finish"}` 或 `{"action":"cancel"}` | 仿真指令面板按住录音、松开转写或取消。仅在持权、RL 和指令规划器运行时可用。转写返回 `data.text`，不直接下发动作 |
 | reference_start | `{}` | 开始手动参考动作 |
 | ack | `{}` | POWER_OFF 下确认已解除的锁存故障 |
+
+可选的板端麦克风需要配置 `operator_service.instruction_asr_port` 和进程环境变量 `HUMANOID_ASR_TOKEN`。
+HMI 只向网页公布 `catalog.instruction_asr`。每次按住时，HMI 向控制机单独建立一条短连接，发送令牌行，
+收到 `ready` 后提示录音。松开时发送单字节 `E`，板端返回一行 `{"text":"..."}`。连接关闭即取消。
+语音服务不持有控制权，网页将整句与预设的 `display_name`、`aliases` 进行唯一匹配，复用同一 `planner` 请求。
+识别期间失权、离开仿真、切换指令或取消都会废弃结果。通道只用于可信专网或点对点 VPN。
 
 状态包含 `online/state/zero_ready/policy/velocity/fault/owner/owns_control/interaction/request`，
 以及 `environment`（`sim`、`real` 或 `unknown`）和 `planner`。

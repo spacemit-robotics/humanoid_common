@@ -38,6 +38,7 @@ struct PlannerPreset {
     std::string key, display_name;
     std::vector<int> heights_cm;  // Optional; the first height is the default.
     std::string group{};  // Optional heading for related instruction buttons.
+    std::vector<std::string> aliases{};  // Additional spoken forms of this instruction.
     std::string Argument(int cm) const {
         return heights_cm.empty() ? key : key + ":" + std::to_string(cm);
     }

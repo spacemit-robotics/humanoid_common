@@ -97,5 +97,5 @@ function mount(get, createButton, submit, narrate, retryTicket) {
     }};
 }
 if (typeof module !== "undefined" && module.exports) module.exports = {mount, matchStep};
-else window.OperatorBooth = {mount};
+else window.OperatorBooth = {mount, matchStep};
 })();

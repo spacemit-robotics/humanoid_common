@@ -279,6 +279,16 @@ Config LoadConfig(const std::string &path) {
     const int port = yaml.Read<int>("operator_service.port").value_or(8765);
     if (port < 1 || port > 65535) throw std::runtime_error("invalid operator port");
     c.port = static_cast<uint16_t>(port);
+    const int asr_port = yaml.Read<int>("operator_service.instruction_asr_port").value_or(0);
+    if (const char *token = std::getenv("HUMANOID_ASR_TOKEN"); asr_port && token && *token) {
+        c.asr_token = token;
+        if (asr_port < 1 || asr_port > 65535 || c.asr_token.size() < 32 || c.asr_token.size() > 128 ||
+            c.asr_token.find_first_of("\r\n") != std::string::npos)
+            throw std::runtime_error("invalid instruction ASR port or token");
+        c.asr_port = static_cast<uint16_t>(asr_port);
+        c.asr_host = yaml.Read<std::string>("transport.type").value_or("") == "udp" ?
+            yaml.Read<std::string>("transport.udp.control_ip").value_or("127.0.0.1") : "127.0.0.1";
+    }
     c.public_url = yaml.Read<std::string>("operator_service.public_url").value_or("");
     c.hotspot_profile_name = yaml.Read<std::string>("operator_service.hotspot_profile_name").value_or("");
     c.hotspot_profile_uuid = yaml.Read<std::string>("operator_service.hotspot_profile_uuid").value_or("");
@@ -436,6 +446,9 @@ Config LoadConfig(const std::string &path) {
                     throw std::runtime_error("invalid planner preset key: " + path);
                 preset.display_name = yaml.Read<std::string>(path + ".display_name").value_or(preset.key);
                 preset.group = yaml.Read<std::string>(path + ".group").value_or("");
+                if (planner.instruction_mode)
+                    preset.aliases = yaml.Read<std::vector<std::string>>(path + ".aliases").value_or(
+                        std::vector<std::string>{});
                 preset.heights_cm = yaml.Read<std::vector<int>>(path + ".heights_cm").value_or(std::vector<int>{});
                 planner.presets.push_back(std::move(preset));
             }
@@ -1157,6 +1170,17 @@ void Service::RecordVoiceEvents(const Json &events) {
     }
 }
 
+std::optional<uint64_t> Service::InstructionSession(uint64_t session) const {
+    if (!config_.asr_port || !owner_ || owner_ != session || !Online() || Now() >= lease_until_ ||
+        status_.environment != robot_base::RuntimeEnvironment::SIMULATION ||
+        status_.mode != robot_base::ControlMode::RL || fault_.active || fault_.latched ||
+        status_.planner.phase != robot_base::PlannerStatus::Phase::RUNNING || result_.phase == "accepted")
+        return std::nullopt;
+    const auto *planner = ActivePlanner(status_.planner.planner);
+    if (!planner || !planner->instruction_mode || !PlannerEnabled(planner->name)) return std::nullopt;
+    return status_.planner.sequence;
+}
+
 Json Service::StatusMessage(uint64_t session) const {
     auto message = Encode(Snapshot(session));
     if (config_.managed_motion) {
@@ -1237,6 +1261,7 @@ Json Service::Catalog() const {
         {"full_audio", config_.full_audio && !config_.trajectory_enabled},
         {"booth", {{"title", config_.booth_title}, {"steps", steps}}}, {"actions", actions}, {"teleop", teleop}, {"voice_chat_port", config_.voice_chat_port},
         {"admin_required", !config_.admin_password_hash.empty()},
+        {"instruction_asr", config_.asr_port != 0 && status_.environment == robot_base::RuntimeEnvironment::SIMULATION},
         {"preview_paths", config_.preview_paths},
         {"preview_policy", legacy_preview},
         {"environment", robot_base::RuntimeEnvironmentName(status_.environment)}};
@@ -1451,6 +1476,13 @@ Json Service::Handle(uint64_t session, const Json &request) {
         if (returning_ && !(op == "state" && (args.value("state", "") == "POWER_OFF" ||
                 args.value("state", "") == "DAMP")))
             return fail("not_ready", "waiting for smooth handover");
+        if (op == "instruction_mic") {
+            const auto action = args.value("action", "");
+            if (action != "start" && action != "finish" && action != "cancel")
+                return fail("bad_request", "unknown microphone action");
+            if (!InstructionSession(session)) return fail("not_ready", "instruction microphone unavailable");
+            return ReplyTo(id, true, "ok", "");
+        }
         if (op == "booth_voice_ticket") {
             if (!config_.trajectory_enabled || status_.mode != robot_base::ControlMode::TRAJECTORY ||
                 fault_.active || fault_.latched ||

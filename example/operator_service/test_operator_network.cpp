@@ -73,10 +73,11 @@ int main(int argc, char *argv[]) {
     }
     const auto active_state = trajectory ? "TRAJECTORY" : "RL";
     assert(setenv("XDG_RUNTIME_DIR", "/tmp", 1) == 0);
-    assert(setenv("XDG_STATE_HOME", "/tmp/operator-network-state", 1) == 0);
     char directory[] = "/tmp/operator-download-XXXXXX";
     assert(mkdtemp(directory));
-    const std::filesystem::path root(directory);
+    assert(setenv("XDG_STATE_HOME", directory, 1) == 0);
+    const auto root = std::filesystem::path(directory) / "web";
+    std::filesystem::create_directory(root);
     std::ofstream(root / "teleop.js") << "/* joystick fixture */";
     std::filesystem::create_directory(root / "downloads");
     const auto apk_path = root / "downloads/SpacemiT-Operator.apk";
@@ -114,6 +115,7 @@ int main(int argc, char *argv[]) {
         adapter["type"] = "stance_motion";
         adapter["joint_trajectory"]["catalog"] = "arm_actions";
     }
+    yaml["operator_service"]["managed_motion"] = administrator || terminal_only;
     yaml["operator_service"]["web_root"] = root.string();
     yaml["robot_base"]["robot_dir"] = "robot";
     yaml["operator_service"]["action_preview_root"] = simulation ? previews.string() : "previews";
@@ -270,6 +272,8 @@ int main(int argc, char *argv[]) {
         assert(Get(pairing.port, "/api/v1/hotspot", host).result_int() == 404);
         if (terminal_only) {
             assert(alice.PairingUrl().empty());
+            assert(!YAML::LoadFile(file)["voice_token"].as<std::string>().empty());
+            assert(!std::filesystem::exists(pairing.credential_file + ".voice"));
             for (const auto *path : {"/", "/app.js", "/teleop.js", "/api/v1/local-session", "/pairing.svg"})
                 assert(Get(pairing.port, path, host).result_int() == 404);
             assert(Get(pairing.port, apk_url, host).result_int() == 404);
@@ -311,6 +315,11 @@ int main(int argc, char *argv[]) {
             const auto bootstrap = Get(pairing.port, "/api/v1/local-session", host);
             assert(bootstrap.result_int() == 200 && bootstrap.body().find(pairing.token) != std::string::npos);
             if (administrator) {
+                const auto voice = YAML::LoadFile(file)["voice_token"].as<std::string>();
+                assert(!voice.empty() && voice == pairing.voice_token && voice != pairing.navigation_token);
+                assert(voice != pairing.token && voice != connection.token);
+                assert(bootstrap.body().find(voice) == std::string::npos);
+                assert(alice.PairingUrl().find(voice) == std::string::npos);
                 assert(pairing.token != connection.token && pairing.control_token == connection.token);
                 assert(bootstrap.body().find(connection.token) == std::string::npos);
                 operator_service::Client public_client;
@@ -332,6 +341,18 @@ int main(int argc, char *argv[]) {
             const auto saved_qr = operator_service::PairingSvg(operator_service::PairingUrl(pairing));
             operator_service::PreparePairing(&pairing);
             assert(pairing.token == saved_token);
+            if (administrator) {
+                auto fresh = operator_service::LoadConfig(config_path);
+                operator_service::PreparePairing(&fresh);
+                assert(fresh.voice_token == pairing.voice_token);
+                const auto path = fresh.credential_file + ".voice";
+                assert(std::filesystem::status(path).permissions() ==
+                    (std::filesystem::perms::owner_read | std::filesystem::perms::owner_write));
+                std::filesystem::remove(path);
+                operator_service::PreparePairing(&fresh);
+                assert(fresh.voice_token != pairing.voice_token && fresh.navigation_token == pairing.navigation_token);
+                assert(fresh.token == pairing.token && fresh.control_token == pairing.control_token);
+            }
             assert((administrator ? pairing.control_token : pairing.token) == connection.token);
             assert(operator_service::PairingSvg(operator_service::PairingUrl(pairing)) == saved_qr);
         }
@@ -391,6 +412,6 @@ int main(int argc, char *argv[]) {
     producer.join();
     kill(child, SIGTERM);
     waitpid(child, nullptr, 0);
-    std::filesystem::remove_all(root);
+    std::filesystem::remove_all(directory);
     return 0;
 }

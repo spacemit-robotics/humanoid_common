@@ -183,18 +183,17 @@ void PreparePairing(Config *config) {
         throw std::runtime_error("credential, QR and connection files must be distinct paths");
     SecureParent(config->connection_file);
     config->token = PersistentSecret(config->credential_file);
-    if (config->managed_motion) {
-        const auto path = config->credential_file + ".navigation";
+    const auto role_secret = [config](const std::string &role) {
+        const auto path = config->credential_file + "." + role;
         if (path == config->connection_file || path == config->qr_file)
-            throw std::runtime_error("navigation credential requires a separate path");
-        config->navigation_token = PersistentSecret(path);
+            throw std::runtime_error(role + " credential requires a separate path");
+        return PersistentSecret(path);
+    };
+    if (config->managed_motion) {
+        config->navigation_token = role_secret("navigation");
+        config->voice_token = role_secret("voice");
     }
-    if (!config->admin_password_hash.empty()) {
-        if (config->credential_file + ".control" == config->connection_file ||
-            config->credential_file + ".control" == config->qr_file)
-            throw std::runtime_error("control credential requires a separate path");
-        config->control_token = PersistentSecret(config->credential_file + ".control");
-    }
+    if (!config->admin_password_hash.empty()) config->control_token = role_secret("control");
     WritePrivate(config->qr_file, PairingSvg(PairingUrl(*config)), O_CREAT);
 }
 
@@ -624,12 +623,12 @@ int Run(Config config, const std::string &yaml_path) {
         config.public_url.clear();
         config.token = Secret();
         config.control_token = Secret();
+        if (config.managed_motion) {
+            config.voice_token = Secret();
+            config.navigation_token = Secret();
+        }
     } else {
         PreparePairing(&config);
-    }
-    if (config.managed_motion) {
-        config.voice_token = Secret();
-        if (config.terminal_only) config.navigation_token = Secret();
     }
     const std::string host = config.bind_address == "0.0.0.0" ? "127.0.0.1" : config.bind_address;
     ConnectionFile file(config, "ws://" + host + ":" + std::to_string(config.port));

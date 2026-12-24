@@ -216,14 +216,14 @@ motion_planners:
     hold_timeout: 0.5          # 最后一段播完后保持末行的上限 (s)，默认 0.5
     command:
       instruction_mode: true   # 可选，默认关闭。空参数等待指令，支持运行中换指令
-      presets:                 # 可选的快捷指令
-        - {key: open_door, display_name: 开门, instruction: "open the door in front of you"}
+      presets:                 # 指令模式至少提供一项，group 为可选的网页分组
+        - {key: open_door, group: 房门, display_name: 开门, instruction: "open the door in front of you"}
     # instruction: "..."       # 可选：没有预设且启动请求不带参数时使用的任务指令
 ```
 
 - 指令模式使用现有操作端的 `planner` 请求。`argument` 为空时进入或返回等待指令状态，
   此时规划器处于 `RUNNING`，本体保持待命，`plan_count` 为零，首段计时尚未开始。
-  非空参数匹配预设的 `key` 时使用对应的 `instruction`，否则作为原始文本传递（最长 255 字节）。
+  非空参数必须是当前规划器的预设 `key`，由 control 发送相应的 `instruction`。未知键在操作端拒绝。
   参数改变时撤回旧参考，按新指令重新计时和统计，丢弃前一条指令的动作段。操作端用
   `planner.preset_argument` 和 `planner.plan_count` 区分待命、等待首段和执行中。
   `planner_stop` 或失去控制权结束该模式。未配置 `command.limits` 时不接受速度指令。

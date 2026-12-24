@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # Copyright (C) 2026 SpacemiT (Hangzhou) Technology Co. Ltd.
 # SPDX-License-Identifier: Apache-2.0
-"""Read paired MuJoCo camera frames and write 640x180 BGR24 to the video encoder."""
+"""Stream either paired RGB-D panels or the original RGB camera frames to the video encoder."""
 import argparse
+import json
 import struct
 import sys
 
@@ -14,7 +15,10 @@ import zmq
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("endpoint")
+    parser.add_argument("--rgb", nargs=3, metavar=("NAME", "WIDTH", "HEIGHT"))
     args = parser.parse_args()
+    if args.rgb:
+        name, width, height = args.rgb[0], int(args.rgb[1]), int(args.rgb[2])
     cv2.setNumThreads(1)
     with zmq.Context() as context, context.socket(zmq.SUB) as sub:
         sub.setsockopt(zmq.LINGER, 0)
@@ -26,6 +30,19 @@ def main():
             if len(packet) < 4:
                 continue
             start = 4 + struct.unpack_from("<I", packet)[0]
+            if args.rgb:
+                # perception::CameraFrame already uses top-down RGB8. No flip or depth panel.
+                if start > 8196 or len(packet) != start + width * height * 3:
+                    continue
+                try:
+                    header = json.loads(packet[4:start])
+                except (ValueError, UnicodeError):
+                    continue
+                if (isinstance(header, dict) and header.get("kind") == "camera" and header.get("version") == 1
+                        and header.get("encoding") == "rgb8" and header.get("name") == name
+                        and header.get("width") == width and header.get("height") == height):
+                    sys.stdout.buffer.write(packet[start:])
+                continue
             color = start + 64 * 36 * 4
             if start > 4100 or len(packet) != color + 320 * 180 * 3:
                 continue

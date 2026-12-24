@@ -37,6 +37,7 @@ inline bool SpeedModesDiffer(const Velocity &minimum, const Velocity &maximum,
 struct PlannerPreset {
     std::string key, display_name;
     std::vector<int> heights_cm;  // Optional; the first height is the default.
+    std::string group{};  // Optional heading for related instruction buttons.
     std::string Argument(int cm) const {
         return heights_cm.empty() ? key : key + ":" + std::to_string(cm);
     }
@@ -61,7 +62,7 @@ struct Planner {
     std::optional<Velocity> slow_limits;
     std::optional<Velocity> fast_limits;
     std::vector<PlannerPreset> presets;
-    bool instruction_mode = false;  // Empty argument waits in standby. Text replaces the current instruction.
+    bool instruction_mode = false;  // Empty argument waits in standby. A preset key replaces the current instruction.
     bool HasSpeedModes() const { return SpeedModesDiffer(minimum, maximum, slow_limits, fast_limits); }
 };
 struct Policy {

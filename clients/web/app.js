@@ -236,15 +236,26 @@ function renderInstructions(planner, canControl, busy, actionBusy) {
   if (signature !== instructionSignature) {
     instructionSignature = signature;
     resumeArgument = "";
-    $("instruction").value = "";
-    $("instruction-presets").replaceChildren(...(planner?.presets || []).map(preset => {
+    const groups = new Map();
+    for (const preset of planner?.presets || []) {
+      const group = preset.group || "";
+      if (!groups.has(group)) {
+        const row = document.createElement("div");
+        if (group) {
+          const label = document.createElement("strong");
+          label.textContent = group;
+          row.append(label);
+        }
+        groups.set(group, row);
+      }
       const button = document.createElement("button");
       button.type = "button";
       button.textContent = preset.display_name || preset.key;
       button.value = preset.key;
       button.onclick = () => sendInstruction(preset.key);
-      return button;
-    }));
+      groups.get(group).append(button);
+    }
+    $("instruction-presets").replaceChildren(...groups.values());
   }
   $("instruction-panel").hidden = !planner;
   if (!planner) return;
@@ -256,18 +267,16 @@ function renderInstructions(planner, canControl, busy, actionBusy) {
     ? (!argument ? "等待指令" : current.plan_count ? "执行中" : "等待动作")
     : plannerPhases[phase] || phase;
   $("instruction-detail").textContent = running
-    ? (argument ? plannerSummary(current, preset?.display_name || argument) : "保持待命，可直接发送下一条指令")
+    ? (argument ? plannerSummary(current, preset?.display_name || argument) : "保持待命，点击预设开始动作")
     : selected && current.detail ? current.detail : plannerHints[phase] || "在当前仿真场景中操作";
   $("enter-instruction").hidden = !!engaged;
   $("enter-instruction").disabled = !canControl || busy || actionBusy || plannerEngaged();
   $("instruction-controls").hidden = !engaged;
-  $("instruction").disabled = !running || !canControl;
-  $("send-instruction").disabled = !canSend;
   $("stop-instruction").disabled = !canSend || !argument;
   $("resume-instruction").hidden = !resumeArgument || !!argument;
   $("resume-instruction").disabled = !canSend;
   $("exit-instruction").disabled = !canControl || busy || phase === "STOPPING";
-  for (const button of $("instruction-presets").children) {
+  for (const button of $("instruction-presets").querySelectorAll("button")) {
     button.disabled = !canSend;
     button.setAttribute("aria-pressed", String(argument === button.value));
   }
@@ -301,7 +310,7 @@ function controlOwnerLabel(owner, owns) {
 }
 // Only WebRTC negotiation goes through HTTP. The receive-only video track is independent of teleop.
 let previewSession = null;
-function updatePreview(active) {
+function updatePreview(active, firstPerson = false) {
   if ((previewSession?.source || false) === (active || false)) return;
   if (previewSession) {
     previewSession.replaced = !!active;
@@ -314,6 +323,11 @@ function updatePreview(active) {
     video.srcObject = null; video.hidden = true;
     return;
   }
+  $("camera-title").textContent = firstPerson ? "移动操作 · 第一视角" : "相机预览";
+  $("camera-legend").hidden = firstPerson;
+  video.width = firstPerson ? 320 : 640;
+  video.height = firstPerson ? 240 : 180;
+  video.setAttribute("aria-label", firstPerson ? "移动操作相机画面" : "彩色画面与对齐深度");
   const session = new AbortController(), ticket = previewTicket;
   session.source = active;
   previewSession = session;
@@ -413,9 +427,11 @@ function render() {
   const owns = held && !managed?.returning;
   const interrupt = managed && (managed.source === 'navigation' || managed.source === 'voice' ||
     managed.voice === 'armed');
+  const plannerView = status?.environment === 'sim' && status.planner?.phase === 'RUNNING' &&
+    catalog?.preview_paths?.[status.policy + ':' + status.planner.name];
   updatePreview(online && admin && previewTicket && !suspended && !document.hidden &&
     document.body.dataset.mode === 'control' && ['real','sim'].includes(status.environment) && status.state === 'RL' &&
-    !status.fault?.latched && catalog?.preview_paths?.[status.policy]);
+    !status.fault?.latched && (plannerView || catalog?.preview_paths?.[status.policy]), !!plannerView);
   const fault = status?.fault;
   const busy = status?.request.phase === "accepted";
   const environment = {sim:"仿真", real:"实机"}[status?.environment];
@@ -874,19 +890,6 @@ $("enter-instruction").onclick = () => sendInstruction("");
 $("stop-instruction").onclick = () => sendInstruction("");
 $("exit-instruction").onclick = () => { endMotion(); request("planner_stop"); };
 $("resume-instruction").onclick = () => sendInstruction(resumeArgument);
-$("instruction-form").onsubmit = async event => {
-  event.preventDefault();
-  const field = $("instruction");
-  const value = field.value.trim();
-  if (!value || $("send-instruction").disabled) return;
-  if (new TextEncoder().encode(value).length > 255) return tell("指令不能超过 255 字节");
-  const preset = instructionPlanner()?.presets?.find(p => p.display_name === value);
-  const stop = /^(停止|停|停止动作|stop)$/i.test(value);
-  const resume = /^(继续|resume)$/i.test(value);
-  if (resume && (!resumeArgument || $("resume-instruction").hidden)) return tell("当前没有可继续的指令");
-  const result = await sendInstruction(stop ? "" : resume ? resumeArgument : preset?.key || value);
-  if (result?.ok && field.value.trim() === value) field.value = "";
-};
 $("planner").onchange = () => render();
 function applyPlannerPreset(useDefaultHeight) {
   const name = status?.planner?.name;

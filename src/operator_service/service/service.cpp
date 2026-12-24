@@ -288,9 +288,14 @@ Config LoadConfig(const std::string &path) {
     for (size_t i = 0; yaml.Contains(preview + "sources[" + std::to_string(i) + "]"); ++i) {
         const auto key = preview + "sources[" + std::to_string(i) + "].";
         const auto policy = yaml.Read<std::string>(key + "policy").value();
-        if (policy.empty() || policy.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
-                != std::string::npos || !c.preview_paths.emplace(policy, "preview_" + policy).second)
-            throw std::runtime_error("invalid or duplicate camera preview policy");
+        const auto planner = yaml.Read<std::string>(key + "planner").value_or("");
+        constexpr auto allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
+        const auto selector = planner.empty() ? policy : policy + ":" + planner;
+        const auto path = planner.empty() ? policy : policy + "_" + planner;
+        if (policy.empty() || policy.find_first_not_of(allowed) != std::string::npos ||
+            planner.find_first_not_of(allowed) != std::string::npos ||
+            !c.preview_paths.emplace(selector, "preview_" + path).second)
+            throw std::runtime_error("invalid or duplicate camera preview source");
     }
     if (!c.preview_paths.empty()) {
         const int preview_port = yaml.Read<int>("operator_service.camera_preview.port").value_or(0);
@@ -430,6 +435,7 @@ Config LoadConfig(const std::string &path) {
                         [&](const PlannerPreset &p) { return p.key == preset.key; }))
                     throw std::runtime_error("invalid planner preset key: " + path);
                 preset.display_name = yaml.Read<std::string>(path + ".display_name").value_or(preset.key);
+                preset.group = yaml.Read<std::string>(path + ".group").value_or("");
                 preset.heights_cm = yaml.Read<std::vector<int>>(path + ".heights_cm").value_or(std::vector<int>{});
                 planner.presets.push_back(std::move(preset));
             }
@@ -1075,10 +1081,16 @@ bool Service::PreviewAuthorized(const std::string &ticket) const {
     });
 }
 std::string Service::PreviewPath() const {
-    const auto source = config_.preview_paths.find(status_.active_policy);
     if (config_.terminal_only || !Online() || fault_.latched || status_.environment == robot_base::RuntimeEnvironment::UNKNOWN ||
-        status_.mode != robot_base::ControlMode::RL || source == config_.preview_paths.end()) return {};
-    return source->second;
+        status_.mode != robot_base::ControlMode::RL) return {};
+    const auto &paths = config_.preview_paths;
+    if (status_.environment == robot_base::RuntimeEnvironment::SIMULATION &&
+        status_.planner.phase == robot_base::PlannerStatus::Phase::RUNNING) {
+        const auto source = paths.find(status_.active_policy + ":" + status_.planner.planner);
+        if (source != paths.end()) return source->second;
+    }
+    const auto source = paths.find(status_.active_policy);
+    return source == paths.end() ? std::string{} : source->second;
 }
 Status Service::Snapshot(uint64_t session) const {
     Status s;
@@ -1657,9 +1669,11 @@ Json Service::Handle(uint64_t session, const Json &request) {
                 const auto *planner = ActivePlanner(name);
                 if (!planner) return fail("bad_request", "unknown planner for the active policy");
                 if (!PlannerEnabled(name)) return fail("unavailable", EnvironmentMessage("planner " + name));
-                if (planner->instruction_mode && !argument.empty() && argument.find_first_not_of(' ') == std::string::npos)
-                    return fail("bad_request", "instruction must contain text");
-                if (!planner->instruction_mode && !planner->presets.empty()) {
+                if (planner->instruction_mode) {
+                    if (!argument.empty() && std::none_of(planner->presets.begin(), planner->presets.end(),
+                            [&](const PlannerPreset &p) { return p.key == argument; }))
+                        return fail("bad_request", "unknown instruction preset");
+                } else if (!planner->presets.empty()) {
                     if (argument.empty()) argument = planner->presets.front().DefaultArgument();
                     if (std::none_of(planner->presets.begin(), planner->presets.end(),
                             [&](const PlannerPreset &p) { return p.Accepts(argument); }))

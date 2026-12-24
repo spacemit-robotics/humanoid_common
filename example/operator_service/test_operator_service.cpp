@@ -1493,10 +1493,12 @@ void TestPlanner() {
     auto language = config;
     auto &entry = language.policies[0].planners[0];
     entry.instruction_mode = true;
-    entry.presets = {{"open", "Open", {}}};
+    entry.presets = {{"open", "Open", {}, "Fridge"}};
+    language.preview_paths = {{"track:" + entry.name, "preview_task"}};
     Service controlled(language);
     status.mode = robot_base::ControlMode::RL;
     status.active_policy = "track";
+    status.environment = robot_base::RuntimeEnvironment::SIMULATION;
     controlled.UpdateStatus(status, {});
     controlled.UpdateStatus(status, {});
     const auto peer = controlled.Open();
@@ -1504,7 +1506,9 @@ void TestPlanner() {
         return controlled.Handle(peer, {{"v", 1}, {"id", ++id}, {"op", op}, {"args", args}}).at("ok").get<bool>();
     };
     assert(invoke("hello", {{"token", config.token}}) && invoke("acquire", Json::object()));
-    assert(DecodePolicy(controlled.Catalog().at("policies")[0]).planners[0].instruction_mode);
+    const auto task = DecodePolicy(controlled.Catalog().at("policies")[0]).planners[0];
+    assert(task.instruction_mode && task.presets.front().group == "Fridge");
+    assert(controlled.PreviewPath().empty());
     assert(invoke("planner", {{"name", entry.name}}));
     assert(controlled.Command().planner.argument.empty());
     status.planner.phase = Phase::RUNNING;
@@ -1514,13 +1518,20 @@ void TestPlanner() {
     controlled.UpdateStatus(status, {});
     controlled.Tick();
     assert(!invoke("planner", {{"name", entry.name}, {"argument", "   "}}));
-    assert(invoke("planner", {{"name", entry.name}, {"argument", "close the drawer"}}));
+    assert(!invoke("planner", {{"name", entry.name}, {"argument", "close the drawer"}}));
+    assert(!invoke("planner", {{"name", entry.name}, {"argument", "开冰箱"}}));
+    assert(controlled.Command().planner.argument.empty());
+    assert(invoke("planner", {{"name", entry.name}, {"argument", "open"}}));
     status.planner.sequence = controlled.Command().planner.sequence;
     controlled.UpdateStatus(status, {});
     controlled.Tick();
-    assert(controlled.Snapshot(peer).planner.preset_argument == "close the drawer");
+    assert(controlled.Snapshot(peer).planner.preset_argument == "open");
+    assert(controlled.PreviewPath() == "preview_task");
     controlled.Disconnect(peer);
     assert(controlled.Command().planner.operation == Operation::STOP);
+    status.planner.phase = Phase::STOPPING;
+    controlled.UpdateStatus(status, {});
+    assert(controlled.PreviewPath().empty());
 }
 } // namespace
 

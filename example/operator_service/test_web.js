@@ -86,6 +86,10 @@ function element(key) {
         elements.set(key, {value: "", dataset: {}, style: {setProperty() {}},
             classList: {toggle() {}, remove() {}, add() {}},
             querySelector: part => element(`${key} ${part}`), children: [], replaceChildren(...items) { this.children = items; },
+            append(item) { this.children.push(item); },
+            querySelectorAll(selector) {
+                return this.children.flatMap(row => row.children.filter(child => child.type === selector));
+            },
             setAttribute: (name, value) => attributes.set(name, value), getAttribute: name => attributes.get(name),
                 removeAttribute: name => attributes.delete(name),
             hasPointerCapture: () => false, setPointerCapture() {}, focus() {},
@@ -94,7 +98,7 @@ function element(key) {
     return elements.get(key);
 }
 const context = vm.createContext({
-    TextEncoder,
+    AbortController, TextEncoder, setTimeout: () => {}, clearTimeout() {}, clearInterval() {},
     document: {createElement: () => element(Symbol()), body: element("body"), getElementById: element, hidden: false,
         querySelector: element, querySelectorAll: selector => {
             if (selector === '[data-state]') return ['POWER_OFF', 'DAMP', 'HOME', 'ZERO', 'RL'].map(state => {
@@ -255,41 +259,46 @@ async function main() {
     assert.equal(run("pointers.size"), 1, "missing velocity replies must not cancel current input");
     run("call = async (op, args) => { captured.push({op,args}); return {ok:true}; };");
     const task = {...walk, name: "brain", category: "realtime", instruction_mode: true,
-        presets: [{key: "open", display_name: "开冰箱"}]};
+        presets: [{key: "open", display_name: "开冰箱", group: "冰箱"},
+            {key: "close", display_name: "关冰箱", group: "冰箱"},
+            {key: "drawer", display_name: "拉开抽屉", group: "抽屉"}]};
     render({...catalog, policies: [{...walk, planners: [task]}]});
     assert.equal(element("planner-panel").hidden, true);
     assert.equal(element("instruction-panel").hidden, false);
+    run('previewTicket = "test"; status.environment = "sim"; catalog.preview_paths = {"walk:brain":"preview_walk_brain"}; render()');
+    assert.equal(run("previewSession"), null);
     element("enter-instruction").onclick();
     assert.equal(captured.at(-1).op, "planner");
     assert.equal(captured.at(-1).args.argument, "");
     run('status.planner = {phase:"RUNNING",name:"brain",preset_argument:""}; render()');
     assert.equal(element("instruction-state").textContent, "等待指令");
-    element("instruction-presets").children[0].onclick();
+    assert.equal(run("previewSession.source"), "preview_walk_brain");
+    assert.equal(element("camera-legend").hidden, true);
+    assert.equal(element("instruction-presets").children.length, 2);
+    const buttons = element("instruction-presets").querySelectorAll("button");
+    buttons[0].onclick();
     assert.equal(captured.at(-1).args.argument, "open");
     run('status.planner.preset_argument = "open"; render()');
     assert.equal(element("instruction-state").textContent, "等待动作");
-    element("instruction").value = "close the drawer";
-    await element("instruction-form").onsubmit({preventDefault() {}});
-    assert.equal(captured.at(-1).args.argument, "close the drawer");
-    run('status.planner.preset_argument = "close the drawer"; status.planner.plan_count = 2; render()');
+    buttons[1].onclick();
+    assert.equal(captured.at(-1).args.argument, "close");
+    run('status.planner.preset_argument = "close"; status.planner.plan_count = 2; render()');
     assert.equal(element("instruction-state").textContent, "执行中");
-    element("instruction").value = "停止";
-    await element("instruction-form").onsubmit({preventDefault() {}});
-    assert.equal(captured.at(-1).args.argument, "");
+    assert.equal(buttons[1].getAttribute("aria-pressed"), "true");
     element("stop-instruction").onclick();
     assert.equal(captured.at(-1).op, "planner");
     assert.equal(captured.at(-1).args.argument, "");
     run('status.planner.preset_argument = ""; render()');
     assert.equal(element("resume-instruction").hidden, false);
-    element("instruction").value = "继续";
-    await element("instruction-form").onsubmit({preventDefault() {}});
-    assert.equal(captured.at(-1).args.argument, "close the drawer");
     element("resume-instruction").onclick();
-    assert.equal(captured.at(-1).args.argument, "close the drawer");
+    assert.equal(captured.at(-1).args.argument, "close");
     element("exit-instruction").onclick();
     assert.equal(captured.at(-1).op, "planner_stop");
     run("status.owns_control = false; render()");
-    assert.equal(element("send-instruction").disabled, true);
+    assert.equal(buttons[1].disabled, true);
+    run('status.planner.phase = "STOPPING"; render()');
+    assert.equal(run("previewSession"), null);
+    assert.equal(element("camera-preview").hidden, true);
     assert.equal(element("resume-instruction").hidden, true);
     render(catalog);
     assert.equal(element("instruction-panel").hidden, true);

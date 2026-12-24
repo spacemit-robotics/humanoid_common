@@ -656,7 +656,7 @@ vla_runtime:
 control 侧在 `motion_planners` 登记一个 `latent_stream` 规划器，并写入跟踪策略的
 `policy_adapter.planners`；跟踪策略须声明相同的隐变量空间（SONIC 为 `encoder.latent_space`）。
 开启 `command.instruction_mode` 后，网页提供独立的移动操作入口。空参数进入待命或停止当前指令，
-非空参数选择预设或发送文本。退出规划器或释放控制权后交还参考。普通步态规划器的行为保持不变。
+非空参数只接受预设键。退出规划器或释放控制权后交还参考。普通步态规划器的行为保持不变。
 字段和收段规则见
 [`motion_planner/README.md`](src/behavior_manager/motion_planner/README.md#隐变量流规划器-latent_stream)。
 

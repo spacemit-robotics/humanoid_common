@@ -358,6 +358,7 @@ void TestInstructionMode() {
     const TempYaml yaml(Endpoints("instructions") +
         "    command:\n      instruction_mode: true\n      presets:\n"
         "        - {key: fridge, display_name: Fridge, instruction: open the fridge}\n"
+        "        - {key: close, display_name: Close, instruction: close the door}\n"
         "    first_chunk_timeout: 2.0\n    hold_timeout: 2.0\n");
     const auto planner = Create(yaml);
     Brain brain("instructions");
@@ -373,7 +374,7 @@ void TestInstructionMode() {
         return s.active && s.instruction == "open the fridge";
     }, "the selected preset");
     Connect(tracker, brain);
-    tracker.Argument("close the door");
+    tracker.Argument("close");
     tracker.Step();
     Require(!tracker.output, "a new instruction must immediately withdraw the previous reference");
     const auto close = WaitState(tracker, brain, [](const auto &s) {
@@ -389,7 +390,7 @@ void TestInstructionMode() {
     Require(!Deliver(tracker, brain, brain.Chunk(idle, 0.2F)), "idle must ignore even matching chunks");
     tracker.time_s += 30.0;
     tracker.Step();
-    tracker.Argument("close the door");
+    tracker.Argument("close");
     const auto resumed = WaitState(tracker, brain, [](const auto &s) { return s.active; }, "resume");
     Require(resumed.session == close.session && resumed.instruction_sequence > close.instruction_sequence,
         "resume must request a fresh result from the same session");

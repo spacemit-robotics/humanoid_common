@@ -93,6 +93,8 @@ Settings LoadSettings(const PlannerContext &context) {
         CheckInstruction(preset.instruction, path + ".instruction");
         settings.presets.push_back(std::move(preset));
     }
+    if (settings.instruction_mode && settings.presets.empty())
+        throw std::runtime_error("[motion_planner] instruction mode requires presets");
     settings.instruction = yaml.Read<std::string>(base + ".instruction").value_or("");
     if (!settings.instruction.empty()) CheckInstruction(settings.instruction, base + ".instruction");
     return settings;
@@ -237,7 +239,7 @@ private:
         return text.str();
     }
 
-    // The instruction a start argument stands for: a preset key, or the text itself.
+    // In instruction mode only a preset key can activate the stream.
     std::string Instruction(const std::string &argument) const {
         if (settings_.instruction_mode && argument.empty()) return {};
         if (!settings_.presets.empty()) {
@@ -245,7 +247,7 @@ private:
             for (const Preset &preset : settings_.presets) {
                 if (preset.key == argument) return preset.instruction;
             }
-            if (!settings_.instruction_mode) throw std::runtime_error("unknown instruction preset: " + argument);
+            throw std::runtime_error("unknown instruction preset: " + argument);
         }
         const std::string &instruction = argument.empty() ? settings_.instruction : argument;
         if (instruction.empty()) throw std::runtime_error("the start request carries no instruction");

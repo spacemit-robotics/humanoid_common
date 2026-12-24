@@ -49,17 +49,36 @@ void CheckPairingPathConflicts(operator_service::Config config, const std::files
     auto conflict = config;
     conflict.qr_file = (dir / "." / "credential.voice").string();
     assert(rejected(conflict));
-    assert(!std::filesystem::exists(base) && !std::filesystem::exists(conflict.qr_file));
+    assert(!std::filesystem::exists(dir));
+    for (const auto &path : {"credential.voice/sub/access.svg", "credential.voice/../access.svg",
+            "credential.control/qr", "connection.json.lock/qr"}) {
+        conflict.qr_file = (dir / path).string();
+        assert(rejected(conflict));
+        assert(!std::filesystem::exists(dir));
+    }
+    conflict = config;
+    conflict.credential_file = (dir / "access.svg" / "credential").string();
+    assert(rejected(conflict));
+    assert(!std::filesystem::exists(dir));
+
+    // Reject even a dangling alias that would resolve after creating dir.
+    const auto alias = dir.parent_path() / "alias";
+    std::filesystem::create_directory_symlink(dir, alias);
+    conflict = config;
+    conflict.qr_file = (alias / "." / "credential.voice").string();
+    assert(rejected(conflict));
+    assert(!std::filesystem::exists(dir));
 
     operator_service::PreparePairing(&config);
     assert(rejected(conflict));
     conflict = config;
     conflict.connection_file = (dir / "nested" / ".." / "credential.voice").string();
     assert(rejected(conflict));
-    std::filesystem::create_directory_symlink(dir, dir / "alias");
-    conflict.qr_file = (dir / "alias" / "." / "credential.navigation").string();
-    conflict.connection_file = config.connection_file;
+    conflict = config;
+    conflict.credential_file = (dir / "new" / "credential").string();
+    conflict.qr_file = (alias / "new" / "credential.navigation").string();
     assert(rejected(conflict));
+    assert(!std::filesystem::exists(dir / "new"));
     auto restart = config;
     operator_service::PreparePairing(&restart);
     assert(restart.voice_token == config.voice_token && restart.navigation_token == config.navigation_token);

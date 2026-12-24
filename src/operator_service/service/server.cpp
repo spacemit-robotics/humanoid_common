@@ -28,8 +28,11 @@
 #include <fstream>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
+#include <vector>
 
 #include "runtime_logger.h"
 #include "transport_executor.h"
@@ -96,15 +99,60 @@ void SecureParent(const std::string &path) {
         throw std::runtime_error("operator directory requires owner mode 0700");
 }
 
-// Resolve directory aliases even on first startup, when the leaf does not exist.
-// Leave the leaf untouched for the O_NOFOLLOW checks at open time.
-std::string PairingPath(const std::string &path) {
-    const std::filesystem::path file(path);
-    if (!file.has_filename() || file.filename() == "." || file.filename() == ".." ||
-        path.find('\0') != std::string::npos)
-        throw std::runtime_error("invalid operator file path");
-    SecureParent(path);
-    return (std::filesystem::canonical(file.parent_path()) / file.filename()).string();
+// Plan every file before SecureParent creates anything. A bind mount can
+// give the same directory different canonical names. Identify its entries
+// by the deepest existing directory and the remaining path components.
+void CheckPairingPaths(const std::vector<std::string> &paths) {
+    namespace fs = std::filesystem;
+    using Entry = std::tuple<dev_t, ino_t, fs::path>;
+    std::set<Entry> files, directories;
+    std::set<std::pair<dev_t, ino_t>> existing_files;
+    constexpr auto conflict = "operator files and directories must have distinct paths";
+    for (const auto &path : paths) {
+        const fs::path file(path);
+        if (!file.has_parent_path() || !file.has_filename() || file.filename() == "." || file.filename() == ".." ||
+            path.find('\0') != std::string::npos)
+            throw std::runtime_error("invalid operator file path");
+
+        const auto parent = fs::absolute(file.parent_path());
+        auto existing = parent.root_path();
+        fs::path missing;
+        const auto entry = [&](const fs::path &suffix) {
+            struct stat st {};
+            if (stat(existing.c_str(), &st) != 0 || !S_ISDIR(st.st_mode))
+                throw std::runtime_error("cannot inspect operator directory");
+            return Entry{st.st_dev, st.st_ino, suffix};
+        };
+        for (const auto &part : parent.relative_path()) {
+            if (part.empty() || part == ".") continue;
+            if (part == ".." && !missing.empty()) {
+                missing = missing.parent_path();
+            } else if (missing.empty() && fs::exists(fs::symlink_status(existing / part))) {
+                // A dangling link could start resolving as we create other parents.
+                existing /= part;
+                if (!fs::is_directory(existing)) throw std::runtime_error(conflict);
+            } else {
+                // Even a component followed by ".." must be a directory
+                // for the original path to be usable.
+                missing /= part;
+                directories.insert(entry(missing));
+            }
+        }
+        if (!files.insert(entry(missing / file.filename())).second) throw std::runtime_error(conflict);
+        if (!missing.empty()) continue;
+
+        // Files can also be mounted individually, with unrelated names.
+        struct stat leaf {};
+        if (lstat((existing / file.filename()).c_str(), &leaf) == 0) {
+            if (!S_ISREG(leaf.st_mode) || leaf.st_nlink != 1 ||
+                !existing_files.emplace(leaf.st_dev, leaf.st_ino).second)
+                throw std::runtime_error(conflict);
+        } else if (errno != ENOENT) {
+            throw std::runtime_error("cannot inspect operator file");
+        }
+    }
+    for (const auto &file : files)
+        if (directories.count(file)) throw std::runtime_error(conflict);
 }
 
 void WritePrivate(const std::string &path, const std::string &data, int flags) {
@@ -197,18 +245,20 @@ void PreparePairing(Config *config) {
         url.find_first_of("?#\r\n@ ") != std::string::npos)
         throw std::runtime_error(
             "public_url must be an HTTP origin without credentials, query or fragment");
-    const auto connection = PairingPath(config->connection_file);
-    const auto qr = PairingPath(config->qr_file);
-    const auto credential = PairingPath(config->credential_file);
+    const auto &credential = config->credential_file;
     const auto navigation = credential + ".navigation";
     const auto voice = credential + ".voice";
     const auto control = credential + ".control";
-    const auto overlaps_output = [&](const std::string &path) { return path == connection || path == qr; };
-    if (connection == qr || overlaps_output(credential) ||
-        (config->managed_motion && (overlaps_output(navigation) || overlaps_output(voice))) ||
-        (!config->admin_password_hash.empty() && overlaps_output(control)))
-        throw std::runtime_error("credential, QR and connection files must be distinct paths");
-
+    std::vector<std::string> paths{
+        config->connection_file, config->connection_file + ".lock", config->qr_file, credential};
+    if (config->managed_motion) {
+        paths.push_back(navigation);
+        paths.push_back(voice);
+    }
+    if (!config->admin_password_hash.empty()) paths.push_back(control);
+    CheckPairingPaths(paths);
+    SecureParent(config->connection_file);
+    SecureParent(config->qr_file);
     config->token = PersistentSecret(credential);
     if (config->managed_motion) {
         config->navigation_token = PersistentSecret(navigation);

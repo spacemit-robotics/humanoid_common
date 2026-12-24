@@ -91,7 +91,7 @@ const char *kMapping =
     "    - {name: gravity, source: projected_gravity}\n"
     "  action:\n"
     "    fps: 25\n"
-    "    latent: {field: token, space: space_a}\n"
+    "    latent: {field: token, space: space_a, dim: 3}\n"
     "    auxiliary:\n"
     "      - {field: left, joints: [2, 0]}\n"
     "      - {field: right, joints: [1]}\n";
@@ -117,6 +117,9 @@ void TestConfiguration() {
         "state groups must be read in order");
     Require(config.reference_type == "latent/v1" && config.convert, "the action mapping must be bound");
 
+    Require(config.reference_parameters == motion_reference::Parameters{
+        {"space", "space_a"}, {"dim", "3"}, {"aux_dim", "3"}}, "latent constraints not advertised");
+
     const BridgeConfig defaults = Load(std::string(kRobot) + Runtime("defaults") +
         "  state:\n    - {name: legs, source: joint_pos, indices: [0]}\n"
         "  action:\n    latent: {field: token, space: space_a}\n");
@@ -140,6 +143,8 @@ void TestConfiguration() {
     rejected(kRobot, "a configuration without the vla_runtime node must be rejected");
     rejected(std::string(kRobot) + "vla_runtime:\n  state_endpoint: a\n  action_endpoint: b\n" + state + action,
         "the camera endpoint is required");
+    rejected(head + state + "  action:\n    latent: {field: token, space: space_a, dim: 0}\n",
+        "invalid advertised width must be rejected");
     rejected(head + action, "state groups are required");
     rejected(head + state, "the latent field is required");
     rejected(head + "  state:\n    - {name: legs, source: joint_pos, indices: [5]}\n" + action,
@@ -228,6 +233,7 @@ void TestMapping() {
     };
     refused([](auto &other) { other.fields.erase("token"); }, "a missing latent field must be refused");
     refused([](auto &other) { other.fields["token"].pop_back(); }, "a latent without whole rows must be refused");
+    refused([](auto &other) { other.fields["token"].resize(4); }, "wrong declared width must be refused");
     refused([](auto &other) { other.fields.erase("right"); }, "a missing auxiliary field must be refused");
     refused([](auto &other) { other.fields["left"].pop_back(); }, "an auxiliary field of another width must be refused");
     refused([](auto &other) { other.steps = 0; }, "an output without steps must be refused");
@@ -386,7 +392,7 @@ void TestExchange() {
     Require(Near(call.state.at("legs")[0], call.frame_time, 0.031) && call.state.at("gravity")[2] == -1.0F,
         "the model receives the state closest to the frame");
     Require(rig.bridge->Stats().chunks == rig.model->calls.size() &&
-        std::abs(rig.bridge->Stats().last_pair_gap_s) <= 0.03, "statistics follow the exchange");
+        rig.bridge->Stats().failures == 0, "statistics follow the exchange");
 
     // The next request starts no sooner than request_gap after the previous answer.
     const auto second = rig.Exchange();
@@ -414,7 +420,7 @@ void TestExchange() {
     rig.camera_session = "camera-2";
     rig.SendFrame(rig.time - 50.0);
     rig.Spin();
-    Require(rig.model->calls.size() == count && rig.bridge->Stats().unpaired == 1,
+    Require(rig.model->calls.size() == count && !rig.Chunk() && rig.bridge->Stats().chunks == count,
         "a frame without a state near its time must be dropped");
 
     // A frame ahead of the state stream waits for the states to catch up.

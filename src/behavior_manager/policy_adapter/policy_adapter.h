@@ -352,8 +352,11 @@ struct AdapterType {
         const Config &, const rl_policy::PolicyExecutorConfig &)>;
     using Loader = std::function<void(const robot_base::YamlFile &, const std::string &base,
         const std::string &robot_dir, Config &config)>;
+    enum class Settings { Common, Legacy };
     Factory create;
-    Loader load;  // Extensions parse private settings here. Existing policies keep their shared YAML parser.
+    Loader load = {};  // Optional private settings, independent of planner support.
+    bool supports_planners = true;
+    Settings settings = Settings::Common;
 };
 
 void RegisterAdapter(const std::string &name, AdapterType type);

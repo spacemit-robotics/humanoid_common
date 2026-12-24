@@ -594,23 +594,33 @@ rl_policy:
 
 ### 大脑进程（vla_runtime）
 
-大脑进程和跟踪策略通过有版本的运动参考对接。三处扩展入口相互独立，新增实现随对应的
+大脑进程和跟踪策略通过有版本的运动参考对接。下列扩展入口相互独立，新增实现随对应的
 CMake 目标一起编译。进程启动时按名称选择实现，推理线程只调用已绑定的回调。
 
 | 要更换的部分 | 扩展入口 | 约定 |
 | --- | --- | --- |
 | 大脑算法 | [Source](src/runtime/brain/source.h) 和 `RegisterSource` | 工厂读取算法自己的配置，`Predict` 读取当前指令的状态历史，返回观测时刻与参考。无结果时返回 `nullopt` |
 | 参考格式 | [Register<T>](src/motion_reference/reference.h) | 两端链接同一类型定义，提供版本标识、校验、时效和编解码。改用新的 VLA 输出格式时通过 `RegisterOutput` 登记字段映射 |
-| 跟踪策略 | [RegisterAdapter](src/behavior_manager/policy_adapter/policy_adapter.h) 和 [Bind<T>](src/behavior_manager/motion_planner/planner_binding.h) | 工厂创建跟踪器，配置回调解析专有字段。构造 `PlannerBinding` 前绑定支持的参考类型 |
+| 跟踪策略 | [RegisterAdapter](src/behavior_manager/policy_adapter/policy_adapter.h) 和 [Bind<T>](src/behavior_manager/motion_planner/planner_binding.h) | 只需注册工厂，专有配置回调可选。构造 `PlannerBinding` 前绑定支持的参考类型 |
 | 传输方式 | [RegisterTransport](src/brain_link/channel.h) | 提供单向发布和订阅的构造函数，双方的 `transport` 默认为 `zmq` |
 
 [Session](src/runtime/brain/session.cpp) 负责状态历史、指令切换、请求间隔和结果发布。
-相机配对、模型加载和输出映射由 [VLA 实现](src/runtime/vla/vla_bridge.cpp) 负责。
-[独立扩展示例](example/runtime/test_reference_extension.cpp) 只读关节状态，通过测试专用的
-`test/target/v1` 传一个标量，覆盖了持续目标、限时目标、换指令、超时和退出。
-同一参考类型的上下游可以独立替换。若含义不同，需要显式的转换实现或能消费该格式的跟踪策略。
+只使用本体状态的算法可设置 `HUMANOID_ENABLE_BRAIN=ON`、`HUMANOID_ENABLE_PERCEPTION=OFF`。
+将算法注册源文件与 `brain_main` 目标链接即可复用同一入口。只链接一个算法时可以省略
+`brain_runtime.source`。线程配置取 `robot_base.threads.<算法名>_main`。
+[VLA 实现](src/runtime/vla/vla_bridge.cpp) 另需感知模块，自行处理相机配对、模型、回放参数和配对日志。
 
-以下是随 SDK 提供的 VLA 配置。`brain_runtime.source` 缺省为 `vla`，保留原有可执行文件名、
+[独立扩展示例](example/runtime/test_reference_extension.cpp) 只读关节状态，通过测试专用的
+`test/target/v1` 传一个标量。跟踪器在 `PrepareInputs()` 推进规划器，通过 `OnAction()` 输出结果。
+测试覆盖参考不兼容、持续目标、限时目标、换指令、超时和退出。参考含义不同时仍需转换或适配跟踪器。
+
+共用机型 YAML 时，可用 `brain_runtime.planner` 指向 `motion_planners` 下的条目。
+`SessionConfig::FromYaml` 检查两端的参考类型和传输方式。分开配置时可省略此项。
+运行中，规划器随状态发出参考类型和跟踪器在 `Bind<T>` 中声明的参数。
+大脑在首次推理前核对类型和双方都声明的参数，冲突时通过原动作通道返回原因。
+旧端未声明的参数仍在消费实际参考时校验。两端地址错误或网络不通时，仍按超时处理。
+
+以下是随 SDK 提供的 VLA 配置。保留原有可执行文件名、
 启动命令和 `vla_runtime` 配置。`latent/v1` 继续使用原版 `action_chunk` 消息头和二进制布局，
 新格式在消息头中写入 `reference_type` 和独立的 `metadata`，由注册的编解码器处理负载。
 
@@ -640,6 +650,7 @@ control_runtime ─ StateRL ─ 跟踪策略 ◄─ 隐变量段 ─ brain 规�
 ```yaml
 brain_runtime:
   source: vla
+  planner: vla            # 对应 motion_planners.vla，可选
 vla_runtime:
   reference_type: latent/v1
   camera:
@@ -660,7 +671,7 @@ vla_runtime:
     - {name: projected_gravity, source: projected_gravity}
   action:
     fps: 50               # 动作段的行频 (Hz)，默认 50
-    latent: {field: motion_token, space: sonic_v1_1}   # 作为隐变量的输出字段和隐变量空间标识
+    latent: {field: motion_token, space: sonic_v1_1, dim: 64}   # dim 可选，声明后校验模型每行宽度
     auxiliary:            # 可选：输出字段的各通道对应哪些附属关节，须把全部附属关节各覆盖一次
       - {field: left_hand_joints, joints: [0, 1, 2, 3, 4, 5, 6]}
       - {field: right_hand_joints, joints: [7, 8, 9, 10, 11, 12, 13]}

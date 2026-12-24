@@ -1944,7 +1944,8 @@ private:
         if (encoder_ && !config_.encoder.latent_space.empty()) {
             Bind<motion_reference::Latent>([this](const auto &latent, double start, bool replace, double now) {
                 return FollowLatent(latent, start, replace, now);
-            });
+            }, {{"space", config_.encoder.latent_space}, {"dim", std::to_string(config_.encoder.latent_dim)},
+                {"aux_dim", std::to_string(config_.auxiliary_joints.Count())}});
         }
         motion_planner::ReferenceSink &sink = *this;
         planner_ = std::make_unique<motion_planner::PlannerBinding>(config_.planners, sink);
@@ -2689,20 +2690,18 @@ Config LoadConfig(const std::string &yaml_path,
     if (type) {
         config.type = *type;
         const auto *entry = FindAdapter(config.type);
-        if (entry && entry->load) {
+        if (!entry) throw std::runtime_error("[policy_adapter] 不支持的 type: " + config.type);
+        if (!entry->supports_planners &&
+            (yaml.Contains(adapter_base + ".planners") || yaml.Contains(adapter_base + ".auto_planner"))) {
+            throw std::runtime_error("[policy_adapter] " + config.type + " does not support planners");
+        }
+        if (entry->settings == AdapterType::Settings::Common) {
             config.motion_fps = yaml.Read<double>(adapter_base + ".motion_fps").value_or(50.0);
             config.auxiliary_joints = robot_base::AuxiliaryJoints::FromYaml(yaml);
-            config.planners = motion_planner::LoadHostConfig(yaml_path, policy_name, robot_dir, config.motion_fps);
-            entry->load(yaml, adapter_base, robot_dir, config);
+            if (entry->supports_planners)
+                config.planners = motion_planner::LoadHostConfig(yaml_path, policy_name, robot_dir, config.motion_fps);
+            if (entry->load) entry->load(yaml, adapter_base, robot_dir, config);
             return config;
-        }
-        const bool tracking_adapter = config.type == "sonic" || config.type == "supermimic" ||
-            config.type == "bfm_zero" || config.type == "instinctmj";
-        if (!tracking_adapter &&
-            (yaml.Read<std::vector<std::string>>(adapter_base + ".planners") ||
-                yaml.Read<std::string>(adapter_base + ".auto_planner"))) {
-            throw std::runtime_error("[policy_adapter] " + adapter_base +
-                ".planners 只用于跟踪类 adapter（sonic、supermimic、bfm_zero、instinctmj）");
         }
         if (config.type == "instinctmj") {
             auto &cfg = config.instinct;
@@ -2918,7 +2917,7 @@ Config LoadConfig(const std::string &yaml_path,
             throw std::runtime_error("[policy_adapter] " + adapter_base +
                 ".planners 需要同时配置 catalog 提供待命参考");
         }
-        if (tracking_adapter && catalog && !catalog->empty()) {
+        if (entry->supports_planners && catalog && !catalog->empty()) {
             const std::string catalog_base = *catalog;
             auto &motion_catalog = config.reference_motion_catalog;
             motion_catalog.transition_duration = yaml.Read<double>(
@@ -3072,7 +3071,10 @@ Config LoadConfig(const std::string &yaml_path,
 namespace {
 
 const bool registered = [] {
-    RegisterAdapter("instinctmj", {[](const Config &cfg, const rl_policy::PolicyExecutorConfig &policy)
+    const auto builtin = [](const char *name, AdapterType::Factory create, bool supports_planners = false) {
+        RegisterAdapter(name, {std::move(create), {}, supports_planners, AdapterType::Settings::Legacy});
+    };
+    builtin("instinctmj", [](const Config &cfg, const rl_policy::PolicyExecutorConfig &policy)
             -> std::unique_ptr<PolicyAdapter> {
 #ifdef HAS_PERCEPTIVE_POLICY
         return CreateInstinctMJPolicyAdapter(cfg, policy);
@@ -3081,13 +3083,13 @@ const bool registered = [] {
         (void)policy;
         throw std::runtime_error("InstinctMJ requires perception support");
 #endif
-    }, {}});
-    RegisterAdapter("supermimic", {[](const auto &cfg, const auto &policy) {
+    }, true);
+    builtin("supermimic", [](const auto &cfg, const auto &policy) {
         return std::make_unique<SupermimicPolicyAdapter>(cfg, policy);
-    }, {}});
-    RegisterAdapter("bfm_zero", {CreateBfmZeroAdapter, {}});
-    RegisterAdapter("stance_motion", {CreateStanceMotionPolicyAdapter, {}});
-    RegisterAdapter("history_actor", {CreateHistoryActorPolicyAdapter, {}});
+    }, true);
+    builtin("bfm_zero", CreateBfmZeroAdapter, true);
+    builtin("stance_motion", CreateStanceMotionPolicyAdapter);
+    builtin("history_actor", CreateHistoryActorPolicyAdapter);
     const auto tracking = [](AdapterType::Factory factory) {
         return [factory](const Config &config, const rl_policy::PolicyExecutorConfig &policy) {
             if (config.manual_start)
@@ -3097,18 +3099,18 @@ const bool registered = [] {
             return factory(config, policy);
         };
     };
-    RegisterAdapter("joint_trajectory", {tracking(CreateJointTrajectoryPolicyAdapter), {}});
+    builtin("joint_trajectory", tracking(CreateJointTrajectoryPolicyAdapter));
     for (const auto *name : {"mjlab", "mjlab_tracking"}) {
-        RegisterAdapter(name, {[](const auto &cfg, const auto &policy) {
+        builtin(name, [](const auto &cfg, const auto &policy) {
             return std::make_unique<MjlabPolicyAdapter>(cfg, policy);
-        }, {}});
+        });
     }
-    RegisterAdapter("protomotions", {tracking([](const auto &cfg, const auto &policy) {
+    builtin("protomotions", tracking([](const auto &cfg, const auto &policy) {
         return std::make_unique<ProtomotionsPolicyAdapter>(cfg, policy);
-    }), {}});
-    RegisterAdapter("sonic", {tracking([](const auto &cfg, const auto &policy) {
+    }));
+    builtin("sonic", tracking([](const auto &cfg, const auto &policy) {
         return std::make_unique<SonicPolicyAdapter>(cfg, policy);
-    }), {}});
+    }), true);
     return true;
 }();
 

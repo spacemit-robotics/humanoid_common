@@ -25,7 +25,7 @@ namespace brain_runtime {
 namespace {
 using Clock = std::chrono::steady_clock;
 
-constexpr std::size_t kHistoryLength = 512;  // Robot states kept for pairing with a frame.
+constexpr std::size_t kHistoryLength = 512;  // Bounded history for the current instruction.
 std::string Fixed(double value, int digits) {
     std::ostringstream text;
     text << std::fixed << std::setprecision(digits) << value;
@@ -36,7 +36,11 @@ double Seconds(Clock::duration duration) { return std::chrono::duration<double>(
 
 struct Sources {
     std::mutex mutex;
-    std::map<std::string, Factory> factories;
+    struct Entry {
+        Factory factory;
+        std::string usage;
+    };
+    std::map<std::string, Entry> factories;
 };
 
 Sources &Registry() {
@@ -46,32 +50,65 @@ Sources &Registry() {
 
 }  // namespace
 
-void RegisterSource(const std::string &name, Factory factory) {
+void RegisterSource(const std::string &name, Factory factory, std::string usage) {
     auto &sources = Registry();
     std::lock_guard<std::mutex> lock(sources.mutex);
-    if (!factory || name.empty() || !sources.factories.emplace(name, std::move(factory)).second)
+    if (!factory || name.empty() ||
+        !sources.factories.emplace(name, Sources::Entry{std::move(factory), std::move(usage)}).second)
         throw std::invalid_argument("invalid or duplicate brain source: " + name);
 }
 
+std::string SourceName(const robot_base::YamlFile &yaml) {
+    auto &sources = Registry();
+    std::lock_guard<std::mutex> lock(sources.mutex);
+    const auto name = yaml.Read<std::string>("brain_runtime.source");
+    if (!name) {
+        // A single-source executable accepts configurations predating explicit selection.
+        if (sources.factories.size() == 1) return sources.factories.begin()->first;
+        throw std::invalid_argument("missing brain_runtime.source");
+    }
+    if (!sources.factories.count(*name)) throw std::invalid_argument("unknown brain source: " + *name);
+    return *name;
+}
+
+std::string SourceUsage() {
+    auto &sources = Registry();
+    std::lock_guard<std::mutex> lock(sources.mutex);
+    std::string help;
+    for (const auto &[name, entry] : sources.factories)
+        if (!entry.usage.empty()) help += "  " + name + ": " + entry.usage + "\n";
+    return help;
+}
+
 Setup LoadSource(const robot_base::YamlFile &yaml, const Options &options) {
-    const auto name = yaml.Read<std::string>("brain_runtime.source").value_or("vla");
+    const auto name = SourceName(yaml);
     Factory factory;
     {
         auto &sources = Registry();
         std::lock_guard<std::mutex> lock(sources.mutex);
-        auto entry = sources.factories.find(name);
-        if (entry == sources.factories.end()) throw std::invalid_argument("unknown brain source: " + name);
-        factory = entry->second;
+        factory = sources.factories.at(name).factory;
     }
     return factory(yaml, options);
 }
 
-SessionConfig SessionConfig::FromYaml(const robot_base::YamlFile &yaml, const std::string &base) {
+SessionConfig SessionConfig::FromYaml(const robot_base::YamlFile &yaml, const std::string &base,
+        const std::string &default_type) {
     SessionConfig config;
     config.state_endpoint = yaml.Read<std::string>(base + ".state_endpoint").value_or("");
     config.action_endpoint = yaml.Read<std::string>(base + ".action_endpoint").value_or("");
     config.transport = yaml.Read<std::string>(base + ".transport").value_or("zmq");
-    config.reference_type = yaml.Read<std::string>(base + ".reference_type").value_or("");
+    config.reference_type = yaml.Read<std::string>(base + ".reference_type").value_or(default_type);
+    if (const auto planner = yaml.Read<std::string>("brain_runtime.planner")) {
+        const auto peer = "motion_planners." + *planner;
+        if (!yaml.Contains(peer)) throw std::invalid_argument("unknown brain_runtime.planner: " + *planner);
+        const auto type = yaml.Read<std::string>(peer + ".reference_type");
+        const auto &expected = type ? *type : motion_reference::LegacySchema().id;
+        if (expected != config.reference_type)
+            throw std::invalid_argument(peer + ".reference_type mismatch: expected " + expected +
+                ", source " + config.reference_type);
+        if (yaml.Read<std::string>(peer + ".transport").value_or("zmq") != config.transport)
+            throw std::invalid_argument(peer + ".transport mismatch with " + base);
+    }
     config.request_gap_s = yaml.Read<double>(base + ".request_gap").value_or(config.request_gap_s);
     config.state_timeout_s = yaml.Read<double>(base + ".state_timeout").value_or(config.state_timeout_s);
     if (config.state_endpoint.empty() || config.action_endpoint.empty() ||
@@ -99,6 +136,31 @@ struct Session::Impl {
         runtime_logging::Log(runtime_logging::Level::kWarning, "brain: " + message);
     }
 
+    std::string Mismatch(const brain_link::RobotStateSample &sample) const {
+        if (!sample.reference_type.empty() && sample.reference_type != schema.id)
+            return "reference_type mismatch: expected " + sample.reference_type + ", source " + schema.id;
+        // Older peers may omit constraints. The consumer still validates each concrete reference.
+        for (const auto &[key, expected] : sample.reference_parameters) {
+            const auto actual = config.reference_parameters.find(key);
+            if (actual != config.reference_parameters.end() && actual->second != expected)
+                return schema.id + " " + key + " mismatch: expected " + expected + ", source " + actual->second;
+        }
+        return {};
+    }
+
+    void Reject(const brain_link::RobotStateSample &sample, const std::string &reason) {
+        Warn(warned_model, reason);
+        brain_link::ActionChunk reply;
+        reply.session = sample.session;
+        reply.clock = sample.clock;
+        reply.sequence = ++sequence;
+        reply.instruction_sequence = sample.instruction_sequence;
+        reply.observation_time = sample.time;
+        reply.rejection = reason.size() <= 1024 ? reason : "incompatible reference configuration";
+        brain_link::Encode(reply, packet);
+        actions->Send(packet.data(), packet.size());
+    }
+
     void ReceiveStates(int wait_ms) {
         int timeout_ms = wait_ms;
         while (states->Receive(message, timeout_ms)) {
@@ -108,10 +170,13 @@ struct Session::Impl {
                 // Never pair the new instruction with an observation from the previous one.
                 if (history.empty() || history.back().session != sample.session ||
                     history.back().clock != sample.clock || history.back().active != sample.active ||
-                    history.back().instruction_sequence != sample.instruction_sequence) {
+                    history.back().instruction_sequence != sample.instruction_sequence ||
+                    history.back().reference_type != sample.reference_type ||
+                    history.back().reference_parameters != sample.reference_parameters) {
                     history.clear();
                     source->Reset();
                     replied = false;
+                    mismatch = Mismatch(sample);
                 }
                 history.push_back(std::move(sample));
                 if (history.size() > kHistoryLength) history.pop_front();
@@ -126,15 +191,28 @@ struct Session::Impl {
         ReceiveStates(wait_ms);
         source->Poll();
         const auto now = Clock::now();
-        if (history.empty() || !history.back().active ||
-            Seconds(now - last_state_at) > config.state_timeout_s ||
-            (replied && Seconds(now - last_reply_at) < config.request_gap_s)) return;
+        if (history.empty() || Seconds(now - last_state_at) > config.state_timeout_s) return;
         const auto &latest = history.back();
         try {
-            auto prediction = source->Predict(history, stats);
+            // Repeat a rejection on fresh states until the subscriber is connected, even in standby.
+            if (!mismatch.empty()) {
+                if (!replied || (last_state_at > last_reply_at && Seconds(now - last_reply_at) >= 0.1)) {
+                    Reject(latest, mismatch);
+                    last_reply_at = now;
+                    replied = true;
+                }
+                return;
+            }
+            if (!latest.active || (replied && Seconds(now - last_reply_at) < config.request_gap_s)) return;
+            auto prediction = source->Predict(history);
             if (!prediction) return;
-            if (prediction->reference.Type() != &schema)
-                throw std::runtime_error("brain output differs from configured reference_type");
+            if (prediction->reference.Type() != &schema) {
+                ++stats.failures;
+                Reject(latest, "brain output differs from configured reference_type " + schema.id);
+                replied = true;
+                last_reply_at = Clock::now();
+                return;
+            }
             if (prediction->observation_time < history.front().time)
                 throw std::runtime_error("observation predates this instruction");
             brain_link::ActionChunk chunk;
@@ -149,14 +227,7 @@ struct Session::Impl {
             actions->Send(packet.data(), packet.size());
             ++stats.chunks;
             stats.last_inference_ms = chunk.inference_ms;
-            std::ostringstream row;
-            row << std::fixed << std::setprecision(6) << chunk.observation_time << ','
-                << chunk.observation_time + stats.last_pair_gap_s << ',' << stats.last_pair_gap_s
-                << ',' << std::setprecision(3) << chunk.inference_ms << ',' << chunk.reference.Schedule().samples
-                << ',' << chunk.sequence << ',' << chunk.instruction_sequence;
-            runtime_logging::RecordCsv("vla_chunks",
-                "frame_time_s,state_time_s,pair_gap_s,inference_ms,steps,chunk_sequence,instruction_sequence",
-                row.str());
+            source->OnPublished(chunk);
             if (stats.chunks == 1)
                 runtime_logging::Log(runtime_logging::Level::kInfo,
                     "brain: first action chunk, " + schema.id + ", inference " + Fixed(chunk.inference_ms, 1) + " ms");
@@ -176,6 +247,7 @@ struct Session::Impl {
     History history;
     Statistics stats;
     Clock::time_point last_state_at, last_reply_at, warned_state, warned_model;
+    std::string mismatch;
     bool replied = false;
     uint64_t sequence = 0;
     std::vector<unsigned char> message, packet;
@@ -204,8 +276,7 @@ int Session::Run(const std::function<bool()> &keep_running) {
             if (stats.chunks != reported_chunks) {
                 runtime_logging::Log(runtime_logging::Level::kInfo, "brain: " + std::to_string(stats.chunks) +
                     " chunks, " + Fixed((stats.chunks - reported_chunks) / Seconds(now - reported_at), 2) +
-                    " per second, last inference " + Fixed(stats.last_inference_ms, 1) + " ms, pair gap " +
-                    Fixed(1000.0 * stats.last_pair_gap_s, 1) + " ms, failures " +
+                    " per second, last inference " + Fixed(stats.last_inference_ms, 1) + " ms, failures " +
                     std::to_string(stats.failures));
             }
             reported_at = now;

@@ -40,7 +40,8 @@ struct StateGroup {
 
 struct ModelOutput;
 using OutputMapper = std::function<motion_reference::Reference(const ModelOutput &)>;
-using MapperFactory = std::function<OutputMapper(const robot_base::YamlFile &, const std::string &, int)>;
+using MapperFactory = std::function<OutputMapper(const robot_base::YamlFile &, const std::string &, int,
+    motion_reference::Parameters &)>;
 void RegisterOutput(const std::string &type, MapperFactory factory);
 
 struct BridgeConfig : brain_runtime::SessionConfig {

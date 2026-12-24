@@ -15,6 +15,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "brain_link.h"
 #include "robot_base.h"
@@ -31,9 +32,7 @@ struct Prediction {
 struct Statistics {
     uint64_t chunks = 0;
     uint64_t failures = 0;
-    uint64_t unpaired = 0;
     double last_inference_ms = 0;
-    double last_pair_gap_s = 0;
 };
 
 struct SessionConfig {
@@ -43,7 +42,9 @@ struct SessionConfig {
     std::string reference_type;
     double request_gap_s = 0.2;
     double state_timeout_s = 1.0;
-    static SessionConfig FromYaml(const robot_base::YamlFile &yaml, const std::string &base);
+    motion_reference::Parameters reference_parameters;
+    static SessionConfig FromYaml(const robot_base::YamlFile &yaml, const std::string &base,
+        const std::string &default_type = {});
 };
 
 class Source {
@@ -53,14 +54,12 @@ public:
     virtual void Reset() = 0;
     virtual void Poll() {}
     // Oldest first, one session and instruction. Return nullopt while waiting for new input.
-    virtual std::optional<Prediction> Predict(const History &history, Statistics &stats) = 0;
+    virtual std::optional<Prediction> Predict(const History &history) = 0;
+    virtual void OnPublished(const brain_link::ActionChunk &) {}
     virtual bool Finished() const { return false; }
 };
 
-struct Options {
-    std::string replay;
-    double replay_latency_ms = 0;
-};
+using Options = std::vector<std::string>;
 
 struct Setup {
     SessionConfig config;
@@ -68,7 +67,9 @@ struct Setup {
 };
 
 using Factory = std::function<Setup(const robot_base::YamlFile &, const Options &)>;
-void RegisterSource(const std::string &name, Factory factory);
+void RegisterSource(const std::string &name, Factory factory, std::string usage = {});
+std::string SourceName(const robot_base::YamlFile &yaml);
+std::string SourceUsage();
 Setup LoadSource(const robot_base::YamlFile &yaml, const Options &options);
 
 }  // namespace brain_runtime

@@ -47,6 +47,7 @@ struct Preset {
 struct Settings {
     const brain_link::Transport *transport = nullptr;
     const motion_reference::Schema *schema = nullptr;
+    motion_reference::Parameters reference_parameters;
     std::string state_endpoint;   // Bound here; the brain process connects.
     std::string action_endpoint;  // Bound by the brain process; connected here.
     double max_latency_s = 1.0;
@@ -70,6 +71,7 @@ Settings LoadSettings(const PlannerContext &context) {
     Settings settings;
     settings.transport = &brain_link::GetTransport(yaml.Read<std::string>(base + ".transport").value_or("zmq"));
     const auto type = yaml.Read<std::string>(base + ".reference_type");
+    settings.reference_parameters = context.reference_parameters;
     settings.schema = type ? &motion_reference::Lookup(*type) : &motion_reference::LegacySchema();
     settings.state_endpoint = yaml.Read<std::string>(base + ".state_endpoint").value_or("");
     settings.action_endpoint = yaml.Read<std::string>(base + ".action_endpoint").value_or("");
@@ -286,6 +288,8 @@ private:
         state.Reserve();
         brain_link::RobotStateSample sample;
         sample.session = session_;
+        sample.reference_type = settings_.schema->id;
+        sample.reference_parameters = settings_.reference_parameters;
         std::vector<unsigned char> packet;
         std::vector<unsigned char> message;
         uint64_t instruction_sequence = 0;
@@ -317,11 +321,11 @@ private:
                 }
                 if (instruction_valid) Publish(state, instruction_sequence, sample, packet);
             }
-            if (subscriber_->Receive(message, 2) && state.sequence != 0 && instruction_valid &&
-                sample.active) {
+            if (subscriber_->Receive(message, 2) && state.sequence != 0 && instruction_valid) {
                 try {
-                    Accept(brain_link::DecodeActionChunk(message.data(), message.size()),
-                        state, sample.clock, instruction_sequence, last_observation_s);
+                    auto chunk = brain_link::DecodeActionChunk(message.data(), message.size());
+                    if (sample.active || !chunk.rejection.empty())
+                        Accept(std::move(chunk), state, sample.clock, instruction_sequence, last_observation_s);
                 } catch (const std::exception &error) {
                     Warn(std::string("discarded an action chunk: ") + error.what());
                 }
@@ -370,10 +374,15 @@ private:
             return;
         }
         if (chunk.observation_time <= last_observation_s) return;
+        if (!chunk.rejection.empty() || chunk.reference.Type() != settings_.schema) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (mailbox_.argument_sequence != instruction_sequence || mailbox_.stopping) return;
+            failure_ = !chunk.rejection.empty() ? chunk.rejection :
+                "reference_type mismatch: expected " + settings_.schema->id + ", got " + chunk.reference.Type()->id;
+            return;
+        }
         // Row 0 belongs to the observation; rows before the current robot time have expired.
         const double age_s = state.robot_time - chunk.observation_time;
-        if (chunk.reference.Type() != settings_.schema)
-            throw std::runtime_error("unexpected reference type: " + chunk.reference.Type()->id);
         const auto timing = chunk.reference.Schedule();
         if (age_s < -kFutureToleranceS) {
             Warn("discarded an action chunk observed " + Seconds(-age_s) + " s after the latest robot state");

@@ -14,6 +14,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "motion_planner.h"
 #include "planner_host.h"
@@ -54,22 +55,26 @@ public:
     // Bind once before constructing PlannerBinding. The typed callback runs on the
     // inference thread, without deserialization, registry locks or command parsing.
     template <class T, class Handler>
-    void Bind(Handler handler) {
+    void Bind(Handler handler, motion_reference::Parameters parameters = {}) {
         const auto *schema = &motion_reference::Lookup<T>();
-        const bool added = handlers_.emplace(schema,
+        const bool added = handlers_.emplace(schema, Binding{
             [handler](const motion_reference::Reference &ref, bool replace, double now) {
                 return handler(ref.Get<T>(), ref.start_time_s, replace, now);
-            }).second;
+            }, std::move(parameters)}).second;
         if (!added) throw std::invalid_argument("duplicate reference binding: " + schema->id);
     }
 
     bool Accepts(const motion_reference::Schema *schema) const { return handlers_.count(schema) != 0; }
 
+    const motion_reference::Parameters &ParametersFor(const motion_reference::Schema *schema) const {
+        return handlers_.at(schema).parameters;
+    }
+
     std::string FollowReference(const motion_reference::Reference &ref, bool replace, double now) {
         if (ref.Empty()) return "empty reference";
         const auto it = handlers_.find(ref.Type());
         if (it == handlers_.end()) return "the tracker does not accept " + ref.Type()->id;
-        return it->second(ref, replace, now);
+        return it->second.apply(ref, replace, now);
     }
 
     /** @brief 从当前参考过渡回待命参考。 */
@@ -80,7 +85,11 @@ public:
 
 private:
     using Handler = std::function<std::string(const motion_reference::Reference &, bool, double)>;
-    std::map<const motion_reference::Schema *, Handler> handlers_;
+    struct Binding {
+        Handler apply;
+        motion_reference::Parameters parameters;
+    };
+    std::map<const motion_reference::Schema *, Binding> handlers_;
 };
 
 /**

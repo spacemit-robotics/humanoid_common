@@ -14,6 +14,7 @@
 #include <any>
 #include <cstddef>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <typeindex>
@@ -21,6 +22,9 @@
 #include <vector>
 
 namespace motion_reference {
+
+// Optional, schema-specific constraints shared before the first prediction.
+using Parameters = std::map<std::string, std::string>;
 
 using Bytes = std::vector<unsigned char>;
 

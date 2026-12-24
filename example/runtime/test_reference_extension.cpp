@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "motion_planner/planner_binding.h"
 #include "policy_adapter/policy_adapter.h"
@@ -71,8 +72,7 @@ struct WrongValue {
 class StateSource : public brain_runtime::Source {
 public:
     void Reset() override { instruction.clear(); }
-    std::optional<brain_runtime::Prediction> Predict(const brain_runtime::History &history,
-            brain_runtime::Statistics &) override {
+    std::optional<brain_runtime::Prediction> Predict(const brain_runtime::History &history) override {
         const auto &state = history.back();
         if (instruction.empty()) instruction = state.instruction;
         Require(instruction == state.instruction && history.front().instruction == instruction,
@@ -89,19 +89,26 @@ public:
 class Tracker : public adapter::PolicyAdapter, public planner::ReferenceSink {
 public:
     explicit Tracker(const adapter::Config &config) {
-        Bind<Target>([this, scale = std::any_cast<int>(config.extension)](
+        const int scale = config.extension.has_value() ? std::any_cast<int>(config.extension) : 1;
+        Bind<Target>([this, scale](
                 const Target &target, double start, bool, double now) {
             Require(start <= now, "reference starts in the future");
             value = scale * target.position;
             return std::string();
-        });
+        }, {{"unit", "ticks"}});
         binding = std::make_unique<planner::PlannerBinding>(config.planners, *this);
     }
     const char *Type() const override { return "test_tracker"; }
     void Reset(const robot_base::RobotData &) override { binding->Reset(); }
     void HandlePlannerRequest(const robot_base::PlannerRequest &r) override { binding->SetRequest(r); }
     const robot_base::PlannerStatus *PlannerStatus() const override { return &binding->Status(); }
-    void PrepareInputs(const robot_base::RobotData &, double, rl_policy::PolicyExecutor &) override {}
+    void PrepareInputs(const robot_base::RobotData &robot, double elapsed, rl_policy::PolicyExecutor &) override {
+        binding->Step(robot, {}, elapsed, false);
+    }
+    void OnAction(std::vector<double> &action) override { action.at(0) = value; }
+    void OnInferenceStopped() override { binding->Suspend(); }
+
+private:
     std::string FollowAction(const std::string &, double) override { return "unsupported"; }
     std::string FollowTrajectory(const planner::ReferenceTrajectory &, const planner::InstallReference &,
             bool, bool, double) override { return "unsupported"; }
@@ -115,12 +122,13 @@ public:
 struct Fixture {
     const std::string base = "/tmp/brain_extension_" + std::to_string(::getpid());
     const std::string path = base + ".yaml";
-    Fixture() {
+    explicit Fixture(const std::string &type = Target::kType) {
         std::ofstream out(path);
         out << "robot_base: {num_dof: 2}\n"
             "brain_runtime:\n"
             "  source: test_state\n"
-            "  reference_type: test/target/v1\n"
+            "  planner: probe\n"
+            "  reference_type: " << type << "\n"
             "  state_endpoint: ipc://" << base << ".state\n"
             "  action_endpoint: ipc://" << base << ".action\n"
             "  request_gap: 0\n"
@@ -142,22 +150,30 @@ struct Fixture {
             "  onnx_infer:\n"
             "    policies:\n"
             "      probe:\n"
-            "        policy_adapter: {type: test_tracker, scale: 3, planners: [probe]}\n";
+            "        policy_adapter: {type: test_tracker, scale: 3, planners: [probe]}\n"
+            "      plain:\n"
+            "        policy_adapter: {type: factory_only, planners: [probe]}\n"
+            "      disabled:\n"
+            "        policy_adapter: {type: no_planners, planners: [probe]}\n";
     }
     ~Fixture() {
         for (const auto *suffix : {".yaml", ".state", ".action"}) std::remove((base + suffix).c_str());
     }
 };
 
-void Exercise() {
+void Exercise(const std::string &name, int scale, const std::string &mismatch = {}) {
     Fixture files;
     const auto yaml = robot_base::YamlFile::Load(files.path);
     auto setup = brain_runtime::LoadSource(yaml, {});
     auto &source = dynamic_cast<StateSource &>(*setup.source);
+    // Simulate peers configured independently, bypassing the shared-YAML check.
+    if (mismatch == "reference_type") setup.config.reference_type = motion_reference::LegacySchema().id;
+    setup.config.reference_parameters["unit"] = mismatch == "unit" ? "radians" : "ticks";
     brain_runtime::Session session(std::move(setup));
-    auto config = adapter::LoadConfig(files.path, "probe", "");
+    auto config = adapter::LoadConfig(files.path, name, "");
     auto policy = adapter::Create(config, {});
-    auto &tracker = dynamic_cast<Tracker &>(*policy);
+    rl_policy::PolicyExecutor executor;
+    std::vector<double> action(2);
     auto invalid = config;
     invalid.planners.planners.at(0).reference_type = &motion_reference::LegacySchema();
     ExpectInvalid([&] { adapter::Create(invalid, {}); });
@@ -168,7 +184,9 @@ void Exercise() {
     policy->Reset(robot);
     auto step = [&] {
         robot.time += 0.005;
-        tracker.binding->Step(robot, {}, robot.time, false);
+        policy->PrepareInputs(robot, robot.time, executor);
+        action.assign(2, 0.0);
+        policy->OnAction(action);
         session.Spin(1);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     };
@@ -176,25 +194,37 @@ void Exercise() {
         for (int i = 0; i < 1200 && !done(); ++i) step();
         Require(done(), message);
     };
+    if (!mismatch.empty()) {
+        const bool standby = mismatch == "unit";
+        policy->HandlePlannerRequest({1, Operation::START, "probe", standby ? "" : "a"});
+        until([&] { return policy->PlannerStatus()->phase == Phase::FAILED; }, "peer mismatch not rejected");
+        Require(policy->PlannerStatus()->detail.find(mismatch + " mismatch") != std::string::npos,
+            "peer mismatch lost its diagnostic");
+        Require(source.instruction.empty() && session.Stats().chunks == 0 && session.Stats().failures == 0 &&
+            action[0] == 0, "incompatible source ran inference");
+        policy->OnInferenceStopped();
+        return;
+    }
     policy->HandlePlannerRequest({1, Operation::START, "probe", "a"});
-    until([&] { return tracker.value == 15; }, "persistent target not received");
+    until([&] { return action[0] == 5 * scale; }, "persistent target not received");
     source.send = false;
     for (int i = 0; i < 80; ++i) step();
-    Require(tracker.value == 15, "persistent target expired");
+    Require(action[0] == 5 * scale, "persistent target expired");
     policy->HandlePlannerRequest({2, Operation::START, "probe", "b"});
     step();
-    Require(tracker.value == 0, "previous instruction retained its reference");
+    Require(action[0] == 0, "previous instruction retained its reference");
     source.send = true;
-    until([&] { return tracker.value == 18; }, "timed target not received");
+    until([&] { return action[0] == 6 * scale; }, "timed target not received");
     source.send = false;
     until([&] { return policy->PlannerStatus()->phase == Phase::FAILED; }, "timed target did not expire");
-    Require(tracker.value == 0, "expired target still active");
+    Require(action[0] == 0, "expired target still active");
     source.send = true;
     policy->HandlePlannerRequest({3, Operation::START, "probe", "a"});
-    until([&] { return tracker.value == 15; }, "restart after timeout failed");
+    until([&] { return action[0] == 5 * scale; }, "restart after timeout failed");
     policy->HandlePlannerRequest({4, Operation::STOP, "", ""});
-    until([&] { return !tracker.binding->Engaged(); }, "stop failed");
-    Require(tracker.value == 0 && session.Stats().failures == 0, "stop or source failed");
+    until([&] { return policy->PlannerStatus()->phase == Phase::READY; }, "stop failed");
+    Require(action[0] == 0 && session.Stats().failures == 0, "stop or source failed");
+    policy->OnInferenceStopped();
 }
 
 }  // namespace
@@ -209,11 +239,30 @@ int main() {
         return brain_runtime::Setup{brain_runtime::SessionConfig::FromYaml(yaml, "brain_runtime"),
             std::make_unique<StateSource>()};
     });
-    adapter::RegisterAdapter("test_tracker", {
-        [](const auto &config, const auto &) { return std::make_unique<Tracker>(config); },
+    const auto create = [](const auto &config, const auto &) { return std::make_unique<Tracker>(config); };
+    adapter::RegisterAdapter("factory_only", {create});
+    adapter::RegisterAdapter("no_planners", {create, {}, false});
+    adapter::RegisterAdapter("test_tracker", {create,
         [](const robot_base::YamlFile &yaml, const auto &base, const auto &, auto &config) {
             config.extension = yaml.Read<int>(base + ".scale").value();
         }});
-    Exercise();
+    {
+        Fixture files;
+        bool rejected = false;
+        try {
+            adapter::LoadConfig(files.path, "disabled", "");
+        } catch (const std::runtime_error &error) {
+            rejected = std::string(error.what()).find("does not support planners") != std::string::npos;
+        }
+        Require(rejected, "an adapter must be able to decline planner requests");
+    }
+    {
+        Fixture files(motion_reference::LegacySchema().id);
+        ExpectInvalid([&] { brain_runtime::LoadSource(robot_base::YamlFile::Load(files.path), {}); });
+    }
+    Exercise("plain", 1, "reference_type");
+    Exercise("probe", 3, "unit");
+    Exercise("plain", 1);
+    Exercise("probe", 3);
     return 0;
 }

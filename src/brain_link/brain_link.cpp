@@ -42,6 +42,11 @@ void CheckAction(const ActionChunk &chunk) {
     if (chunk.session.empty() || !framing::ValidClock(chunk.clock) ||
         !framing::ValidTime(chunk.observation_time) || !framing::ValidTime(chunk.inference_ms))
         throw std::runtime_error("invalid action envelope");
+    if (!chunk.rejection.empty()) {
+        if (!chunk.reference.Empty() || chunk.rejection.size() > 1024)
+            throw std::runtime_error("invalid brain rejection");
+        return;
+    }
     const auto error = chunk.reference.Validate();
     if (!error.empty()) throw std::runtime_error(error);
 }
@@ -85,7 +90,7 @@ std::size_t ActionChunkMaxBytes() {
 
 void Encode(const RobotStateSample &sample, std::vector<unsigned char> &packet) {
     CheckState(sample);
-    const nlohmann::json header{
+    nlohmann::json header{
         {"version", kVersion},
         {"kind", kStateKind},
         {"clock", sample.clock},
@@ -98,6 +103,8 @@ void Encode(const RobotStateSample &sample, std::vector<unsigned char> &packet) 
         {"num_dof", sample.joint_pos.size()},
         {"num_aux", sample.aux_joint_pos.size()},
     };
+    if (!sample.reference_type.empty()) header["reference_type"] = sample.reference_type;
+    if (!sample.reference_parameters.empty()) header["reference_parameters"] = sample.reference_parameters;
     const std::size_t count = 2 * sample.joint_pos.size() + sample.aux_joint_pos.size() + 4 + 3;
     unsigned char *cursor = framing::Begin(header, count * sizeof(double), packet);
     cursor = framing::Put(cursor, sample.joint_pos.data(), sample.joint_pos.size());
@@ -118,6 +125,8 @@ RobotStateSample DecodeRobotState(const void *data, std::size_t size) {
     sample.active = header.at("active").get<bool>();
     sample.instruction_sequence = header.at("instruction_sequence").get<uint64_t>();
     sample.instruction = header.at("instruction").get<std::string>();
+    sample.reference_type = header.value("reference_type", std::string{});
+    sample.reference_parameters = header.value("reference_parameters", motion_reference::Parameters{});
     const int num_dof = header.at("num_dof").get<int>();
     const int num_aux = header.at("num_aux").get<int>();
     if (num_dof <= 0 || num_dof > kMaxJoints || num_aux < 0 || num_aux > kMaxAuxiliaryJoints) {
@@ -152,6 +161,11 @@ void Encode(const ActionChunk &chunk, std::vector<unsigned char> &packet) {
         {"observation_time", chunk.observation_time},
         {"inference_ms", chunk.inference_ms},
     };
+    if (!chunk.rejection.empty()) {
+        header["rejection"] = chunk.rejection;
+        framing::Begin(header, 0, packet);
+        return;
+    }
     nlohmann::json metadata = nlohmann::json::object();
     motion_reference::Bytes payload;
     chunk.reference.Encode(metadata, payload);
@@ -178,6 +192,13 @@ ActionChunk DecodeActionChunk(const void *data, std::size_t size) {
     chunk.observation_time = header.at("observation_time").get<double>();
     chunk.inference_ms = header.at("inference_ms").get<double>();
     if (parsed.payload_bytes > kMaxPayload) throw std::runtime_error("reference payload exceeds limit");
+    if (header.contains("rejection")) {
+        chunk.rejection = header.at("rejection").get<std::string>();
+        if (chunk.rejection.empty() || parsed.payload_bytes || header.contains("reference_type"))
+            throw std::runtime_error("invalid brain rejection");
+        CheckAction(chunk);
+        return chunk;
+    }
     const bool legacy = !header.contains("reference_type");
     const auto &type = legacy ? motion_reference::LegacySchema()
         : motion_reference::Lookup(header.at("reference_type").get<std::string>());

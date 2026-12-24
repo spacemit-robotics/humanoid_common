@@ -303,6 +303,11 @@ void TestExchange() {
     ignored([](auto &other) { other.session = "another-run"; }, "a chunk of another run must be ignored");
     ignored([](auto &other) { other.instruction_sequence += 1; },
         "a chunk for another instruction must be ignored");
+    ignored([](auto &other) {
+        other.reference = {};
+        other.rejection = "stale rejection";
+        other.instruction_sequence += 1;
+    }, "a rejection for another instruction must be ignored");
     ignored([](auto &other) { other.clock = "robot"; }, "a chunk on another clock must be ignored");
     ignored([&](auto &other) { other.observation_time = chunk.observation_time; },
         "a chunk that is not newer than the accepted one must be ignored");

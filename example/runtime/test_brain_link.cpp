@@ -126,6 +126,15 @@ void RobotStateTest() {
         decoded.joint_vel == sample.joint_vel && decoded.aux_joint_pos == sample.aux_joint_pos &&
         decoded.base_quat == sample.base_quat && decoded.gyro == sample.gyro, "robot state round trip");
 
+    Require(decoded.reference_type.empty() && decoded.reference_parameters.empty(), "legacy state has no constraints");
+    auto constrained = sample;
+    constrained.reference_type = "latent/v1";
+    constrained.reference_parameters = {{"space", "space_a"}, {"dim", "4"}};
+    brain_link::Encode(constrained, packet);
+    const auto peer = brain_link::DecodeRobotState(packet.data(), packet.size());
+    Require(peer.reference_type == constrained.reference_type &&
+        peer.reference_parameters == constrained.reference_parameters, "tracker constraints round trip");
+
     brain_link::RobotStateSample plain = sample;
     plain.aux_joint_pos.clear();
     plain.instruction.clear();
@@ -202,6 +211,19 @@ void ActionChunkTest() {
         result.dim == 4 && result.aux_dim == 2 && result.RowCount() == 5 &&
         result.values == data.values && result.aux_target_pos == data.aux_target_pos,
         "action chunk round trip");
+
+    auto rejection = chunk;
+    rejection.rejection = "incompatible reference";
+    Require(Throws([&] { brain_link::Encode(rejection, packet); }), "an error cannot carry a reference");
+    rejection.reference = {};
+    brain_link::Encode(rejection, packet);
+    const auto error = brain_link::DecodeActionChunk(packet.data(), packet.size());
+    Require(error.reference.Empty() && error.rejection == rejection.rejection &&
+        error.instruction_sequence == chunk.instruction_sequence && error.session == chunk.session,
+        "session-scoped rejection round trip");
+    packet.push_back(1);
+    Require(Throws([&] { brain_link::DecodeActionChunk(packet.data(), packet.size()); }),
+        "an error must reject extra payload");
 
     const brain_link::ActionChunk body_only = MakeChunk(3, 8, 0);
     brain_link::Encode(body_only, packet);

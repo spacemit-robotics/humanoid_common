@@ -28,6 +28,7 @@ struct Mapping {
     std::string latent_field;
     std::string latent_space;
     std::vector<AuxiliaryField> auxiliary;
+    int dim = 0;
     int aux_dim = 0;
 };
 
@@ -46,6 +47,7 @@ motion_reference::Reference Convert(const Mapping &config, const ModelOutput &ou
     chunk.fps = config.fps;
     chunk.space = config.latent_space;
     chunk.dim = static_cast<int>(latent->second.size() / steps);
+    if (config.dim && chunk.dim != config.dim) throw std::runtime_error("model latent dimension mismatch");
     chunk.values = latent->second;
     chunk.aux_dim = config.aux_dim;
     chunk.aux_target_pos.assign(steps * static_cast<std::size_t>(config.aux_dim), 0.0F);
@@ -66,11 +68,19 @@ motion_reference::Reference Convert(const Mapping &config, const ModelOutput &ou
     return motion_reference::Reference::Make(std::move(chunk));
 }
 
-OutputMapper Load(const robot_base::YamlFile &yaml, const std::string &base, int num_aux) {
+OutputMapper Load(const robot_base::YamlFile &yaml, const std::string &base, int num_aux,
+        motion_reference::Parameters &parameters) {
     Mapping config;
     config.fps = Positive(yaml, base + ".action.fps", config.fps);
     config.latent_field = Required(yaml, base + ".action.latent.field");
     config.latent_space = Required(yaml, base + ".action.latent.space");
+    parameters["space"] = config.latent_space;
+    const auto dim = base + ".action.latent.dim";
+    if (yaml.Contains(dim)) {
+        config.dim = yaml.Read<int>(dim).value_or(0);
+        if (config.dim < 1 || config.dim > motion_reference::Latent::kMaxDim) Invalid(dim, "invalid width");
+        parameters["dim"] = std::to_string(config.dim);
+    }
     std::vector<int> covered;
     for (std::size_t i = 0; yaml.Contains(base + ".action.auxiliary[" + std::to_string(i) + "]"); ++i) {
         const std::string path = base + ".action.auxiliary[" + std::to_string(i) + "]";
@@ -90,6 +100,7 @@ OutputMapper Load(const robot_base::YamlFile &yaml, const std::string &base, int
             }
         }
         config.aux_dim = num_aux;
+        parameters["aux_dim"] = std::to_string(num_aux);
     }
     return [config = std::move(config)](const ModelOutput &output) { return Convert(config, output); };
 }

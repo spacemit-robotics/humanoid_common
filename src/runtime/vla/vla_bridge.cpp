@@ -84,8 +84,8 @@ BridgeConfig BridgeConfig::FromYaml(const robot_base::YamlFile &yaml) {
     BridgeConfig config;
     config.camera_endpoint = Required(yaml, base + ".camera.endpoint");
     config.model_camera = Required(yaml, base + ".camera.model_input");
-    static_cast<brain_runtime::SessionConfig &>(config) = brain_runtime::SessionConfig::FromYaml(yaml, base);
-    if (config.reference_type.empty()) config.reference_type = motion_reference::LegacySchema().id;
+    static_cast<brain_runtime::SessionConfig &>(config) =
+        brain_runtime::SessionConfig::FromYaml(yaml, base, motion_reference::LegacySchema().id);
     config.pair_tolerance_s = Positive(yaml, base + ".pair_tolerance", config.pair_tolerance_s);
 
     const int num_dof = yaml.Read<int>("robot_base.num_dof").value_or(0);
@@ -119,7 +119,7 @@ BridgeConfig BridgeConfig::FromYaml(const robot_base::YamlFile &yaml) {
 
     const auto mapper = Mappers().find(config.reference_type);
     if (mapper == Mappers().end()) Invalid(base + ".reference_type", "no mapper for " + config.reference_type);
-    config.convert = mapper->second(yaml, base, num_aux);
+    config.convert = mapper->second(yaml, base, num_aux, config.reference_parameters);
     return config;
 }
 
@@ -199,8 +199,7 @@ struct VlaSource final : brain_runtime::Source {
         return nullptr;
     }
 
-    std::optional<brain_runtime::Prediction> Predict(const brain_runtime::History &history,
-            brain_runtime::Statistics &stats) override {
+    std::optional<brain_runtime::Prediction> Predict(const brain_runtime::History &history) override {
         const auto now = Clock::now();
         if (!frame) {
             if (Seconds(now - frame_seen_at) > 2.0) {
@@ -222,7 +221,6 @@ struct VlaSource final : brain_runtime::Source {
         // An image queued before the instruction can still fall inside
         // pair_tolerance. It has no matching state in this interval.
         if (frame->time < history.front().time) {
-            ++stats.unpaired;
             frame.reset();
             return std::nullopt;
         }
@@ -236,7 +234,6 @@ struct VlaSource final : brain_runtime::Source {
                 }
                 return std::nullopt;
             }
-            ++stats.unpaired;
             Warn(warned_pair, "no robot state within " + Fixed(config.pair_tolerance_s, 3) +
                 " s of the camera frame at " + Fixed(frame->time, 3) + " s");
             frame.reset();
@@ -247,12 +244,24 @@ struct VlaSource final : brain_runtime::Source {
         frame.reset();
         used_session = input_frame.session;
         used_time = input_frame.time;
-        stats.last_pair_gap_s = paired->time - input_frame.time;
+        last_pair_gap_s = paired->time - input_frame.time;
         BuildModelState(config, *paired, model_state);
         const ModelInput input{input_frame, config.model_camera, model_state, latest.instruction};
         return brain_runtime::Prediction{input_frame.time, config.convert(model->Predict(input))};
     }
 
+    void OnPublished(const brain_link::ActionChunk &chunk) override {
+        std::ostringstream row;
+        row << std::fixed << std::setprecision(6) << chunk.observation_time << ','
+            << chunk.observation_time + last_pair_gap_s << ',' << last_pair_gap_s
+            << ',' << std::setprecision(3) << chunk.inference_ms << ',' << chunk.reference.Schedule().samples
+            << ',' << chunk.sequence << ',' << chunk.instruction_sequence;
+        runtime_logging::RecordCsv("vla_chunks",
+            "frame_time_s,state_time_s,pair_gap_s,inference_ms,steps,chunk_sequence,instruction_sequence",
+            row.str());
+    }
+
+    double last_pair_gap_s = 0;
     BridgeConfig config;
     std::unique_ptr<ActionModel> model;
     perception::CameraInput camera;
@@ -267,12 +276,31 @@ struct VlaSource final : brain_runtime::Source {
 
 const bool registered = [] {
     brain_runtime::RegisterSource("vla", [](const auto &yaml, const auto &options) {
+        std::string replay;
+        double replay_latency_ms = 0.0;
+        bool latency_given = false;
+        for (std::size_t i = 0; i < options.size(); ++i) {
+            const std::string option = options[i];
+            if (option == "--replay" && i + 1 < options.size() && replay.empty()) {
+                replay = options[++i];
+            } else if (option == "--replay-latency" && i + 1 < options.size() && !latency_given) {
+                std::size_t parsed = 0;
+                const std::string value = options[++i];
+                replay_latency_ms = std::stod(value, &parsed);
+                if (parsed != value.size()) throw std::runtime_error("invalid --replay-latency: " + value);
+                latency_given = true;
+            } else {
+                throw std::runtime_error("unexpected option: " + option);
+            }
+        }
+        if (latency_given && replay.empty()) throw std::runtime_error("--replay-latency needs --replay");
+
         auto config = BridgeConfig::FromYaml(yaml);
-        auto model = options.replay.empty() ? LoadInferenceModel(yaml)
-            : LoadReplayModel(options.replay, options.replay_latency_ms);
-        if (options.replay.empty()) WarmupInferenceModel(yaml, config, *model);
+        auto model = replay.empty() ? LoadInferenceModel(yaml)
+            : LoadReplayModel(replay, replay_latency_ms);
+        if (replay.empty()) WarmupInferenceModel(yaml, config, *model);
         return MakeSource(std::move(config), std::move(model));
-    });
+    }, "[--replay FILE.npz [--replay-latency MS]]");
     return true;
 }();
 

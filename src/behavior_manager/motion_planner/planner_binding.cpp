@@ -16,9 +16,10 @@ namespace behavior_manager {
 namespace motion_planner {
 
 static HostConfig CheckBindings(HostConfig config, const ReferenceSink &sink) {
-    for (const auto &entry : config.planners) {
+    for (auto &entry : config.planners) {
         if (entry.reference_type && !sink.Accepts(entry.reference_type))
             throw std::invalid_argument("tracker cannot consume " + entry.reference_type->id + " from " + entry.name);
+        if (entry.reference_type) entry.context.reference_parameters = sink.ParametersFor(entry.reference_type);
     }
     return config;
 }

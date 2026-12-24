@@ -5,8 +5,8 @@
  * @file brain_link.h
  * @brief control 进程与大脑进程之间的两种消息：机器人状态和动作段
  *
- * control 在跟踪策略运行期间发布机器人状态和当前任务指令；大脑进程把状态与相机帧
- * 按时间配对后推理，发布一段动作。两个方向各用一条单向通道，任何一端可以单独重启。
+ * control 发布机器人状态、当前指令和跟踪器的参考要求。大脑返回运动参考或不兼容的原因。
+ * 两个方向各用一条单向通道，任何一端可以单独重启。
  */
 
 #ifndef BRAIN_LINK_H
@@ -40,6 +40,8 @@ struct RobotStateSample {
     std::vector<double> aux_joint_pos;  ///< 附属关节位置 (rad)，顺序同 robot_base.auxiliary_joints.names
     std::array<double, 4> base_quat{1.0, 0.0, 0.0, 0.0};  ///< 基座姿态 (w, x, y, z)
     std::array<double, 3> gyro{};       ///< 基座角速度 (rad/s)
+    std::string reference_type;  ///< 旧发布端留空
+    motion_reference::Parameters reference_parameters;
 };
 
 /** @brief 大脑进程发给 control 的一段动作 */
@@ -51,6 +53,7 @@ struct ActionChunk {
     double observation_time = 0.0;      ///< 观测采集时刻 (s)；第 0 行对应该时刻
     double inference_ms = 0.0;          ///< 本次推理耗时 (ms)
     motion_reference::Reference reference;
+    std::string rejection;  ///< 非空时只传拒绝原因，不含动作
 };
 
 /** @brief 状态消息的字节上限，供订阅端设置接收限制。 */

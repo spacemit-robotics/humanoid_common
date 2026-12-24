@@ -198,11 +198,17 @@ flowchart TD
 
 `brain` 是实时规划器。它向大脑进程发布机器人状态和任务指令，接收运动参考。
 两个方向各用一条发布/订阅通道，对端未启动或中途重启时规划器不阻塞。
-当前由 `HUMANOID_ENABLE_PERCEPTION` 启用构建。旧机型的 `latent_stream` 仍可用，
-未指定 `reference_type` 时沿用 `latent/v1`。
+构建由 `HUMANOID_ENABLE_BRAIN` 控制，默认沿用 `HUMANOID_ENABLE_PERCEPTION` 的开关值。
+旧机型的 `latent_stream` 仍可用，未指定 `reference_type` 时沿用 `latent/v1`。
 
-显式指定 `reference_type` 时，构造 `PlannerBinding` 会核对跟踪器已绑定该类型。
-两端独立启动，跨进程收到版本不明、格式不符或过期的包时丢弃，沿用接收超时处理。
+跟踪器注册时默认支持规划器。无需私有配置的实现只需提供工厂，禁用规划器可将
+`AdapterType::supports_planners` 设为 `false`。构造 `PlannerBinding` 时会核对跟踪器绑定的参考类型。
+`Bind<T>(回调, 参数表)` 可声明该类型的约束，例如 SONIC 的隐变量空间、维度和附属关节数。
+参数名和字符串值由对应参考格式约定，规划器负责转发。
+
+大脑在待命时也核对类型和双方声明的参数。发现冲突时返回带会话和指令序号的拒绝原因。
+规划器将本轮的拒绝原因写入 `PlannerStatus.detail`，进入 `FAILED` 并交还参考。
+旧指令的拒绝消息、过期的动作段和无法解码的包会被丢弃。
 `max_latency` 和类型声明的 `max_age` 共同限制首次接收的时延，取更小值。
 `duration` 是从观测时刻起算的有效时长。持续目标的时长为正无穷，不触发末段超时，
 直到被替换、撤回或显式停止。需要持续刷新才能安全执行的参考应设有限时长。

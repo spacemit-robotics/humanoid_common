@@ -314,6 +314,58 @@ rl_policy:
     }
 }
 
+void TestVoiceMonitor() {
+    using namespace operator_service;  // NOLINT(build/namespaces)
+    Config config;
+    config.managed_motion = true;
+    config.token = "paired";
+    config.admin_password_hash = "pbkdf2-sha256:100000:00112233445566778899aabbccddeeff:"
+        "ce640bcfa4ac6c9479894ecb9990fe597e6f6e4f6878e84ebbcce384bbb4f7b2";
+    config.control_token = "admin";
+    config.voice_token = "voice";
+    config.navigation_token = "nav";
+    Service service(config);
+    uint64_t id = 0;
+    const auto call = [&](uint64_t session, const std::string &op, const Json &args) {
+        return service.Handle(session, {{"v", 1}, {"id", ++id}, {"op", op}, {"args", args}}).at("ok").get<bool>();
+    };
+    const auto connect = [&](const std::string &token, bool monitor = true) {
+        const auto session = service.Open();
+        assert(call(session, "hello", {{"token", token}, {"voice_monitor", monitor}}));
+        return session;
+    };
+    const auto web = connect("admin"), legacy = connect("admin", false), guest = connect("paired");
+    const auto voice = connect("voice"), other = connect("voice"), nav = connect("nav");
+    const auto auth = [&](uint64_t session) { return service.StatusMessage(session).at("automation"); };
+    const auto events = [&] { return auth(web).at("voice_activity"); };
+    assert(!auth(web).contains("voice_activity"));
+    assert(call(voice, "voice_register", {{"policies", {"walk"}}}));
+    const auto original = auth(web);
+    const Json heard = {{"kind", "heard"}, {"text", "握手"}};
+    const Json report = {{"voice_events", Json::array({heard})}};
+    for (auto sender : {web, other, nav}) assert(call(sender, "status", report));
+    assert(events().empty());
+    assert(call(voice, "status", report));
+    assert(events() == Json::array({heard}));
+    for (auto viewer : {legacy, guest, voice, other, nav}) assert(!auth(viewer).contains("voice_activity"));
+    assert(call(voice, "status", {{"voice_events", Json::array({1, {{"kind", "grant"}, {"text", "yes"}},
+        {{"kind", "heard"}, {"text", std::string(481, 'x')}}, {{"kind", "reply"}, {"text", "x"}, {"other", 1}}})}}));
+    assert(events().size() == 1);
+    for (int i = 0; i < 16; ++i) assert(call(voice, "status", report));
+    assert(events().size() == 12);
+    assert(call(voice, "status", {{"voice_events", Json::array({{{"kind", "clear"}, {"text", ""}}})}}));
+    assert(auth(web) == original);
+    assert(call(voice, "status", report));
+    service.Disconnect(voice);
+    assert(!auth(web).contains("voice_activity"));
+    assert(call(other, "voice_register", {{"policies", {"walk"}}}));
+    assert(events().empty());
+    assert(call(other, "status", report));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1050));
+    service.Tick();
+    assert(!auth(web).contains("voice_activity"));
+}
+
 void TestManagedMotion() {
     using namespace operator_service;  // NOLINT(build/namespaces)
     using Phase = robot_base::InteractionStatus::Phase;
@@ -1443,6 +1495,7 @@ int main(int argc, char **argv) {
     TestHotspotProfile();
     TestHotspotLogin();
     TestRobotFeedback();
+    TestVoiceMonitor();
     TestManagedMotion();
     TestVoicePrerequisite();
     TestTeleop();

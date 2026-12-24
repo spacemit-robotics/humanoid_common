@@ -147,7 +147,7 @@ function connect() {
   socket.onopen = async () => {
     if (socket !== current) return;
     try {
-      const r = await call("hello", {token,name:navigator.userAgent.includes("SpaceMITOperatorApp") ? "android" : "web"});
+      const r = await call("hello", {token, voice_monitor:true, name:navigator.userAgent.includes("SpaceMITOperatorApp") ? "android" : "web"});
       if (socket !== current) return;
       clearTimeout(connectTimer); connectTimer = null; reconnectDelay = 500;
       authenticated = true; catalog = r.data.catalog; status = r.data.status;
@@ -309,6 +309,31 @@ function updatePreview(active) {
   };
   connectVideo();
 }
+const voiceLabels = {stage:"收音", raw:"原文", heard:"识别", intent:"意图", action:"动作", reply:"回复"};
+let lastActivity;
+function renderVoiceMonitor(events) {
+  const panel = $("voice-monitor");
+  const visible = Array.isArray(events);
+  panel.hidden = !visible;
+  if (!visible) panel.open = false;
+  const key = visible ? JSON.stringify(events) : null;
+  if (lastActivity === key) return;
+  lastActivity = key;
+  const recent = visible ? events.slice().reverse() : [];
+  const latest = recent[0];
+  const heard = recent.find(event => event.kind === "heard" || event.kind === "raw" || event.kind === "stage");
+  const detail = latest && latest !== heard && heard?.kind === "heard" ? "「" + heard.text + "」 · " : "";
+  $("voice-latest").textContent = latest ? detail + latest.text : visible ? "等待唤醒" : "";
+  const rows = recent.map(event => {
+    const row = document.createElement("li"), label = document.createElement("span");
+    row.dataset.kind = event.kind;
+    label.textContent = voiceLabels[event.kind];
+    row.append(label, event.text);
+    return row;
+  });
+  $("voice-history").replaceChildren(...rows);
+}
+
 function render() {
   const trajectory = status?.trajectory_enabled ?? catalog?.trajectory_enabled ?? false;
   document.body.dataset.trajectory = String(trajectory);
@@ -369,6 +394,8 @@ function render() {
   $("acquire").disabled = !online || !admin || !!status?.owner || !!interrupt;
   $("release").disabled = !held;
   const managing = document.body.dataset.mode === 'control';
+  renderVoiceMonitor(admin && managing && fresh && !suspended && !document.hidden
+    ? status?.automation?.voice_activity : undefined);
   const hasPublicPage = Boolean(catalog?.admin_required || voicePort > 0);
   $("admin-entry").hidden = managing || !hasPublicPage;
   $("admin-entry").disabled = !authenticated;
@@ -841,6 +868,7 @@ window.operatorReconnect = () => {
 function suspend(reason) {
   updatePreview(false);
   clientEvent(reason);
+  renderVoiceMonitor();
   suspended = true; clearTimeout(reconnectTimer); reconnectTimer = null;
   endMotion(false);
   // A pending acquire may have succeeded before its status update arrived.
@@ -912,7 +940,7 @@ function setMode(mode) {
   if (mode === 'control' && (!authenticated || (catalog?.admin_required && !status?.admin))) return;
   const voice = mode === "voice";
   document.body.dataset.mode = voice ? "voice" : "control";
-  if (voice) updatePreview(false);
+  if (voice) { updatePreview(false); renderVoiceMonitor(); }
   const hasPublicPage = Boolean(catalog?.admin_required || voicePort > 0);
   $("admin-entry").hidden = !voice || !hasPublicPage;
   $("admin-exit").hidden = voice || !hasPublicPage;

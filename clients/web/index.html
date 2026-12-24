@@ -61,6 +61,12 @@
     <section id="motion-rearm" class="fault" hidden>
       <div>感知运控已超时回退，移动输入已暂停。</div><button id="rearm-velocity">恢复移动</button>
     </section>
+    <details id="voice-monitor" hidden>
+      <summary><i data-lucide="mic"></i><span>语音记录</span>
+        <strong id="voice-latest" aria-live="polite"></strong><i data-lucide="chevron-down"></i></summary>
+      <div class="voice-detail"><small>最近 30 秒 · 最新在上</small>
+        <ol id="voice-history" aria-label="语音识别和处理记录"></ol></div>
+    </details>
     <section id="voice-panel" class="voice-panel" aria-label="语音对话">
       <div id="voice-placeholder"><img src="/assets/spacemit-logo.svg" alt="SpacemiT 进迭时空">
           <h1 id="voice-robot">机器人</h1><p id="voice-message">语音服务连接中</p>

@@ -24,7 +24,7 @@ function harness() {
             const attributes = new Map();
             elements.set(key, {value: "", dataset: {}, style: {setProperty() {}},
                 classList: {toggle() {}, remove() {}, add() {}},
-                querySelector: part => element(`${key} ${part}`), replaceChildren() {},
+                querySelector: part => element(`${key} ${part}`), replaceChildren(...nodes) { this.children = nodes; },
                 setAttribute: (name, value) => attributes.set(name, value), getAttribute: name => attributes.get(name),
                 removeAttribute: name => attributes.delete(name),
                 hasPointerCapture: () => false, setPointerCapture() {}, focus() {},
@@ -59,7 +59,8 @@ function harness() {
         return id;
     };
     const context = vm.createContext({
-        document: {body: element("body"), getElementById: element, hidden: false,
+        document: {createElement: () => ({dataset: {}, append(...nodes) { this.nodes = nodes; }}),
+            body: element("body"), getElementById: element, hidden: false,
             querySelector: element, querySelectorAll: selector => {
             if (selector === '[data-state]') {
                 return ["POWER_OFF", "DAMP", "HOME", "ZERO"].map(state => {
@@ -124,6 +125,31 @@ function harness() {
 }
 
 async function main() {
+    {
+        const h = harness(), socket = await h.ready();
+        assert.equal(socket.sent[0].args.voice_monitor, true);
+        const panel = h.element("voice-monitor"), rows = h.element("voice-history");
+        assert.equal(panel.hidden, true);
+        const automation = {source: "none", voice: "chat", voice_activity: []};
+        h.status({state: "POWER_OFF", admin: true, automation});
+        assert.equal(panel.hidden, false);
+        assert.equal(h.element("voice-latest").textContent, "等待唤醒");
+        panel.open = true;
+        automation.voice_activity.push({kind:"heard", text:"<img onerror=alert(1)>"},
+            {kind:"intent", text:"慢脑"}, {kind:"reply", text:"请再说一次"});
+        h.status({state: "POWER_OFF", admin: true, automation});
+        assert.equal(rows.children[2].nodes[1], "<img onerror=alert(1)>");
+        assert.equal(rows.children[0].nodes[1], "请再说一次");
+        assert.equal(h.element("voice-latest").textContent, "「<img onerror=alert(1)>」 · 请再说一次");
+        assert.equal(socket.sent.length, 1);
+        h.status({automation: {voice:"offline"}});
+        assert.equal(panel.hidden, true);
+        assert.equal(panel.open, false);
+        assert.equal(rows.children.length, 0);
+        h.status({automation});
+        socket.close();
+        assert.equal(h.element("voice-latest").textContent, "");
+    }
     {
         const h = harness(), socket = await h.ready();
         assert.equal(h.element("automation").hidden, true);

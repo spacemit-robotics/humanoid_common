@@ -7,6 +7,7 @@
 #ifndef SERVICE_H
 #define SERVICE_H
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <future>
 #include <map>
@@ -124,6 +125,7 @@ private:
         bool hotspot_login = false;
         bool authenticated = false;
         bool admin = false;
+        bool voice_monitor = false;
         bool feedback_subscribed = false;
         std::string preview_ticket;
         std::string login_error;
@@ -137,6 +139,7 @@ private:
     bool Neutral() const;
     void ObserveMotion(bool restart = false);
     bool Settled(Source source) const;
+    void RecordVoiceEvents(const Json &events);
     bool VoiceSwitchMatches() const;
     bool VoicePolicyReady() const;
     bool VoiceReady() const;
@@ -170,6 +173,11 @@ private:
     uint64_t owner_ = 0;
     uint64_t authority_revision_ = 1;
     uint64_t voice_session_ = 0;
+    struct VoiceEvent {
+        double expires;
+        Json data;
+    };
+    std::deque<VoiceEvent> voice_events_;
     bool voice_armed_ = false;
     uint64_t voice_grant_ = 0;
     std::vector<std::string> voice_policies_;

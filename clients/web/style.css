@@ -65,6 +65,18 @@ body[data-mode="voice"] :is(.page-heading, .status-band, .authority, .mobile-vie
 .owner-info span { color: var(--muted); font-size: 12px; }
 .authority, .authority-actions { flex-wrap: wrap; }
 #automation { color: var(--ink); }
+#voice-monitor { border-bottom: 1px solid var(--line); font-size: 13px; }
+#voice-monitor summary { display: flex; align-items: center; gap: 9px; min-height: 44px; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+#voice-monitor summary::-webkit-details-marker { display: none; }
+#voice-monitor summary svg { width: 16px; height: 16px; flex-shrink: 0; }
+#voice-monitor[open] summary svg:last-child { transform: rotate(180deg); }
+#voice-latest { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 500; }
+.voice-detail { background: white; padding: 10px 14px; border-radius: 8px; margin-bottom: 12px; }
+.voice-detail small, #voice-history span { color: #59645b; }
+#voice-history { height: min(23vh, 168px); overflow: auto; list-style: none; margin: 6px 0 0; padding: 0; }
+#voice-history li { display: grid; grid-template-columns: 5em minmax(0, 1fr); padding: 5px 0; overflow-wrap: anywhere; }
+#voice-history li[data-kind="heard"] { color: #275913; font-weight: 600; }
+body[data-mode="voice"] #voice-monitor, body[data-view="motion"] #voice-monitor { display: none; }
 #takeover { background: #ffca86; border-color: #ffca86; color: #352109; }
 .owner-info strong { font-size: 13px; overflow-wrap: anywhere; }
 .workspace { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(310px, 1fr); gap: 40px; padding: 26px 0; align-items: start; }

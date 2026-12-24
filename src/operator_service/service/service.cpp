@@ -514,6 +514,7 @@ void Service::Disconnect(uint64_t session) {
     if (voice_session_ == session) {
         RevokeVoice();
         voice_session_ = 0;
+        voice_events_.clear();
         ++authority_revision_;
     }
     if (login_session_ == session) login_session_ = 0;
@@ -739,6 +740,7 @@ void Service::UpdateAuthority() {
     if (voice_session_ && Now() >= voice_until_) {
         if (owner_ == voice_session_) ReleaseControl("voice session timed out");
         voice_session_ = 0;
+        voice_events_.clear();
         RevokeVoice();
         ++authority_revision_;
     }
@@ -809,6 +811,7 @@ void Service::ClearInput(const std::string &reason, bool immediate) {
 }
 void Service::Tick() {
     const auto now = Now();
+    while (!voice_events_.empty() && voice_events_.front().expires <= now) voice_events_.pop_front();
     // Password derivation must not block the HMI command heartbeat.
     if (login_result_.valid() && login_result_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         const bool valid = login_result_.get();
@@ -1116,6 +1119,28 @@ Status Service::Snapshot(uint64_t session) const {
     s.request = result_;
     return s;
 }
+// Diagnostics ride the registered voice heartbeat. Ignore bad metadata without
+// delaying a control response or rejecting the heartbeat itself.
+void Service::RecordVoiceEvents(const Json &events) {
+    if (!events.is_array() || events.size() > 8) return;
+    for (const auto &event : events) {
+        if (!event.is_object() || event.size() != 2 || !event.contains("kind") || !event.contains("text") ||
+            !event["kind"].is_string() || !event["text"].is_string()) continue;
+        const auto &kind = event["kind"].get_ref<const std::string &>();
+        const auto &text = event["text"].get_ref<const std::string &>();
+        if (kind == "clear") {
+            voice_events_.clear();
+            continue;
+        }
+        if (kind != "stage" && kind != "raw" && kind != "heard" && kind != "intent" &&
+            kind != "action" && kind != "reply") continue;
+        if (text.empty() || text.size() > 480 ||
+            std::any_of(text.begin(), text.end(), [](unsigned char c) { return c < 32 || c == 127; })) continue;
+        if (voice_events_.size() >= 12) voice_events_.pop_front();
+        voice_events_.push_back({Now() + 30, event});
+    }
+}
+
 Json Service::StatusMessage(uint64_t session) const {
     auto message = Encode(Snapshot(session));
     if (config_.managed_motion) {
@@ -1140,6 +1165,13 @@ Json Service::StatusMessage(uint64_t session) const {
         message["restarting"] = restarting_;
     }
     const auto viewer = sessions_.find(session);
+    if (voice_session_ && Now() < voice_until_ && viewer != sessions_.end() && viewer->second.admin &&
+        viewer->second.voice_monitor) {
+        auto &events = message["automation"]["voice_activity"] = Json::array();
+        for (const auto &event : voice_events_) {
+            if (event.expires > Now()) events.push_back(event.data);
+        }
+    }
     message["admin"] = viewer != sessions_.end() && viewer->second.admin;
     message["admin_login_pending"] = session != 0 && login_session_ == session;
     message["admin_login_error"] = viewer != sessions_.end() ? viewer->second.login_error : "";
@@ -1239,6 +1271,7 @@ Json Service::Handle(uint64_t session, const Json &request) {
             }
             it->second.authenticated = true;
             it->second.hotspot_login = hotspot;
+            it->second.voice_monitor = args.contains("voice_monitor") && args["voice_monitor"] == true;
             it->second.admin = !voice && !nav && (control || config_.admin_password_hash.empty());
             it->second.name = voice ? "voice" : nav ? "g1_ros_cmd_vel" : name;
             Json data = {{"catalog", Catalog()}, {"status", StatusMessage(session)}};
@@ -1263,7 +1296,10 @@ Json Service::Handle(uint64_t session, const Json &request) {
             voice_until_ = Now() + 1;
             return ReplyTo(id, true, "ok", "voice connected");
         }
-        if (op == "status" && voice_session_ == session) voice_until_ = Now() + 1;
+        if (op == "status" && voice_session_ == session) {
+            voice_until_ = Now() + 1;
+            if (args.contains("voice_events")) RecordVoiceEvents(args.at("voice_events"));
+        }
         if (op == "subscribe_robot_feedback") {
             const bool enabled = args.value("enabled", true);
             if (enabled) {

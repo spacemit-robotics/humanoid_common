@@ -182,7 +182,30 @@ async function exercise(browser, name, width, app, direct = false) {
         await page.waitForFunction(() => document.querySelectorAll("svg.lucide").length > 0);
         await page.waitForFunction(() => document.getElementById("connection").textContent === "控制链路在线");
         assert(!await page.locator("#admin-exit").isVisible());
+        assert.equal(sent[0].args.voice_monitor, true);
+        const monitor = page.locator("#voice-monitor");
+        const phrase = "<img src=x onerror=alert(1)>" + "握手".repeat(40);
+        status.automation = {source:"none", voice:"chat", voice_activity:[
+            {kind:"stage", text:"已唤醒"}, {kind:"heard", text:phrase}, {kind:"intent", text:"快脑 · 握手"}]};
+        emit();
+        await monitor.locator("summary").tap();
+        assert.equal(await monitor.locator("li").count(), 3);
+        assert.equal(await monitor.locator("img").count(), 0);
+        assert((await monitor.innerText()).includes(phrase));
+        assert(await monitor.evaluate(e => e.scrollWidth <= e.clientWidth), "voice history fits mobile");
+        assert(!sent.some(r => r.op === "acquire" || r.op === "voice_grant"));
+        if (output && !direct) {
+            await fs.mkdir(output, {recursive:true});
+            status.automation.voice_activity.splice(1, 1, {kind:"stage", text:"正在听"},
+                {kind:"stage", text:"识别中"}, {kind:"heard", text:"握手。"});
+            status.automation.voice_activity.push({kind:"reply", text:"请先在控制台授权语音动作。"});
+            emit();
+            await monitor.getByText("请先在控制台授权语音动作。", {exact:false}).last().waitFor();
+            await page.screenshot({path: path.join(output, name + "-voice.png")});
+        }
+        delete status.automation;
         status.owner = "gamepad#7"; emit();
+        await monitor.waitFor({state:"hidden"});
         await page.waitForFunction(() => document.getElementById("owner").textContent === "手柄已接管控制权");
         assert(await page.locator("#acquire").isDisabled());
         await page.locator('[data-view="motion"]').click();

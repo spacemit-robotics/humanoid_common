@@ -28,8 +28,11 @@
 #include <fstream>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
+#include <vector>
 
 #include "runtime_logger.h"
 #include "transport_executor.h"
@@ -81,11 +84,75 @@ bool FromHotspot(const Config &config, Tcp::socket &socket, const std::string &h
 void SecureParent(const std::string &path) {
     const auto parent = std::filesystem::path(path).parent_path();
     if (parent.empty()) throw std::runtime_error("operator file requires a parent directory");
-    if (std::filesystem::create_directories(parent) && chmod(parent.c_str(), 0700) != 0)
-        throw std::runtime_error("cannot secure operator directory");
+    // One output's ancestor may be another file's private directory. Give
+    // every newly created directory owner-only access regardless of order.
+    if (!std::filesystem::exists(parent)) {
+        std::filesystem::path current;
+        for (const auto &part : parent) {
+            current /= part;
+            if (!std::filesystem::exists(current) && mkdir(current.c_str(), 0700) != 0 && errno != EEXIST)
+                throw std::runtime_error("cannot create private operator directory");
+        }
+    }
     struct stat st {};
     if (lstat(parent.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0077))
         throw std::runtime_error("operator directory requires owner mode 0700");
+}
+
+// Plan every file before SecureParent creates anything. A bind mount can
+// give the same directory different canonical names. Identify its entries
+// by the deepest existing directory and the remaining path components.
+void CheckPairingPaths(const std::vector<std::string> &paths) {
+    namespace fs = std::filesystem;
+    using Entry = std::tuple<dev_t, ino_t, fs::path>;
+    std::set<Entry> files, directories;
+    std::set<std::pair<dev_t, ino_t>> existing_files;
+    constexpr auto conflict = "operator files and directories must have distinct paths";
+    for (const auto &path : paths) {
+        const fs::path file(path);
+        if (!file.has_parent_path() || !file.has_filename() || file.filename() == "." || file.filename() == ".." ||
+            path.find('\0') != std::string::npos)
+            throw std::runtime_error("invalid operator file path");
+
+        const auto parent = fs::absolute(file.parent_path());
+        auto existing = parent.root_path();
+        fs::path missing;
+        const auto entry = [&](const fs::path &suffix) {
+            struct stat st {};
+            if (stat(existing.c_str(), &st) != 0 || !S_ISDIR(st.st_mode))
+                throw std::runtime_error("cannot inspect operator directory");
+            return Entry{st.st_dev, st.st_ino, suffix};
+        };
+        for (const auto &part : parent.relative_path()) {
+            if (part.empty() || part == ".") continue;
+            if (part == ".." && !missing.empty()) {
+                missing = missing.parent_path();
+            } else if (missing.empty() && fs::exists(fs::symlink_status(existing / part))) {
+                // A dangling link could start resolving as we create other parents.
+                existing /= part;
+                if (!fs::is_directory(existing)) throw std::runtime_error(conflict);
+            } else {
+                // Even a component followed by ".." must be a directory
+                // for the original path to be usable.
+                missing /= part;
+                directories.insert(entry(missing));
+            }
+        }
+        if (!files.insert(entry(missing / file.filename())).second) throw std::runtime_error(conflict);
+        if (!missing.empty()) continue;
+
+        // Files can also be mounted individually, with unrelated names.
+        struct stat leaf {};
+        if (lstat((existing / file.filename()).c_str(), &leaf) == 0) {
+            if (!S_ISREG(leaf.st_mode) || leaf.st_nlink != 1 ||
+                !existing_files.emplace(leaf.st_dev, leaf.st_ino).second)
+                throw std::runtime_error(conflict);
+        } else if (errno != ENOENT) {
+            throw std::runtime_error("cannot inspect operator file");
+        }
+    }
+    for (const auto &file : files)
+        if (directories.count(file)) throw std::runtime_error(conflict);
 }
 
 void WritePrivate(const std::string &path, const std::string &data, int flags) {
@@ -178,23 +245,27 @@ void PreparePairing(Config *config) {
         url.find_first_of("?#\r\n@ ") != std::string::npos)
         throw std::runtime_error(
             "public_url must be an HTTP origin without credentials, query or fragment");
-    if (config->credential_file.empty() || config->qr_file.empty() || config->credential_file == config->qr_file ||
-        config->credential_file == config->connection_file || config->qr_file == config->connection_file)
-        throw std::runtime_error("credential, QR and connection files must be distinct paths");
-    SecureParent(config->connection_file);
-    config->token = PersistentSecret(config->credential_file);
+    const auto &credential = config->credential_file;
+    const auto navigation = credential + ".navigation";
+    const auto voice = credential + ".voice";
+    const auto control = credential + ".control";
+    std::vector<std::string> paths{
+        config->connection_file, config->connection_file + ".lock", config->qr_file, credential};
     if (config->managed_motion) {
-        const auto path = config->credential_file + ".navigation";
-        if (path == config->connection_file || path == config->qr_file)
-            throw std::runtime_error("navigation credential requires a separate path");
-        config->navigation_token = PersistentSecret(path);
+        paths.push_back(navigation);
+        paths.push_back(voice);
     }
-    if (!config->admin_password_hash.empty()) {
-        if (config->credential_file + ".control" == config->connection_file ||
-            config->credential_file + ".control" == config->qr_file)
-            throw std::runtime_error("control credential requires a separate path");
-        config->control_token = PersistentSecret(config->credential_file + ".control");
+    if (!config->admin_password_hash.empty()) paths.push_back(control);
+    CheckPairingPaths(paths);
+    SecureParent(config->connection_file);
+    SecureParent(config->qr_file);
+    config->token = PersistentSecret(credential);
+    if (config->managed_motion) {
+        config->navigation_token = PersistentSecret(navigation);
+        config->voice_token = PersistentSecret(voice);
     }
+    if (!config->admin_password_hash.empty()) config->control_token = PersistentSecret(control);
+    ValidateCredentialRoles(*config);
     WritePrivate(config->qr_file, PairingSvg(PairingUrl(*config)), O_CREAT);
 }
 
@@ -624,12 +695,12 @@ int Run(Config config, const std::string &yaml_path) {
         config.public_url.clear();
         config.token = Secret();
         config.control_token = Secret();
+        if (config.managed_motion) {
+            config.voice_token = Secret();
+            config.navigation_token = Secret();
+        }
     } else {
         PreparePairing(&config);
-    }
-    if (config.managed_motion) {
-        config.voice_token = Secret();
-        if (config.terminal_only) config.navigation_token = Secret();
     }
     const std::string host = config.bind_address == "0.0.0.0" ? "127.0.0.1" : config.bind_address;
     ConnectionFile file(config, "ws://" + host + ":" + std::to_string(config.port));

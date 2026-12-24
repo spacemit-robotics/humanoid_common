@@ -450,11 +450,24 @@ Config LoadConfig(const std::string &path) {
     return c;
 }
 
+void ValidateCredentialRoles(const Config &config) {
+    const bool admin = !config.admin_password_hash.empty();
+    if (admin && TokenEqual(config.control_token, config.token))
+        throw std::runtime_error("duplicate operator credential: rotate .control");
+    if (!config.managed_motion) return;
+    const auto matches_manual = [&](const std::string &token) {
+        return TokenEqual(token, config.token) || (admin && TokenEqual(token, config.control_token));
+    };
+    if (matches_manual(config.navigation_token))
+        throw std::runtime_error("duplicate operator credential: rotate .navigation");
+    if (matches_manual(config.voice_token) || TokenEqual(config.voice_token, config.navigation_token))
+        throw std::runtime_error("duplicate operator credential: rotate .voice");
+}
+
 Service::Service(Config config) : config_(std::move(config)) {
     if (!config_.admin_password_hash.empty() && !ValidPasswordHash(config_.admin_password_hash))
         throw std::runtime_error("invalid operator admin_password_hash");
-    if (!config_.admin_password_hash.empty() && TokenEqual(config_.control_token, config_.token))
-        throw std::runtime_error("public and control tokens must differ when administrator access is enabled");
+    ValidateCredentialRoles(config_);
     // Presets default to the global teleop limits, else to 40% and 100% of the range.
     const auto fill_presets = [this](const Velocity &minimum, const Velocity &maximum,
             std::optional<Velocity> *slow, std::optional<Velocity> *fast) {

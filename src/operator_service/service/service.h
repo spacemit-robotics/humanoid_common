@@ -80,6 +80,7 @@ Config LoadConfig(const std::string &path);
 using ProfileQuery = std::function<std::string(const std::vector<std::string> &)>;
 void ResolveHotspotProfile(Config *config, bool real, const ProfileQuery &query = {});
 std::string DefaultConnectionFile(const std::string &robot);
+void ValidateCredentialRoles(const Config &config);
 void PreparePairing(Config *config);
 std::string Secret();
 std::string PairingSvg(const std::string &url);

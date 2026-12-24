@@ -6,6 +6,7 @@
  * endpoint
  */
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -18,6 +19,7 @@
 #include <filesystem> // NOLINT(build/c++17): the operator service uses C++17.
 #include <fstream>
 #include <functional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -30,6 +32,90 @@
 #include "transport_executor.h"
 
 namespace {
+void CheckPairingPathConflicts(operator_service::Config config, const std::filesystem::path &dir) {
+    const auto base = dir / "credential";
+    config.credential_file = base.string();
+    config.qr_file = (dir / "access.svg").string();
+    config.connection_file = (dir / "connection.json").string();
+    const auto rejected = [](operator_service::Config candidate) {
+        try {
+            operator_service::PreparePairing(&candidate);
+        } catch (const std::runtime_error &error) {
+            return std::string(error.what()).find("distinct paths") != std::string::npos;
+        }
+        return false;
+    };
+
+    auto conflict = config;
+    conflict.qr_file = (dir / "." / "credential.voice").string();
+    assert(rejected(conflict));
+    assert(!std::filesystem::exists(dir));
+    for (const auto &path : {"credential.voice/sub/access.svg", "credential.voice/../access.svg",
+            "credential.control/qr", "connection.json.lock/qr"}) {
+        conflict.qr_file = (dir / path).string();
+        assert(rejected(conflict));
+        assert(!std::filesystem::exists(dir));
+    }
+    conflict = config;
+    conflict.credential_file = (dir / "access.svg" / "credential").string();
+    assert(rejected(conflict));
+    assert(!std::filesystem::exists(dir));
+
+    // Reject even a dangling alias that would resolve after creating dir.
+    const auto alias = dir.parent_path() / "alias";
+    std::filesystem::create_directory_symlink(dir, alias);
+    conflict = config;
+    conflict.qr_file = (alias / "." / "credential.voice").string();
+    assert(rejected(conflict));
+    assert(!std::filesystem::exists(dir));
+
+    operator_service::PreparePairing(&config);
+    assert(rejected(conflict));
+    conflict = config;
+    conflict.connection_file = (dir / "nested" / ".." / "credential.voice").string();
+    assert(rejected(conflict));
+    conflict = config;
+    conflict.credential_file = (dir / "new" / "credential").string();
+    conflict.qr_file = (alias / "new" / "credential.navigation").string();
+    assert(rejected(conflict));
+    assert(!std::filesystem::exists(dir / "new"));
+    auto restart = config;
+    operator_service::PreparePairing(&restart);
+    assert(restart.voice_token == config.voice_token && restart.navigation_token == config.navigation_token);
+}
+
+void CheckPairingRoles(operator_service::Config config, const std::filesystem::path &dir) {
+    const auto device = dir / "device";
+    config.credential_file = (device / "credential").string();
+    config.qr_file = (device / "qr" / "access.svg").string();
+    config.connection_file = (dir / "run" / "connection.json").string();
+    const auto previous = umask(0022);
+    operator_service::PreparePairing(&config);
+    umask(previous);
+    for (const auto &path : {dir, device, device / "qr", dir / "run"})
+        assert(std::filesystem::status(path).permissions() == std::filesystem::perms::owner_all);
+
+    const auto voice = config.credential_file + ".voice";
+    std::filesystem::remove(config.qr_file);
+    for (const auto &duplicate : {config.token, config.control_token, config.navigation_token}) {
+        std::ofstream(voice) << duplicate;
+        auto copy = config;
+        try {
+            operator_service::PreparePairing(&copy);
+            assert(false);
+        } catch (const std::runtime_error &error) {
+            const std::string message = error.what();
+            assert(message.find("rotate .voice") != std::string::npos && message.find(duplicate) == std::string::npos);
+        }
+        assert(!std::filesystem::exists(config.qr_file));
+    }
+    std::filesystem::remove(voice);
+    auto rotated = config;
+    operator_service::PreparePairing(&rotated);
+    assert(rotated.voice_token != config.voice_token && rotated.navigation_token == config.navigation_token);
+    assert(rotated.token == config.token && rotated.control_token == config.control_token);
+}
+
 bool Wait(const std::function<bool()> &predicate) {
     for (int i = 0; i < 60; ++i) {
         if (predicate()) return true;
@@ -73,10 +159,11 @@ int main(int argc, char *argv[]) {
     }
     const auto active_state = trajectory ? "TRAJECTORY" : "RL";
     assert(setenv("XDG_RUNTIME_DIR", "/tmp", 1) == 0);
-    assert(setenv("XDG_STATE_HOME", "/tmp/operator-network-state", 1) == 0);
     char directory[] = "/tmp/operator-download-XXXXXX";
     assert(mkdtemp(directory));
-    const std::filesystem::path root(directory);
+    assert(setenv("XDG_STATE_HOME", directory, 1) == 0);
+    const auto root = std::filesystem::path(directory) / "web";
+    std::filesystem::create_directory(root);
     std::ofstream(root / "teleop.js") << "/* joystick fixture */";
     std::filesystem::create_directory(root / "downloads");
     const auto apk_path = root / "downloads/SpacemiT-Operator.apk";
@@ -114,11 +201,17 @@ int main(int argc, char *argv[]) {
         adapter["type"] = "stance_motion";
         adapter["joint_trajectory"]["catalog"] = "arm_actions";
     }
+    yaml["operator_service"]["managed_motion"] = administrator || terminal_only;
     yaml["operator_service"]["web_root"] = root.string();
     yaml["robot_base"]["robot_dir"] = "robot";
     yaml["operator_service"]["action_preview_root"] = simulation ? previews.string() : "previews";
     const auto config_path = (root / "config.yaml").string();
     std::ofstream(config_path) << yaml;
+    if (administrator) {
+        const auto config = operator_service::LoadConfig(config_path);
+        CheckPairingPathConflicts(config, std::filesystem::path(directory) / "pairing");
+        CheckPairingRoles(config, std::filesystem::path(directory) / "roles");
+    }
     auto control = transport::CreateV2(config_path);
     assert(control->Init(config_path, transport::Role::CONTROL));
     auto driver = transport::CreateV2(config_path);
@@ -270,6 +363,8 @@ int main(int argc, char *argv[]) {
         assert(Get(pairing.port, "/api/v1/hotspot", host).result_int() == 404);
         if (terminal_only) {
             assert(alice.PairingUrl().empty());
+            assert(!YAML::LoadFile(file)["voice_token"].as<std::string>().empty());
+            assert(!std::filesystem::exists(pairing.credential_file + ".voice"));
             for (const auto *path : {"/", "/app.js", "/teleop.js", "/api/v1/local-session", "/pairing.svg"})
                 assert(Get(pairing.port, path, host).result_int() == 404);
             assert(Get(pairing.port, apk_url, host).result_int() == 404);
@@ -311,6 +406,11 @@ int main(int argc, char *argv[]) {
             const auto bootstrap = Get(pairing.port, "/api/v1/local-session", host);
             assert(bootstrap.result_int() == 200 && bootstrap.body().find(pairing.token) != std::string::npos);
             if (administrator) {
+                const auto voice = YAML::LoadFile(file)["voice_token"].as<std::string>();
+                assert(!voice.empty() && voice == pairing.voice_token && voice != pairing.navigation_token);
+                assert(voice != pairing.token && voice != connection.token);
+                assert(bootstrap.body().find(voice) == std::string::npos);
+                assert(alice.PairingUrl().find(voice) == std::string::npos);
                 assert(pairing.token != connection.token && pairing.control_token == connection.token);
                 assert(bootstrap.body().find(connection.token) == std::string::npos);
                 operator_service::Client public_client;
@@ -332,6 +432,18 @@ int main(int argc, char *argv[]) {
             const auto saved_qr = operator_service::PairingSvg(operator_service::PairingUrl(pairing));
             operator_service::PreparePairing(&pairing);
             assert(pairing.token == saved_token);
+            if (administrator) {
+                auto fresh = operator_service::LoadConfig(config_path);
+                operator_service::PreparePairing(&fresh);
+                assert(fresh.voice_token == pairing.voice_token);
+                const auto path = fresh.credential_file + ".voice";
+                assert(std::filesystem::status(path).permissions() ==
+                    (std::filesystem::perms::owner_read | std::filesystem::perms::owner_write));
+                std::filesystem::remove(path);
+                operator_service::PreparePairing(&fresh);
+                assert(fresh.voice_token != pairing.voice_token && fresh.navigation_token == pairing.navigation_token);
+                assert(fresh.token == pairing.token && fresh.control_token == pairing.control_token);
+            }
             assert((administrator ? pairing.control_token : pairing.token) == connection.token);
             assert(operator_service::PairingSvg(operator_service::PairingUrl(pairing)) == saved_qr);
         }
@@ -391,6 +503,6 @@ int main(int argc, char *argv[]) {
     producer.join();
     kill(child, SIGTERM);
     waitpid(child, nullptr, 0);
-    std::filesystem::remove_all(root);
+    std::filesystem::remove_all(directory);
     return 0;
 }

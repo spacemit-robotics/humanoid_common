@@ -6,6 +6,7 @@
  * endpoint
  */
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -62,6 +63,38 @@ void CheckPairingPathConflicts(operator_service::Config config, const std::files
     auto restart = config;
     operator_service::PreparePairing(&restart);
     assert(restart.voice_token == config.voice_token && restart.navigation_token == config.navigation_token);
+}
+
+void CheckPairingRoles(operator_service::Config config, const std::filesystem::path &dir) {
+    const auto device = dir / "device";
+    config.credential_file = (device / "credential").string();
+    config.qr_file = (device / "qr" / "access.svg").string();
+    config.connection_file = (dir / "run" / "connection.json").string();
+    const auto previous = umask(0022);
+    operator_service::PreparePairing(&config);
+    umask(previous);
+    for (const auto &path : {dir, device, device / "qr", dir / "run"})
+        assert(std::filesystem::status(path).permissions() == std::filesystem::perms::owner_all);
+
+    const auto voice = config.credential_file + ".voice";
+    std::filesystem::remove(config.qr_file);
+    for (const auto &duplicate : {config.token, config.control_token, config.navigation_token}) {
+        std::ofstream(voice) << duplicate;
+        auto copy = config;
+        try {
+            operator_service::PreparePairing(&copy);
+            assert(false);
+        } catch (const std::runtime_error &error) {
+            const std::string message = error.what();
+            assert(message.find("rotate .voice") != std::string::npos && message.find(duplicate) == std::string::npos);
+        }
+        assert(!std::filesystem::exists(config.qr_file));
+    }
+    std::filesystem::remove(voice);
+    auto rotated = config;
+    operator_service::PreparePairing(&rotated);
+    assert(rotated.voice_token != config.voice_token && rotated.navigation_token == config.navigation_token);
+    assert(rotated.token == config.token && rotated.control_token == config.control_token);
 }
 
 bool Wait(const std::function<bool()> &predicate) {
@@ -155,8 +188,11 @@ int main(int argc, char *argv[]) {
     yaml["operator_service"]["action_preview_root"] = simulation ? previews.string() : "previews";
     const auto config_path = (root / "config.yaml").string();
     std::ofstream(config_path) << yaml;
-    if (administrator) CheckPairingPathConflicts(operator_service::LoadConfig(config_path),
-        std::filesystem::path(directory) / "pairing");
+    if (administrator) {
+        const auto config = operator_service::LoadConfig(config_path);
+        CheckPairingPathConflicts(config, std::filesystem::path(directory) / "pairing");
+        CheckPairingRoles(config, std::filesystem::path(directory) / "roles");
+    }
     auto control = transport::CreateV2(config_path);
     assert(control->Init(config_path, transport::Role::CONTROL));
     auto driver = transport::CreateV2(config_path);

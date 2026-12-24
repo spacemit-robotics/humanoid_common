@@ -81,8 +81,16 @@ bool FromHotspot(const Config &config, Tcp::socket &socket, const std::string &h
 void SecureParent(const std::string &path) {
     const auto parent = std::filesystem::path(path).parent_path();
     if (parent.empty()) throw std::runtime_error("operator file requires a parent directory");
-    if (std::filesystem::create_directories(parent) && chmod(parent.c_str(), 0700) != 0)
-        throw std::runtime_error("cannot secure operator directory");
+    // One output's ancestor may be another file's private directory. Give
+    // every newly created directory owner-only access regardless of order.
+    if (!std::filesystem::exists(parent)) {
+        std::filesystem::path current;
+        for (const auto &part : parent) {
+            current /= part;
+            if (!std::filesystem::exists(current) && mkdir(current.c_str(), 0700) != 0 && errno != EEXIST)
+                throw std::runtime_error("cannot create private operator directory");
+        }
+    }
     struct stat st {};
     if (lstat(parent.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0077))
         throw std::runtime_error("operator directory requires owner mode 0700");
@@ -207,6 +215,7 @@ void PreparePairing(Config *config) {
         config->voice_token = PersistentSecret(voice);
     }
     if (!config->admin_password_hash.empty()) config->control_token = PersistentSecret(control);
+    ValidateCredentialRoles(*config);
     WritePrivate(config->qr_file, PairingSvg(PairingUrl(*config)), O_CREAT);
 }
 

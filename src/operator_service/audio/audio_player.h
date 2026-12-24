@@ -47,11 +47,15 @@ class Player {
 public:
     Player(Config config, bool dry_run) : config_(std::move(config)), dry_run_(dry_run) {}
     ~Player() { Cancel(); }
-    void Synchronize(const operator_service::Status &status) {
+    void Synchronize(const operator_service::Status &status, bool voice_active = false) {
+        // Consume status edges while voice is active. Never replay them on handoff.
+        quiet_release_ = voice_active_ && status.owner.empty();
+        voice_active_ = voice_active;
         const bool playing = status.online && status.state == "RL" && !status.fault.latched &&
             (status.interaction_phase == "BLEND_IN" || status.interaction_phase == "PLAYING");
         const auto expected = playing ? "action." + status.interaction_action : "";
         const auto stale = [&](const std::string &key) {
+            if (Suppressed(key)) return true;
             if (key == "fault" && !status.fault.latched) return true;
             const auto clip = config_.clips.find(key);
             return clip != config_.clips.end() && clip->second.music && key != expected;
@@ -63,10 +67,9 @@ public:
         if (!status.online) Clear();
     }
     void Queue(const std::string &key) {
-        if (!config_.clips.count(key)) return;
+        if (!config_.clips.count(key) || Suppressed(key)) return;
         const auto group = Group(key);
-        const bool urgent = key == "fault" || key == "state.POWER_OFF" || key == "state.SAFETY";
-        if (urgent) {
+        if (Urgent(key)) {
             pending_.clear();
             Cancel();
         } else {
@@ -146,6 +149,14 @@ public:
     }
 
 private:
+    static bool Urgent(const std::string &key) {
+        return key == "fault" || key == "state.POWER_OFF" || key == "state.SAFETY";
+    }
+    bool Suppressed(const std::string &key) const {
+        return (voice_active_ && !Urgent(key)) || (quiet_release_ && key == "control.released");
+    }
+    bool voice_active_ = false;
+    bool quiet_release_ = false;
     struct Cue { std::string key; Clock::time_point at; bool continuation = false; };
     void Cancel() {
         if (pid_ > 0) {

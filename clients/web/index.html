@@ -45,9 +45,14 @@
       <div id="inference-status"><span>策略推理</span><strong id="frequency">—</strong><span>实时频率</span></div>
       <div><span>反馈延迟</span><strong id="age">—</strong><span>控制链路</span></div>
     </section>
-    <section class="authority" aria-label="控制权">
-      <div class="owner-info"><i data-lucide="radio-tower"></i><div><span>控制权</span><strong id="owner">无人持有</strong></div></div>
-      <div class="authority-actions"><button id="acquire" class="primary"><i data-lucide="hand"></i>接管控制</button>
+    <section id="authority" class="authority" aria-label="控制权">
+      <div class="owner-info"><i data-lucide="radio-tower"></i><div><span>控制权</span><strong id="owner">无人持有</strong>
+        <span id="automation" role="status" hidden></span></div></div>
+      <div class="authority-actions">
+        <button id="grant-voice" hidden>授权语音动作</button>
+        <button id="resume-navigation" hidden>允许导航</button>
+        <button id="takeover" class="primary" hidden>停止并接管</button>
+        <button id="acquire" class="primary"><i data-lucide="hand"></i>接管控制</button>
         <button id="release" class="icon" title="释放控制权" aria-label="释放控制权"><i data-lucide="log-out"></i></button></div>
     </section>
     <section id="fault" class="fault" hidden><i data-lucide="triangle-alert"></i>

@@ -219,6 +219,313 @@ void TestRobotFeedback() {
     }
 }
 
+void TestVoicePrerequisite() {
+    using namespace operator_service;  // NOLINT(build/namespaces)
+    using Phase = robot_base::PolicySwitchStatus::Phase;
+    const auto path = std::filesystem::temp_directory_path() /
+        ("operator_chain_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".yaml");
+    std::ofstream(path) << R"(operator_service: {managed_motion: true}
+robot_base: {joint_names: [hip]}
+rl_policy:
+    onnx_infer:
+        policy_names: [walk, warmup, other, show]
+        policies:
+            walk: {switch_group: body, voice_action_policies: [show]}
+            warmup: {switch_group: body}
+            other: {switch_group: body}
+            show: {switch_group: body, prerequisite: {policy: warmup, duration: 1.0}}
+)";
+    auto config = LoadConfig(path.string());
+    std::filesystem::remove(path);
+    config.token = "operator";
+    config.voice_token = "voice-test";
+    config.lease_ms = 5000;
+
+    enum class Case { Complete, Takeover, WrongPolicy, WrongSequence, WrongTarget, StaleSequence, PrematureReady };
+    for (auto test : {Case::Complete, Case::Takeover, Case::WrongPolicy, Case::WrongSequence, Case::WrongTarget,
+            Case::StaleSequence, Case::PrematureReady}) {
+        Service service(config);
+        robot_base::ControlStatus status;
+        status.mode = robot_base::ControlMode::RL;
+        status.hmi_connected = true;
+        status.active_policy = "walk";
+        robot_base::RobotFeedback feedback;
+        feedback.available = feedback.fresh = feedback.has_base_imu = true;
+        feedback.stream_id = feedback.num_dof = 1;
+        const auto sample = [&]() {
+            service.UpdateStatus(status, {});
+            feedback.sequence = ++feedback.packet_sequence;
+            feedback.received_at_unix_s = UnixTimeSeconds();
+            service.UpdateFeedback(feedback);
+            service.Tick();
+        };
+        sample();
+        std::this_thread::sleep_for(std::chrono::milliseconds(215));
+        sample();
+        const auto web = service.Open(), voice = service.Open();
+        uint64_t id = 0;
+        const auto call = [&](uint64_t session, const std::string &op, const Json &args = Json::object()) {
+            return service.Handle(session, {{"v", 1}, {"id", ++id}, {"op", op}, {"args", args}}).at("ok").get<bool>();
+        };
+        const auto auth = [&]() { return service.StatusMessage(voice).at("automation"); };
+        const auto revision = [&]() { return Json{{"revision", auth().at("revision")}}; };
+        assert(call(web, "hello", {{"token", config.token}}));
+        assert(call(voice, "hello", {{"token", config.voice_token}}));
+        assert(call(voice, "voice_register", {{"policies", {"walk", "show"}}}));
+        assert(call(web, "voice_grant", revision()));
+        const auto grant = auth().at("grant");
+        assert(call(voice, "acquire", revision()));
+        assert(call(voice, "policy", {{"policy", "show"}}));
+        const auto sequence = service.Command().policy_request_sequence;
+        status.active_policy = test == Case::WrongPolicy ? "other" : "warmup";
+        status.policy_switch = {sequence, Phase::PREPARING, "show", {}};
+        if (test == Case::WrongSequence) ++status.policy_switch.sequence;
+        if (test == Case::WrongTarget) status.policy_switch.policy = "other";
+        sample();
+        if (test == Case::WrongPolicy || test == Case::WrongSequence || test == Case::WrongTarget) {
+            assert(auth().at("grant") == 0 && !service.Snapshot(voice).owns_control);
+            continue;
+        }
+        assert(auth().at("grant") == grant && service.Snapshot(voice).owns_control);
+        assert(auth().at("voice_prerequisite") == "warmup" && call(voice, "renew"));
+        assert(!service.StatusMessage(web).at("automation").contains("voice_prerequisite"));
+        assert(!call(voice, "interaction", {{"action", "wave"}}));
+        if (test == Case::StaleSequence) {
+            ++status.policy_switch.sequence;
+            sample();
+            assert(auth().at("grant") == 0 && !service.Snapshot(voice).owns_control);
+            continue;
+        }
+        assert(service.Snapshot(voice).request.phase == "accepted");
+        if (test == Case::Takeover) {
+            assert(call(web, "takeover", revision()));
+            assert(service.Command().switch_policy.empty());
+        }
+        if (test != Case::PrematureReady) status.active_policy = "show";
+        status.policy_switch.phase = Phase::READY;
+        sample();
+        assert(!auth().contains("voice_prerequisite"));
+        if (test == Case::Complete) {
+            assert(auth().at("grant") == grant && service.Snapshot(voice).request.phase == "completed");
+        } else {
+            assert(auth().at("grant") == 0 && !service.Snapshot(voice).owns_control);
+            assert(service.Snapshot(voice).request.phase != "completed");
+        }
+    }
+}
+
+void TestManagedMotion() {
+    using namespace operator_service;  // NOLINT(build/namespaces)
+    using Phase = robot_base::InteractionStatus::Phase;
+    using Operation = robot_base::InteractionRequest::Operation;
+    Config config;
+    config.managed_motion = true;
+    config.token = "operator";
+    config.voice_token = "voice-test";
+    config.navigation_token = "navigation-test";
+    config.status_timeout = 5;
+    config.lease_ms = 5000;
+    config.joint_names = {"hip"};
+    config.policies.push_back({"walk", false, {-1, -1, -1}, {1, 1, 1}, {{"wave", "Wave"}}});
+    config.policies.push_back({"gesture", false, {}, {}, {{"wave", "Wave"}}});
+    config.policies.push_back({"other"});
+    for (auto &policy : config.policies) policy.switch_group = "body";
+    config.voice_action_routes["walk"] = {"other", "gesture"};
+    config.voice_action_routes["gesture"] = {"other"};
+    config.voice_actions["walk"] = {"wave"};
+    Service service(config);
+    robot_base::ControlStatus status;
+    status.mode = robot_base::ControlMode::RL;
+    status.active_policy = "walk";
+    status.hmi_connected = true;
+    service.UpdateStatus(status, {});
+    robot_base::RobotFeedback feedback;
+    feedback.available = feedback.fresh = feedback.has_base_imu = true;
+    feedback.stream_id = 1;
+    feedback.num_dof = 1;
+    const auto sample = [&](bool advance = true, double received = 0) {
+        service.UpdateStatus(status, {});
+        service.Tick();
+        ++feedback.packet_sequence;
+        if (advance) {
+            ++feedback.sequence;
+            feedback.received_at_unix_s = received > 0 ? received : UnixTimeSeconds();
+        }
+        service.UpdateFeedback(feedback);
+        service.Tick();
+    };
+    const auto settle = [&]() {
+        sample();
+        std::this_thread::sleep_for(std::chrono::milliseconds(215));
+        sample();
+    };
+    uint64_t id = 0;
+    const auto call = [&](uint64_t session, const std::string &op, const Json &args = Json::object()) {
+        return service.Handle(session, {{"v", 1}, {"id", ++id}, {"op", op}, {"args", args}}).at("ok").get<bool>();
+    };
+    const auto web = service.Open(), second = service.Open(), voice = service.Open(), nav = service.Open();
+    const auto automation = [&]() { return service.StatusMessage(web).at("automation"); };
+    const auto revision = [&]() { return Json{{"revision", automation().at("revision")}}; };
+    const Json velocity = {{"vx", 0.3}, {"vy", 0}, {"wz", 0}};
+    const Json wave = {{"action", "wave"}};
+    settle();
+    assert(!call(web, "hello", {{"token", config.token}, {"name", "voice"}}));
+    assert(!call(web, "hello", {{"token", config.token}, {"name", "g1_ros_cmd_vel"}}));
+    assert(call(web, "hello", {{"token", config.token}}));
+    assert(call(second, "hello", {{"token", config.token}}));
+    assert(call(voice, "hello", {{"token", config.voice_token}}));
+    assert(call(nav, "hello", {{"token", config.navigation_token}}));
+    assert(call(voice, "voice_register", {{"policies", {"walk", "gesture", "other"}}}));
+    assert(call(web, "acquire"));
+    assert(!call(web, "cancel"));
+    assert(call(web, "release"));
+    // A velocity-only policy may never acknowledge a spurious cancel on manual release.
+    assert(service.Command().interaction.operation == Operation::NONE);
+    assert(automation().at("can_grant"));
+
+    // The server drains control status before feedback. A brief excursion
+    // between driver samples must invalidate the previous quiet window.
+    status.vx = 0.2;
+    service.UpdateStatus(status, {});
+    status.vx = 0;
+    service.UpdateStatus(status, {});
+    assert(!automation().at("can_grant"));
+    sample();
+    const double first = feedback.received_at_unix_s;
+    std::this_thread::sleep_for(std::chrono::milliseconds(215));
+    sample(true, first + 0.05);  // 215 ms between arrivals, only 50 ms of measured quiet.
+    assert(!automation().at("can_grant"));
+    sample();
+    assert(automation().at("can_grant"));
+    sample(true, first + 0.02);  // A newer sequence with a regressing driver clock.
+    sample();  // Catching up to the old timestamp must not revive the old window.
+    assert(!automation().at("can_grant"));
+    settle();
+    assert(automation().at("can_grant"));
+    assert(call(voice, "status"));
+
+    status.interaction.phase = Phase::PLAYING;
+    service.UpdateStatus(status, {});
+    status.interaction.phase = Phase::IDLE;
+    service.UpdateStatus(status, {});
+    assert(!automation().at("can_grant"));
+    settle();
+    assert(automation().at("can_grant"));
+    assert(call(voice, "status"));
+
+    // Releasing a new velocity target before the next sample also breaks continuity.
+    assert(call(web, "acquire"));
+    assert(call(web, "velocity", {{"vx", 0.01}, {"vy", 0}, {"wz", 0}}));
+    assert(call(web, "release"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    service.Tick();
+    assert(service.Command().vx == 0 && !automation().at("can_grant"));
+    settle();
+    assert(automation().at("can_grant"));
+
+    // An action may be rejected before a single new driver sample arrives.
+    assert(call(web, "acquire"));
+    assert(call(web, "interaction", wave));
+    status.interaction.sequence = service.Command().interaction.sequence;
+    service.UpdateStatus(status, {});
+    assert(call(web, "release"));
+    assert(!automation().at("can_grant"));
+    settle();
+    assert(automation().at("can_grant"));
+    assert(call(voice, "status"));
+
+    assert(!call(voice, "voice_grant", revision()));
+    assert(!call(voice, "acquire", revision()));
+    const auto before = revision();
+    assert(call(web, "voice_grant", before));
+    assert(!call(nav, "acquire", revision()));
+    assert(!call(voice, "acquire", before));
+    assert(call(voice, "acquire", revision()));
+    assert(!call(voice, "velocity", velocity));
+    assert(!call(voice, "state", {{"state", "POWER_OFF"}}));
+    const auto grant = automation().at("grant");
+    const auto switch_to = [&](const char *name) { return call(voice, "policy", {{"policy", name}}); };
+    const auto ready = [&](const char *name) {
+        status.active_policy = name;
+        status.policy_switch = {service.Command().policy_request_sequence,
+            robot_base::PolicySwitchStatus::Phase::READY, name, {}};
+        sample();
+        assert(automation().at("grant") == grant);
+    };
+    assert(!switch_to("walk"));
+    assert(switch_to("gesture"));
+    assert(!call(voice, "interaction", wave));
+    ready("gesture");
+    assert(!call(voice, "interaction", wave));
+    settle();
+    assert(!call(voice, "interaction", wave));  // Manual-only on gesture.
+    assert(!switch_to("other"));
+    assert(switch_to("walk"));
+    ready("walk");
+    settle();
+    assert(!switch_to("gesture"));  // No second excursion under the same lease.
+    assert(call(voice, "interaction", wave));
+    status.interaction.sequence = service.Command().interaction.sequence;
+    status.interaction.phase = Phase::PLAYING;
+    status.interaction.request_accepted = true;
+    sample();
+    assert(!call(web, "takeover", before));
+    assert(!call(nav, "takeover", revision()));
+    assert(call(web, "takeover", revision()));
+    assert(service.Snapshot(web).owns_control && automation().at("returning"));
+    assert(!call(second, "takeover", revision()));
+    assert(!call(voice, "renew") && !call(voice, "interaction", wave));
+    assert(service.Command().interaction.operation == Operation::CANCEL);
+    status.interaction.sequence = service.Command().interaction.sequence;
+    status.interaction.phase = Phase::BLEND_OUT;
+    sample();
+    assert(call(web, "renew") && !call(web, "velocity", velocity) && !call(web, "interaction", wave));
+    status.interaction.phase = Phase::FINISHED;
+    sample();
+    const double finished = feedback.received_at_unix_s;
+    std::this_thread::sleep_for(std::chrono::milliseconds(215));
+    sample(true, finished + 0.05);
+    assert(automation().at("returning"));
+    sample(false);  // Repeated transport packets cannot prove that motion settled.
+    assert(automation().at("returning"));
+    sample();
+    assert(!automation().at("returning") && call(web, "release"));
+    status.interaction.sequence = service.Command().interaction.sequence;
+    sample();
+    assert(!call(voice, "acquire", revision()));
+    assert(call(nav, "acquire", revision()));
+    assert(!call(nav, "interaction", wave));
+    assert(call(nav, "velocity", velocity));
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    sample();
+    const double before_takeover = feedback.received_at_unix_s;
+    assert(call(web, "takeover", revision()));
+    assert(service.Command().vx > 0);  // The input was revoked, the ramp is still decelerating.
+    assert(!call(nav, "velocity", velocity));
+    assert(call(web, "release"));
+    assert(!call(web, "navigation_resume", revision()));
+    assert(automation().at("braking"));
+    // A walking policy may step in place even after its velocity reference reaches zero.
+    feedback.joint_vel[0] = 2;
+    feedback.angular_velocity[2] = 0.5;
+    std::this_thread::sleep_for(std::chrono::milliseconds(90));
+    sample(true, before_takeover);  // A buffered pre-takeover frame cannot start the new window.
+    std::this_thread::sleep_for(std::chrono::milliseconds(215));
+    sample();
+    assert(automation().at("braking") && !automation().at("can_resume"));
+    settle();
+    assert(!automation().at("can_grant") && automation().at("can_resume"));
+    assert(automation().at("navigation_paused") && !call(nav, "acquire", revision()));
+    const auto paused = revision();
+    assert(call(web, "navigation_resume", paused));
+    assert(!call(nav, "acquire", paused));
+    assert(call(nav, "acquire", revision()));
+    service.Disconnect(nav);
+    assert(automation().at("navigation_paused"));
+    service.Disconnect(voice);
+    assert(automation().at("voice") == "offline");
+}
+
 void TestTeleop() {
     using namespace operator_service;  // NOLINT(build/namespaces)
     Config config;
@@ -1136,6 +1443,8 @@ int main(int argc, char **argv) {
     TestHotspotProfile();
     TestHotspotLogin();
     TestRobotFeedback();
+    TestManagedMotion();
+    TestVoicePrerequisite();
     TestTeleop();
     TestMotionRearm();
     TestAdministrator();

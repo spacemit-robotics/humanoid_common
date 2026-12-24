@@ -55,6 +55,20 @@ struct Client::Impl {
     uint64_t next_id = 0;
     uint64_t waiting_id = 0;
     Status status;
+    bool voice_active = false;
+    NavigationAccess navigation;
+    void ApplyStatus(const Json &data) {
+        status = DecodeStatus(data);
+        voice_active = false;
+        navigation = {};
+        if (!data.contains("automation")) return;
+        const auto &a = data.at("automation");
+        voice_active = a.at("voice") == "armed" || a.value("source", "") == "voice";
+        navigation.inhibited = a.at("navigation_paused").get<bool>() || a.at("voice") == "armed" ||
+            (!status.owns_control && !status.owner.empty());
+        navigation.hold_idle = a.at("voice") == "offline";
+        if (!navigation.inhibited && !a.at("returning").get<bool>()) navigation.revision = a.at("revision");
+    }
     RobotFeedback feedback;
     bool feedback_subscribed = false;
     std::chrono::steady_clock::time_point last_feedback{};
@@ -105,7 +119,7 @@ struct Client::Impl {
                 if (message.value("v", 0) != 1)
                     throw std::runtime_error("unsupported protocol");
                 if (message.value("event", "") == "status") {
-                    status = DecodeStatus(message.at("data"));
+                    ApplyStatus(message.at("data"));
                     last_status = std::chrono::steady_clock::now();
                 } else if (message.value("event", "") == "catalog") {
                     ApplyCatalog(message.at("data"));
@@ -282,7 +296,7 @@ bool Client::Connect(const Connection &c, std::string *error) {
         if (!hello.at("ok").get<bool>())
             throw std::runtime_error(hello.value("message", "authentication failed"));
         std::lock_guard<std::mutex> lock(impl_->mutex);
-        impl_->status = DecodeStatus(hello.at("data").at("status"));
+        impl_->ApplyStatus(hello.at("data").at("status"));
         impl_->last_status = std::chrono::steady_clock::now();
         impl_->ApplyCatalog(hello.at("data").at("catalog"));
         return true;
@@ -318,12 +332,16 @@ std::string Client::LastError() const {
     return impl_->error;
 }
 Status Client::LatestStatus() const {
+    return LatestStatus(nullptr);
+}
+Status Client::LatestStatus(bool *voice_active) const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     auto s = impl_->status;
     if (!impl_->connected || std::chrono::steady_clock::now() - impl_->last_status > std::chrono::seconds(1)) {
         s.online = false;
         s.owns_control = false;
     }
+    if (voice_active) *voice_active = s.online && impl_->voice_active;
     return s;
 }
 Reply Client::SubscribeRobotFeedback(bool enabled) {
@@ -360,6 +378,17 @@ std::string Client::RobotName() const {
 Velocity Client::VelocityStep() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->velocity_step;
+}
+Client::NavigationAccess Client::Navigation() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (!impl_->connected || !impl_->status.online ||
+        std::chrono::steady_clock::now() - impl_->last_status > std::chrono::seconds(1)) return {};
+    return impl_->navigation;
+}
+Reply Client::AcquireNavigation(uint64_t revision) {
+    const auto reply = DecodeReply(impl_->Call("acquire", {{"revision", revision}}));
+    if (reply.ok) impl_->ResetVelocityReplies();
+    return reply;
 }
 Reply Client::AcquireControl() {
     const auto reply = DecodeReply(impl_->Call("acquire"));
@@ -410,6 +439,12 @@ Reply Client::AcknowledgeFault() { return DecodeReply(impl_->Call("ack")); }
 std::string Client::PairingUrl() {
     const auto r = impl_->Call("pairing");
     return r.value("ok", false) ? r.at("data").value("url", "") : "";
+}
+Connection Client::ReadNavigationConnectionFile(const std::string &path) {
+    std::ifstream file(path);
+    if (!file) throw std::runtime_error("navigation connection file unavailable");
+    const auto j = Json::parse(file);
+    return {j.at("endpoint"), j.at("navigation_token"), "g1_ros_cmd_vel", 1500};
 }
 Connection Client::ReadConnectionFile(const std::string &path) {
     std::ifstream file(path);

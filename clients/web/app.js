@@ -79,7 +79,7 @@ const plannerHints = {LOADING:"正在加载规划器，机器人保持待命",WA
 // 这些阶段里参考动作归规划器所有，或正在交给它、收回来
 const plannerEngagedPhases = ['LOADING','WARMING','GENERATING','RUNNING','STOPPING'];
 const plannerPreparingPhases = ['LOADING','WARMING','GENERATING'];
-const descriptions = {"control acquired":"已取得控制权","released":"控制权已释放","control renewed":"控制权已续期","velocity accepted":"速度请求已受理","control entered requested state":"机器人已切换状态","control selected requested policy":"机器人已采用所选策略","control handled action request":"机器人已处理动作请求","control handled planner request":"机器人已处理规划器请求","no motion planner is active":"当前没有运行中的规划器","control acknowledged fault":"故障已确认","already in requested state":"已经在请求状态"};
+const descriptions = {"voice authorized":"已授权语音动作","navigation enabled":"已允许导航，等待新速度","control acquired":"已取得控制权","released":"控制权已释放","control renewed":"控制权已续期","velocity accepted":"速度请求已受理","control entered requested state":"机器人已切换状态","control selected requested policy":"机器人已采用所选策略","control handled action request":"机器人已处理动作请求","control handled planner request":"机器人已处理规划器请求","no motion planner is active":"当前没有运行中的规划器","control acknowledged fault":"故障已确认","already in requested state":"已经在请求状态"};
 const inApp = navigator.userAgent.includes("SpaceMITOperatorApp");
 history.replaceState(null, "", location.pathname);
 window.addEventListener('hashchange', () => {
@@ -185,7 +185,7 @@ function connect() {
       if (r.event === "status") {
         status = r.data; lastStatusAt = performance.now();
         if (statusStale) { statusStale = false; tell("状态更新已恢复，旧遥控输入不会继续执行"); }
-        if (!status.owns_control || !status.online || status.state !== "RL" || status.fault?.latched) {
+        if (!status.owns_control || status.automation?.returning || !status.online || status.state !== "RL" || status.fault?.latched) {
           endMotion(false);
         }
         render(); return;
@@ -324,7 +324,11 @@ function render() {
   const fresh = performance.now() - lastStatusAt < STATUS_PAUSE_MS;
   const online = authenticated && status?.online && fresh;
   const admin = authenticated && (status?.admin || !catalog?.admin_required);
-  const owns = online && admin && status.owns_control;
+  const managed = online && status.automation;
+  const held = online && admin && status.owns_control;
+  const owns = held && !managed?.returning;
+  const interrupt = managed && (managed.source === 'navigation' || managed.source === 'voice' ||
+    managed.voice === 'armed');
   updatePreview(online && admin && previewTicket && !suspended && !document.hidden &&
     document.body.dataset.mode === 'control' && ['real','sim'].includes(status.environment) && status.state === 'RL' &&
     !status.fault?.latched && catalog?.preview_paths?.[status.policy]);
@@ -335,7 +339,23 @@ function render() {
     ? (fresh ? "等待控制程序" : "网络延迟，等待恢复")
     : connectionWanted && token ? "连接中 · 自动重试" : "未连接";
   $("connection").classList.toggle("online", !!online);
-  const ownerLabel = online ? controlOwnerLabel(status.owner, owns) : "等待状态确认";
+  const ownerLabel = !online ? "等待状态确认" : managed?.source === 'navigation' ? '导航速度桥' :
+    managed?.source === 'voice' ? 'Robot Agent 执行动作' : controlOwnerLabel(status.owner, held);
+  $("authority").dataset.managed = String(!!managed);
+  const hint = [managed?.braking ? "正在减速，请等待" : managed?.returning ? "正在收稳，请等待" : "",
+    managed?.voice === "armed" ? "语音动作已授权" : managed?.voice === "chat" ? "语音仅对话" : "语音离线",
+    managed?.navigation_paused ? "导航速度已暂停，恢复前请取消旧目标" : ""];
+  $("automation").hidden = !managed;
+  $("automation").textContent = managed ? hint.filter(Boolean).join(" · ") : "";
+  $("takeover").hidden = !interrupt;
+  $("takeover").disabled = !admin || !interrupt;
+  $("takeover").textContent = managed?.source === 'navigation' ? "暂停导航速度并接管" : "撤销语音并接管";
+  $("grant-voice").hidden = !admin || managed?.voice !== 'chat' || !!status?.owner;
+  $("grant-voice").disabled = !admin || !managed?.can_grant;
+  $("grant-voice").title = managed?.can_grant ? "允许本机 Robot Agent 执行动作" : "请进入支持语音的策略并站稳";
+  $("resume-navigation").hidden = !admin || !managed?.navigation_paused || !!status?.owner || !!interrupt;
+  $("resume-navigation").disabled = !admin || !managed?.can_resume;
+  $("resume-navigation").title = "先取消旧导航目标并停止速度发布，再允许新的导航输入";
   $("owner").textContent = ownerLabel;
   $("state").textContent = status?.state === 'TRAJECTORY' ? '动作' : status?.state || "—";
   const stateLabels = {POWER_OFF:'电机未上电',DAMP:'阻尼保护',HOME:'复位姿态',ZERO:'准备姿态',RL:'策略运行中',TRAJECTORY:'TRAJECTORY',SAFETY:'安全保护'};
@@ -345,8 +365,9 @@ function render() {
   $("frequency").textContent = `${(status?.rl_hz || 0).toFixed(1)} Hz`;
   $("age").textContent = online ? `${status.age_ms.toFixed(0)} ms` : "—";
   $("active-policy").textContent = activePolicy()?.display_name || status?.policy || "—";
-  $("acquire").disabled = !online || !admin || !!status?.owner;
-  $("release").disabled = !owns;
+  $("acquire").hidden = !!interrupt;
+  $("acquire").disabled = !online || !admin || !!status?.owner || !!interrupt;
+  $("release").disabled = !held;
   const managing = document.body.dataset.mode === 'control';
   const hasPublicPage = Boolean(catalog?.admin_required || voicePort > 0);
   $("admin-entry").hidden = managing || !hasPublicPage;
@@ -422,8 +443,8 @@ function render() {
     b.classList.toggle("active", status?.state === target);
     if (target === "HOME") b.dataset.sitDown = returning ? "true" : "false";
     if (status?.restarting) b.disabled = true;
-    else if (target === 'POWER_OFF') b.disabled = !owns;
-    else if (target === 'DAMP') b.disabled = !owns || seatBlocked || status.state === 'DAMP' || status.state === 'SAFETY';
+    else if (target === 'POWER_OFF') b.disabled = !held;
+    else if (target === 'DAMP') b.disabled = !held || seatBlocked || status.state === 'DAMP' || status.state === 'SAFETY';
     else if (target === "HOME" && waitingForPosture) b.disabled = true;
     else if (target === "HOME" && returning)
       b.disabled = !owns || busy || fault?.latched || (status.state === "ZERO" ? !status.zero_ready || !status.seat_ready : !stopped);
@@ -470,7 +491,7 @@ function render() {
   const rl = !trajectory && owns && status.state === 'RL' && !fault?.latched;
   const actionReady = owns && status.state === (trajectory ? 'TRAJECTORY' : 'RL') && !fault?.latched;
   const movable = profile && ['vx','vy','wz'].some(axis => profile.minimum[axis] < 0 || profile.maximum[axis] > 0);
-  $("motion-state").textContent = rl ? (movable ? '可操作' : '定点站立') : owns ? '等待 RL'
+  $("motion-state").textContent = managed?.returning ? "正在收稳" : rl ? (movable ? '可操作' : '定点站立') : owns ? '等待 RL'
     : online && status.owner ? ownerLabel : '等待接管';
   const actionBusy = ['BLEND_IN','PLAYING','HOLDING','BLEND_OUT'].includes(status?.interaction.phase);
   const planners = trajectory ? [] : (p?.planners || []);
@@ -574,7 +595,7 @@ function releaseControl() {
   return request("release");
 }
 function motionAllowed(neutral = false) {
-  return authenticated && status?.owns_control && status.online && status.state === 'RL' &&
+  return authenticated && status?.owns_control && !status.automation?.returning && status.online && status.state === 'RL' &&
     (neutral || !status.motion_rearm_required) && !status.fault?.active && !status.fault?.latched &&
     !suspended && !document.hidden &&
     performance.now() - lastStatusAt < STATUS_PAUSE_MS;
@@ -746,6 +767,15 @@ document.querySelectorAll('[data-speed-mode]').forEach(button => {
 });
 for (const mode of ["suspended", "seated"]) {
   $("startup-" + mode).onclick = () => request("startup", {mode});
+}
+for (const [id, op] of [["takeover", "takeover"], ["grant-voice", "voice_grant"],
+                        ["resume-navigation", "navigation_resume"]]) {
+  $(id).onclick = () => {
+    if ($(id).disabled || $(id).hidden || !status?.automation || suspended || document.hidden ||
+        performance.now() - lastStatusAt >= STATUS_PAUSE_MS) return;
+    endMotion(false);
+    return request(op, {revision:status.automation.revision});
+  };
 }
 $("acquire").onclick = () => request('acquire');
 $("release").onclick = () => releaseControl();

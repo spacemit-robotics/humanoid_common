@@ -345,6 +345,8 @@ robot_base::RobotData MakeTwoDofRobot() {
 
 rl_policy::PolicyExecutorConfig MakeSonicPolicyConfig(int joint_count) {
     rl_policy::PolicyExecutorConfig config;
+    // Synthetic probes check adapter semantics without requiring K3 accelerator cores.
+    config.runtime.provider = "cpu";
     config.rl_default_pos.assign(joint_count, 0.0);
     for (int joint = 0; joint < joint_count; ++joint) {
         config.action_joint_index.push_back(joint);
@@ -681,6 +683,7 @@ void TestMjlabOriginAlignment() {
     const TempReference model("position_probe", std::string(
         reinterpret_cast<const char *>(bytes), sizeof(bytes)));
     rl_policy::PolicyExecutorConfig policy_config;
+    policy_config.runtime.provider = "cpu";
     policy_config.model_path = model.Path().string();
     policy_config.rl_default_pos = {0, 0, 0};
     policy_config.action_scale = {1};
@@ -1543,6 +1546,7 @@ void TestSonicSplitInference() {
     config.future_frames = 10;
     config.future_step = 5;
     config.encoder.model_path = encoder.Path().string();
+    config.encoder.runtime.provider = "cpu";
 
     auto policy_config = MakeSonicPolicyConfig(29);
     policy_config.model_path = decoder.Path().string();

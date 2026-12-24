@@ -30,6 +30,43 @@ int main() {
     status.policy = "dance";
     status.interaction_action = "rhythm";
     status.interaction_phase = "PLAYING";
+    config.clips["control.acquired"] = {file};
+    config.clips["control.released"] = {file};
+    config.clips["state.POWER_OFF"] = {file};
+    config.clips["state.SAFETY"] = {file};
+    operator_audio::Player prompts(config, false);
+    prompts.Queue("control.released");
+    prompts.Tick();
+    prompts.Queue("policy.dance");
+    assert(prompts.Busy());
+    prompts.Synchronize(status, true);  // Voice grant without a motion lease.
+    assert(!prompts.Busy());
+    status.owner = "voice#9";
+    prompts.Synchronize(status, true);
+    for (const auto *key : {"control.acquired", "policy.dance", "action.rhythm", "control.released"}) {
+        prompts.Queue(key);
+        assert(!prompts.Busy());
+    }
+    for (const auto *key : {"fault", "state.POWER_OFF", "state.SAFETY"}) {
+        prompts.Queue(key);
+        assert(prompts.Busy());
+        prompts.Clear();
+    }
+    status.owner.clear();
+    prompts.Synchronize(status, false);  // Revocation and release in the same frame.
+    prompts.Queue("control.released");
+    assert(!prompts.Busy());
+    prompts.Synchronize(status, true);
+    status.owner = "web#3";
+    prompts.Synchronize(status, false);
+    prompts.Queue("control.acquired");
+    assert(prompts.Busy());
+    prompts.Clear();
+    status.owner.clear();
+    prompts.Synchronize(status, false);
+    prompts.Queue("control.released");
+    assert(prompts.Busy());
+    prompts.Clear();
     operator_audio::Player player(config, false);
     const auto start_music = [&] {
         player.Queue("action.rhythm");

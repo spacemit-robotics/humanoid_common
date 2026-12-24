@@ -125,6 +125,40 @@ function harness() {
 
 async function main() {
     {
+        const h = harness(), socket = await h.ready();
+        assert.equal(h.element("automation").hidden, true);
+        assert.equal(h.element("takeover").hidden, true);
+        const send = async (id, op, revision) => {
+            assert.equal(h.element(id).hidden, false);
+            assert.equal(h.element(id).disabled, false);
+            h.element(id).onclick();
+            const request = socket.sent.at(-1);
+            assert.equal(request.op, op);
+            assert.equal(request.args.revision, revision);
+            socket.reply(request);
+            await flush();
+        };
+        h.status({automation: {source: "none", voice: "chat", revision: 2, can_grant: true}});
+        await send("grant-voice", "voice_grant", 2);
+        h.status({owner: "voice#3", automation: {source: "voice", voice: "armed", revision: 4}});
+        assert.equal(h.element("acquire").hidden, true);
+        await send("takeover", "takeover", 4);
+        h.status({owner: "web#1", owns_control: true,
+            automation: {source: "manual", voice: "chat", revision: 6, returning: true}});
+        assert.equal(h.element("takeover").hidden, true);
+        assert.equal(h.element('[data-state="POWER_OFF"]').disabled, false);
+        assert.equal(h.element('[data-state="DAMP"]').disabled, false);
+        assert.equal(h.run("motionAllowed()"), false);
+        h.push();
+        await h.advance(160);
+        assert.ok(!socket.sent.some(req => req.op === "teleop"));
+        h.status({owner: "g1_ros_cmd_vel#4", automation: {source: "navigation", voice: "chat", revision: 9}});
+        await send("takeover", "takeover", 9);
+        h.status({automation: {source: "none", voice: "chat", revision: 12,
+            navigation_paused: true, can_resume: true}});
+        await send("resume-navigation", "navigation_resume", 12);
+    }
+    {
         const h = harness();
         await h.ready();
         const power = {state: "POWER_OFF", environment: "sim", startup: "suspended", startup_switchable: true};

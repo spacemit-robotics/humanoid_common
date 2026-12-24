@@ -23,6 +23,8 @@ public:
     bool Connected() const;
     std::string LastError() const;
     Status LatestStatus() const;
+    // Read the voice grant/ownership flag from the same status frame.
+    Status LatestStatus(bool *voice_active) const;
     // Requires authentication, not a control lease. Re-subscribe after reconnecting.
     Reply SubscribeRobotFeedback(bool enabled = true);
     // Thread-safe snapshot; fresh becomes false on timeout, unsubscribe or disconnect.
@@ -37,6 +39,15 @@ public:
     // Requests are serialized, bounded and never automatically retried.
     // The caller renews its lease explicitly while actively operating.
     Reply AcquireControl();
+    // A navigation sample is valid only in the unblocked revision in which it arrived.
+    struct NavigationAccess {
+        uint64_t revision = 0;
+        bool inhibited = true;  // Discard a stream held across takeover until neutral or silence.
+        bool hold_idle = false;
+    };
+    NavigationAccess Navigation() const;
+    Reply AcquireNavigation(uint64_t revision);
+    static Connection ReadNavigationConnectionFile(const std::string &path);
     Reply RenewControl();
     Reply ReleaseControl();
     Reply RequestState(const std::string &state);

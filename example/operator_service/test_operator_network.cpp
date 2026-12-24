@@ -18,6 +18,7 @@
 #include <filesystem> // NOLINT(build/c++17): the operator service uses C++17.
 #include <fstream>
 #include <functional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -30,6 +31,39 @@
 #include "transport_executor.h"
 
 namespace {
+void CheckPairingPathConflicts(operator_service::Config config, const std::filesystem::path &dir) {
+    const auto base = dir / "credential";
+    config.credential_file = base.string();
+    config.qr_file = (dir / "access.svg").string();
+    config.connection_file = (dir / "connection.json").string();
+    const auto rejected = [](operator_service::Config candidate) {
+        try {
+            operator_service::PreparePairing(&candidate);
+        } catch (const std::runtime_error &error) {
+            return std::string(error.what()).find("distinct paths") != std::string::npos;
+        }
+        return false;
+    };
+
+    auto conflict = config;
+    conflict.qr_file = (dir / "." / "credential.voice").string();
+    assert(rejected(conflict));
+    assert(!std::filesystem::exists(base) && !std::filesystem::exists(conflict.qr_file));
+
+    operator_service::PreparePairing(&config);
+    assert(rejected(conflict));
+    conflict = config;
+    conflict.connection_file = (dir / "nested" / ".." / "credential.voice").string();
+    assert(rejected(conflict));
+    std::filesystem::create_directory_symlink(dir, dir / "alias");
+    conflict.qr_file = (dir / "alias" / "." / "credential.navigation").string();
+    conflict.connection_file = config.connection_file;
+    assert(rejected(conflict));
+    auto restart = config;
+    operator_service::PreparePairing(&restart);
+    assert(restart.voice_token == config.voice_token && restart.navigation_token == config.navigation_token);
+}
+
 bool Wait(const std::function<bool()> &predicate) {
     for (int i = 0; i < 60; ++i) {
         if (predicate()) return true;
@@ -121,6 +155,8 @@ int main(int argc, char *argv[]) {
     yaml["operator_service"]["action_preview_root"] = simulation ? previews.string() : "previews";
     const auto config_path = (root / "config.yaml").string();
     std::ofstream(config_path) << yaml;
+    if (administrator) CheckPairingPathConflicts(operator_service::LoadConfig(config_path),
+        std::filesystem::path(directory) / "pairing");
     auto control = transport::CreateV2(config_path);
     assert(control->Init(config_path, transport::Role::CONTROL));
     auto driver = transport::CreateV2(config_path);

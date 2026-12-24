@@ -88,6 +88,17 @@ void SecureParent(const std::string &path) {
         throw std::runtime_error("operator directory requires owner mode 0700");
 }
 
+// Resolve directory aliases even on first startup, when the leaf does not exist.
+// Leave the leaf untouched for the O_NOFOLLOW checks at open time.
+std::string PairingPath(const std::string &path) {
+    const std::filesystem::path file(path);
+    if (!file.has_filename() || file.filename() == "." || file.filename() == ".." ||
+        path.find('\0') != std::string::npos)
+        throw std::runtime_error("invalid operator file path");
+    SecureParent(path);
+    return (std::filesystem::canonical(file.parent_path()) / file.filename()).string();
+}
+
 void WritePrivate(const std::string &path, const std::string &data, int flags) {
     SecureParent(path);
     const int fd = open(path.c_str(), flags | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
@@ -178,22 +189,24 @@ void PreparePairing(Config *config) {
         url.find_first_of("?#\r\n@ ") != std::string::npos)
         throw std::runtime_error(
             "public_url must be an HTTP origin without credentials, query or fragment");
-    if (config->credential_file.empty() || config->qr_file.empty() || config->credential_file == config->qr_file ||
-        config->credential_file == config->connection_file || config->qr_file == config->connection_file)
+    const auto connection = PairingPath(config->connection_file);
+    const auto qr = PairingPath(config->qr_file);
+    const auto credential = PairingPath(config->credential_file);
+    const auto navigation = credential + ".navigation";
+    const auto voice = credential + ".voice";
+    const auto control = credential + ".control";
+    const auto overlaps_output = [&](const std::string &path) { return path == connection || path == qr; };
+    if (connection == qr || overlaps_output(credential) ||
+        (config->managed_motion && (overlaps_output(navigation) || overlaps_output(voice))) ||
+        (!config->admin_password_hash.empty() && overlaps_output(control)))
         throw std::runtime_error("credential, QR and connection files must be distinct paths");
-    SecureParent(config->connection_file);
-    config->token = PersistentSecret(config->credential_file);
-    const auto role_secret = [config](const std::string &role) {
-        const auto path = config->credential_file + "." + role;
-        if (path == config->connection_file || path == config->qr_file)
-            throw std::runtime_error(role + " credential requires a separate path");
-        return PersistentSecret(path);
-    };
+
+    config->token = PersistentSecret(credential);
     if (config->managed_motion) {
-        config->navigation_token = role_secret("navigation");
-        config->voice_token = role_secret("voice");
+        config->navigation_token = PersistentSecret(navigation);
+        config->voice_token = PersistentSecret(voice);
     }
-    if (!config->admin_password_hash.empty()) config->control_token = role_secret("control");
+    if (!config->admin_password_hash.empty()) config->control_token = PersistentSecret(control);
     WritePrivate(config->qr_file, PairingSvg(PairingUrl(*config)), O_CREAT);
 }
 

@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include "motion_planner/reference/reference.h"
 #include "robot_base.h"
 
 namespace behavior_manager {
@@ -78,13 +79,12 @@ struct ReferenceTrajectory {
 /**
  * @brief 规划器的一次发布
  *
- * trajectory 与 action 二选一：模型类规划器给出显式轨迹；决策类规划器给出
- * 跟踪策略动作目录中的参考动作名，由跟踪策略负责加载、过渡和播放。每个新的
- * 发布对象都是一次新的指令：给出 action 时跟踪策略从该动作的首帧重新起播。
+ * 保留本地轨迹和动作目录入口。其他实时参考由各类型自行注册，与这两项互斥。
  */
 struct PlannerOutput {
     ReferenceTrajectory trajectory;
     std::string action;
+    motion_reference::Reference reference;
 };
 
 /** @brief 操作端给实时规划器的运动指令，已按该规划器的 command.limits 限幅 */
@@ -198,6 +198,7 @@ struct PlannerContext {
         robot_base::ThreadLoop::Background("motion_planner");  ///< 规划器工作线程配置
     std::vector<float> standby_joint_pos;  ///< 可选的 SDK 顺序站姿，留空时步态规划器沿用启动姿态
     std::function<void()> on_warmup;  ///< 可选：模型加载完成、开始预热时调用，用于上报进度
+    motion_reference::Parameters reference_parameters;  ///< 跟踪器接受的参考参数
 };
 
 using PlannerFactory = std::function<std::unique_ptr<Planner>(const PlannerContext &)>;
@@ -207,6 +208,7 @@ struct PlannerType {
     Category category = Category::REALTIME;
     Kind kind = Kind::MODEL;
     PlannerFactory factory;  ///< 在宿主后台线程调用；返回对象须实现 category 对应的接口
+    const motion_reference::Schema &(*default_reference)() = nullptr;  ///< 旧配置省略 reference_type 时的默认类型
 };
 
 /** @brief 注册规划器类型；type 为空、重复或缺少 factory 时抛出异常。 */

@@ -94,6 +94,7 @@ public:
         if (output_) {
             output_->actuation_mode = robot_base::ActuationMode::HYBRID;
             output_->target_torque.assign(output_->target_pos.size(), 0.0);
+            output_->aux_target_pos.clear();
             if (!live_handoff_) {
                 output_->kp = config_.kp;
                 output_->kd = config_.kd;
@@ -118,6 +119,8 @@ public:
         cached_sim_limits_.reset();
         applied_sim_limits_.reset();
         cached_action_.clear();
+        cached_aux_target_.clear();
+        infer_aux_target_.clear();
         cached_kp_ = config_.kp;
         cached_kd_ = config_.kd;
         action_sequence_ = 0;
@@ -166,6 +169,13 @@ public:
             target_buffer_.resize(ndof);
             applied_target_buffer_.resize(ndof);
             infer_snapshot_ = robot_base::RobotData::Create(static_cast<int>(ndof));
+            // Auxiliary joints cross both threads by value; sized once.
+            for (auto *values : {&sample_aux_joint_pos_, &sample_aux_joint_vel_,
+                    &infer_snapshot_.aux_joint_pos, &infer_snapshot_.aux_joint_vel,
+                    &infer_aux_target_, &cached_aux_target_}) {
+                values->reserve(robot_base::kMaxAuxiliaryJoints);
+            }
+            if (output_) output_->aux_target_pos.reserve(robot_base::kMaxAuxiliaryJoints);
             infer_obs_.resize(policy_.ObsDim());
             infer_action_.reserve(policy_.ActionDim());
             infer_raw_action_.reserve(policy_.ActionDim());
@@ -289,6 +299,8 @@ public:
                     sample_rpy_ = sensor_->rpy;
                     sample_joint_pos_ = sensor_->joint_pos;
                     sample_joint_vel_ = sensor_->joint_vel;
+                    sample_aux_joint_pos_ = sensor_->aux_joint_pos;
+                    sample_aux_joint_vel_ = sensor_->aux_joint_vel;
                     sample_base_pos_ = sensor_->base_pos;
                     sample_base_quat_ = sensor_->base_quat;
                     sample_base_vel_ = {
@@ -378,6 +390,7 @@ public:
                 output_->target_pos = target_pos;
                 output_->kp = cached_kp_;
                 output_->kd = cached_kd_;
+                output_->aux_target_pos = cached_aux_target_;
                 ApplyHandoffGains();
                 applied_action_sequence_ = action_sequence_;
                 int ndof = static_cast<int>(output_->target_pos.size());
@@ -422,6 +435,8 @@ public:
     void OnExit() override {
         StopInference();
         live_handoff_ = false;
+        // Other states do not command auxiliary joints; the driver keeps the last target.
+        if (output_) output_->aux_target_pos.clear();
         // 历史观测、last_action 和模型反馈状态已被本轮推理修改。下次进入必须
         // 使用 BehaviorManager 在安全状态重新准备的新实例，兼容路径则重新 Init。
         runtime_prepared_ = false;
@@ -635,6 +650,8 @@ private:
             rpy = sample_rpy_;
             joint_pos = sample_joint_pos_;
             joint_vel = sample_joint_vel_;
+            infer_snapshot_.aux_joint_pos = sample_aux_joint_pos_;
+            infer_snapshot_.aux_joint_vel = sample_aux_joint_vel_;
             base_pos = sample_base_pos_;
             base_quat = sample_base_quat_;
             base_vel = sample_base_vel_;
@@ -738,6 +755,12 @@ private:
                 adapter_ready = policy_adapter_->ReadyForPolicySwitch();
                 finished = policy_adapter_->PlaybackFinished();
                 policy_adapter_->ApplyJointGains(joint_kp, joint_kd);
+                const std::vector<double> *auxiliary = policy_adapter_->AuxiliaryTargets();
+                if (auxiliary) {
+                    infer_aux_target_ = *auxiliary;
+                } else {
+                    infer_aux_target_.clear();
+                }
                 diagnostics.model_variant = policy_adapter_->ActiveModelName();
                 diagnostics.interaction = policy_adapter_->GetInteractionStatus();
                 const robot_base::PlannerStatus *planner = policy_adapter_->PlannerStatus();
@@ -811,6 +834,7 @@ private:
                 ? policy_adapter_->SimulationActionLimits() : std::nullopt;
             cached_kp_ = joint_kp;
             cached_kd_ = joint_kd;
+            cached_aux_target_ = infer_aux_target_;
             has_action_ = true;
             cached_release_sequence_ = release_sequence;
             action_published = RLRuntimeClock::now();
@@ -865,6 +889,7 @@ private:
     std::array<double, 3> sample_gyro_ = {};
     std::array<double, 3> sample_rpy_ = {};
     std::vector<double> sample_joint_pos_;
+    std::vector<double> sample_aux_joint_pos_, sample_aux_joint_vel_;
     std::vector<double> sample_joint_vel_;
     std::array<double, 3> sample_base_pos_ = {};
     std::array<double, 4> sample_base_quat_ = {};
@@ -886,6 +911,8 @@ private:
     std::vector<double> cached_action_;
     std::optional<std::array<double, 2>> cached_sim_limits_;  // guarded by mutex_action_
     std::optional<std::array<double, 2>> applied_sim_limits_;  // control thread only
+    std::vector<double> cached_aux_target_;  // Auxiliary targets of the cached action; may be empty.
+    std::vector<double> infer_aux_target_;
     std::vector<double> cached_kp_;
     std::vector<double> cached_kd_;
     std::atomic<int64_t> last_action_published_ns_{0};

@@ -29,6 +29,7 @@ inline robot_base::RobotFeedback MakeFeedbackSnapshot(const robot_base::RobotDat
     result.fresh = fresh;
     result.sequence = sequence;
     result.num_dof = state.num_dof;
+    if (state.environment == robot_base::RuntimeEnvironment::SIMULATION) result.sim_goals = state.sim_goals;
     result.source_time_s = state.time;
     result.received_at_unix_s = received_at_unix_s;
     result.age_s = age_s;

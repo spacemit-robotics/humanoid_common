@@ -19,6 +19,11 @@ expect_fail test_robot_base /nonexistent/path.yaml      # 坏配置路径
 expect_fail test_behavior                               # 缺参
 expect_fail test_transport_executor                     # 缺参
 expect_fail test_driver_runtime                         # 缺参
+if command -v vla_runtime >/dev/null 2>&1; then         # 仅启用感知功能的构建提供
+  expect_fail vla_runtime                               # 缺参
+  expect_fail vla_runtime /nonexistent/path.yaml        # 坏配置路径
+  expect_fail vla_runtime example/robot_base/config_example.yaml  # 缺 vla_runtime 节点
+fi
 
 if [[ "$fail" -ne 0 ]]; then echo "humanoid-common error-path: FAILED"; exit 1; fi
 echo "humanoid-common error-path: PASS"

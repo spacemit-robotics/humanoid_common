@@ -187,6 +187,43 @@ void TestValidateOutput() {
     action.trajectory = valid.trajectory;
     Require(!ValidateOutput(action, kDof).empty(), "an output is either an action or a trajectory");
     Require(!ValidateOutput(PlannerOutput{}, kDof).empty(), "an empty output must fail");
+
+    const auto latent = fake_planners::ConstantLatent(4, 10, 0.5F, 1.0, 2);
+    Require(ValidateOutput(latent, kDof).empty(), "a well-formed latent must pass");
+    Require(latent.reference.Schedule().samples == 10 && std::abs(latent.reference.Schedule().duration - 0.18) < 1.0e-9,
+        "a latent of 10 rows at 50 fps spans 0.18 s");
+    Require(ValidateOutput(fake_planners::ConstantLatent(4, 1, 0.5F, 1.0, 0), kDof).empty(),
+        "a single row without auxiliary targets is a valid latent");
+    output = latent;
+    output.reference.Get<motion_reference::Latent>().space.clear();
+    Require(!ValidateOutput(output, kDof).empty(), "a latent must name its space");
+    output = latent;
+    output.reference.Get<motion_reference::Latent>().values.pop_back();
+    Require(!ValidateOutput(output, kDof).empty(), "latent values must form whole rows");
+    output = latent;
+    output.reference.Get<motion_reference::Latent>().dim = 0;
+    Require(!ValidateOutput(output, kDof).empty(), "a latent needs a positive dimension");
+    output = latent;
+    output.reference.Get<motion_reference::Latent>().fps = -50.0;
+    Require(!ValidateOutput(output, kDof).empty(), "a latent needs a positive row rate");
+    output = latent;
+    output.reference.Get<motion_reference::Latent>().aux_target_pos.pop_back();
+    Require(!ValidateOutput(output, kDof).empty(), "auxiliary targets must cover every latent row");
+    output = latent;
+    output.reference.Get<motion_reference::Latent>().aux_dim = 0;
+    Require(!ValidateOutput(output, kDof).empty(), "auxiliary targets need a declared width");
+    output = latent;
+    output.reference.Get<motion_reference::Latent>().aux_target_pos[3] = std::numeric_limits<float>::infinity();
+    Require(!ValidateOutput(output, kDof).empty(), "a non-finite auxiliary target must fail");
+    output = latent;
+    output.reference.Get<motion_reference::Latent>().values[5] = std::numeric_limits<float>::quiet_NaN();
+    Require(!ValidateOutput(output, kDof).empty(), "a non-finite latent value must fail");
+    output = latent;
+    output.trajectory = valid.trajectory;
+    Require(!ValidateOutput(output, kDof).empty(), "an output is either a trajectory or a latent");
+    output = latent;
+    output.action = "wave";
+    Require(!ValidateOutput(output, kDof).empty(), "an output is either an action or a latent");
     std::cout << "planner output validation: PASS" << std::endl;
 }
 
@@ -337,6 +374,32 @@ void TestRejections() {
     tracker.Start("sim_only");
     Require(tracker.UntilPhase(Phase::RUNNING), "the planner must start in its enabled environment");
     std::cout << "planner start refusals: PASS" << std::endl;
+}
+
+void TestAuxiliaryStartup() {
+    auto &script = GetScript();
+    script.Reset();
+    auto tool = MakePlanner("tool", "fake_trajectory");
+    tool.requires_auxiliary = true;
+    {
+        Tracker tracker(MakeHost({tool}));
+        tracker.Start("tool");
+        Require(tracker.UntilPhase(Phase::FAILED) && tracker.time_s >= 2.0 &&
+            !tracker.host.Engaged() && script.started == 0,
+            "an unavailable tool must time out and release its request");
+        tracker.Start("tool");
+        tracker.Step(20);
+        Require(tracker.host.Engaged() && script.started == 0, "a retry needs its own attachment window");
+        tracker.robot.aux_joint_pos = {0.0};
+        tracker.robot.aux_joint_vel = {0.0};
+        Require(tracker.UntilPhase(Phase::RUNNING) && script.started == 1, "tool feedback must unblock startup");
+    }
+    script.Reset();
+    Tracker real(MakeHost({tool}));
+    real.robot.environment = robot_base::RuntimeEnvironment::REAL;
+    real.Start("tool");
+    Require(real.UntilPhase(Phase::FAILED) && Contains(real.status().detail, "当前模型缺少") &&
+        script.started == 0, "hardware must not wait for simulated attachment");
 }
 
 void TestBackgroundLoad() {
@@ -853,6 +916,16 @@ public:
         return {};
     }
 
+    RecordingSink() {
+        Bind<motion_reference::Latent>([this](const auto &latent, double, bool replace, double) -> std::string {
+            if (!accept_latent) return "does not accept latent";
+            calls.push_back(std::string("latent") + (replace ? ":replace" : ""));
+            value = latent.values[0];
+            auxiliary = latent.aux_target_pos.empty() ? 0.0F : latent.aux_target_pos[0];
+            return {};
+        });
+    }
+
     void FollowStandby(double) override { calls.push_back("standby"); }
 
     behavior_manager::motion_planner::PlaybackState Playback(double) const override {
@@ -866,7 +939,9 @@ public:
     std::vector<std::string> calls;
     std::string missing_action;
     bool reject_trajectory = false;
+    bool accept_latent = true;
     float value = 0.0F;
+    float auxiliary = 0.0F;
     behavior_manager::motion_planner::PlaybackState playback;
     mutable int playback_queries = 0;
 };
@@ -951,7 +1026,7 @@ void TestBinding() {
     script.Reset();
     const auto host = [] {
         return MakeHost({MakePlanner("walker", "fake_trajectory"), MakePlanner("chooser", "fake_choice"),
-            MakePlanner("writer", "fake_generator", Category::OFFLINE)});
+            MakePlanner("writer", "fake_generator", Category::OFFLINE), MakePlanner("brain", "fake_latent")});
     };
     for (const bool offline : {false, true}) {
         auto config = host();
@@ -1082,6 +1157,52 @@ void TestBinding() {
         Require(tracker.Until([&] { return tracker.binding.Following(); }), "nothing was selected");
         Require(tracker.sink.Take() == Calls{"action:gesture"}, "an offline planner may name a catalog action");
     }
+    {
+        // Latent planner: taken over at once, later segments replace it in place.
+        BoundTracker tracker(host());
+        tracker.Start("brain");
+        Require(tracker.Until([&] { return tracker.binding.Following(); }), "no latent was published");
+        Require(tracker.sink.Take() == Calls{"latent"} && tracker.sink.value == 0.5F &&
+            tracker.sink.auxiliary == -0.5F, "the first latent segment must be handed to the tracker");
+        Require(tracker.binding.Status().phase == Phase::RUNNING, "a followed latent is a running planner");
+        tracker.Step();
+        Require(tracker.binding.Status().reference_remaining_s > 0.0F &&
+            tracker.binding.Status().reference_remaining_s <= 0.18F + 1.0e-6F,
+            "the remaining time of a latent is measured to its last row");
+        tracker.command.vx = 0.2F;
+        Require(tracker.Until([&] { return tracker.sink.value == 0.7F; }), "the next latent was not delivered");
+        Require(tracker.sink.Take() == Calls{"latent:replace"}, "later latent segments replace the first");
+        for (int index = 0; index < 5; ++index) tracker.Step();
+        Require(tracker.sink.calls.empty() && tracker.sink.playback_queries == 0,
+            "an unchanged latent is not delivered again and has no playback progress");
+        tracker.Stop();
+        Require(tracker.Until([&] { return !tracker.binding.Engaged(); }), "the latent planner did not stop");
+        Require(tracker.sink.Take() == Calls{"standby"} && !tracker.binding.Following(),
+            "stopping a latent planner returns to the standby reference");
+
+        // An invalid latent never reaches the tracker.
+        script.invalid_output = true;
+        tracker.command.vx = 0.0F;
+        tracker.Start("brain");
+        Require(tracker.UntilPhase(Phase::FAILED) && tracker.sink.calls.empty() &&
+            Contains(tracker.binding.Status().detail, "non-finite"),
+            "an invalid latent must fail the planner before the tracker sees it");
+        script.invalid_output = false;
+
+        // A tracker without latent input keeps its reference.
+        tracker.sink.accept_latent = false;
+        tracker.Start("brain");
+        Require(tracker.UntilPhase(Phase::FAILED) && tracker.sink.calls.empty() &&
+            Contains(tracker.binding.Status().detail, "does not accept latent"),
+            "a tracker that cannot follow a latent must fail the planner");
+        tracker.sink.accept_latent = true;
+
+        // Latent references are published on the RL time axis, which an offline result lacks.
+        tracker.Start("writer", "latent");
+        Require(tracker.UntilPhase(Phase::FAILED) && tracker.sink.calls.empty() &&
+            Contains(tracker.binding.Status().detail, "offline planners cannot publish a typed reference"),
+            "an offline planner must not publish a latent");
+    }
     script.Reset();
     std::cout << "planner binding: PASS" << std::endl;
 }
@@ -1096,6 +1217,7 @@ int main() {
         TestRealtimeLifecycle();
         TestUnloadAndSwitch();
         TestRejections();
+        TestAuxiliaryStartup();
         TestBackgroundLoad();
         TestSupersededStart();
         TestFailures();

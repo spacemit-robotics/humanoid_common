@@ -167,6 +167,12 @@ HostConfig LoadHostConfig(const std::string &yaml_path,
         PlannerConfig config;
         config.name = entry.name;
         config.type = entry.type;
+        if (auto id = yaml.Read<std::string>(entry.base + ".reference_type"))
+            config.reference_type = &motion_reference::Lookup(*id);
+        else if (type->default_reference)
+            config.reference_type = &type->default_reference();
+        config.instruction_mode = yaml.Read<bool>(entry.base + ".command.instruction_mode").value_or(false);
+        config.requires_auxiliary = yaml.Read<bool>(entry.base + ".requires_auxiliary").value_or(false);
         config.category = type->category;
         config.environments = entry.environments;
         config.minimum_command = {entry.limits.min_vx, entry.limits.min_vy, entry.limits.min_wz};
@@ -237,6 +243,8 @@ public:
         }
         // Sized once, so posting a job from the tracker thread only copies values.
         job_.robot = robot_base::RobotData::Create(num_dof_);
+        job_.robot.aux_joint_pos.reserve(robot_base::kMaxAuxiliaryJoints);
+        job_.robot.aux_joint_vel.reserve(robot_base::kMaxAuxiliaryJoints);
         job_.argument.reserve(robot_base::kPlannerArgumentMaxLength);
         argument_.reserve(robot_base::kPlannerArgumentMaxLength);
         worker_ = std::thread(&Impl::WorkerLoop, this);
@@ -433,6 +441,7 @@ private:
 
     void Begin(int index, const std::string &argument) {
         ++start_id_;
+        auxiliary_wait_s_ = -1.0;
         active_ = index;
         argument_ = argument;
         ++argument_sequence_;
@@ -498,9 +507,19 @@ private:
                 playback, argument_, argument_sequence_, releasing_};
             planner->Update(input);
             auto output = planner->Output();
+            // A stream can withdraw a reference while remaining available for instructions.
+            if (!output && output_ && !output_->reference.Empty()) {
+                output_.reset();
+                seen_output_.reset();
+                status_.reference_remaining_s = 0.0F;
+            }
             if (output && output != seen_output_ && job_kind_ == JobKind::NONE) {
+                if (Active().reference_type && output->reference.Type() != Active().reference_type) {
+                    Fail("planner output differs from configured reference_type");
+                    return;
+                }
                 seen_output_ = output;
-                if (output->action.empty()) {
+                if (output->action.empty() && output->reference.Empty()) {
                     job_.kind = JobKind::PREPARE;
                     job_.publication = std::move(output);
                     Post();
@@ -544,8 +563,10 @@ private:
         }
         if (output_ && output_->action.empty()) {
             const auto &trajectory = output_->trajectory;
-            status_.reference_remaining_s = NonNegative(
-                trajectory.start_time_s + trajectory.Duration() - time_s_);
+            const auto &ref = output_->reference;
+            const double end = ref.Empty() ? trajectory.start_time_s + trajectory.Duration()
+                : ref.start_time_s + ref.Schedule().duration;
+            status_.reference_remaining_s = std::isfinite(end) ? NonNegative(end - time_s_) : 0.0F;
             status_.progress = 0.0F;
         } else {
             status_.reference_remaining_s = 0.0F;
@@ -593,6 +614,18 @@ private:
     }
 
     void PostStart(const robot_base::RobotData &robot) {
+        if (Active().requires_auxiliary && robot.aux_joint_pos.empty()) {
+            if (environment_ == robot_base::RuntimeEnvironment::SIMULATION) {
+                // The request goes to the driver during loading. Start the policy only
+                // after an observation from the equipped physics model arrives.
+                if (auxiliary_wait_s_ < 0.0) auxiliary_wait_s_ = time_s_;
+                if (time_s_ - auxiliary_wait_s_ < 2.0) return;
+                Fail("灵巧手未就绪，请在支持移动操作的场景中站稳并让双手离开物体");
+            } else {
+                Fail("当前模型缺少移动操作所需的附属关节");
+            }
+            return;
+        }
         job_.kind = JobKind::START;
         job_.robot = robot;
         job_.time_s = time_s_;
@@ -715,7 +748,7 @@ private:
         }
         if (running_) {
             if (releasing_) return Phase::STOPPING;
-            return output_ ? Phase::RUNNING : Phase::WARMING;
+            return output_ || Active().instruction_mode ? Phase::RUNNING : Phase::WARMING;
         }
         if (job_kind_ != JobKind::NONE) return Phase::STOPPING;
         if (loaded_ < 0) return Phase::IDLE;
@@ -797,6 +830,9 @@ private:
                     break;
                 case JobKind::GENERATE:
                     result.output = Generate(background);
+                    if (result.output && !result.output->reference.Empty()) {
+                        throw std::runtime_error("offline planners cannot publish a typed reference");
+                    }
                     if (result.output && result.output->action.empty() && config_.prepare_trajectory) {
                         result.install = config_.prepare_trajectory(result.output->trajectory);
                     }
@@ -934,6 +970,7 @@ private:
     double time_s_ = 0.0;
     double release_started_s_ = 0.0;
     bool loading_ = false;             // The pending start includes loading the planner.
+    double auxiliary_wait_s_ = -1.0;
     double prepare_started_s_ = 0.0;   // RL time at which that load was posted.
     double expected_prepare_s_ = 0.0;  // Estimated duration of that load; 0 when unknown.
     double rate_window_start_s_ = 0.0;

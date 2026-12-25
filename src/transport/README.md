@@ -111,10 +111,17 @@ transport:
 ```
 
 切换传输方式只需修改 `type` 字段，应用代码无需任何改动。
+状态包和控制包为固定布局，分别是 3206 和 2839 字节，其中附属关节各占 32 个槽位；
+SHM 的 `slot_size` 须不小于最大的包，UDP 在 1500 字节 MTU 下由 IP 层分片传输。
+UDP 发送仿真状态包时，若暂时无法写入，最多等待 2 ms 并重试一次，系统调用被中断时直接重试一次。
+重试失败仍向驱动报错。实机状态包、控制指令和其他通道保持单次非阻塞发送。
 SHM 的控制通道为 `state`、`control`、`hmi`、`status`。
 关节和 IMU 反馈从 driver 发往 HMI，SHM 通道名为 `/hmrs_<prefix>_feedback`。
 使用 UDP 时，在两端配置 `transport.udp.feedback_port`，driver 向
 `hmi_ip:feedback_port` 发布反馈。该端口须与其他 UDP 通道的端口不同。
+反馈包在关节数组前增加了 4 字节 `sim_goals`，第 N−1 位表示当前仿真场景的第 N 个目标已达到，实机为零。
+v9 同时更新了状态包、控制包和反馈包。升级时须一起重新编译并重启 driver、control 和 HMI，
+跨机运行时也须保证两端使用相同的协议版本。
 
 ### DDS 配置
 

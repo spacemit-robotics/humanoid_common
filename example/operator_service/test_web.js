@@ -85,7 +85,11 @@ function element(key) {
         const attributes = new Map();
         elements.set(key, {value: "", dataset: {}, style: {setProperty() {}},
             classList: {toggle() {}, remove() {}, add() {}},
-            querySelector: part => element(`${key} ${part}`), replaceChildren() {},
+            querySelector: part => element(`${key} ${part}`), children: [], replaceChildren(...items) { this.children = items; },
+            append(item) { this.children.push(item); },
+            querySelectorAll(selector) {
+                return this.children.flatMap(row => row.children.filter(child => child.type === selector));
+            },
             setAttribute: (name, value) => attributes.set(name, value), getAttribute: name => attributes.get(name),
                 removeAttribute: name => attributes.delete(name),
             hasPointerCapture: () => false, setPointerCapture() {}, focus() {},
@@ -94,7 +98,8 @@ function element(key) {
     return elements.get(key);
 }
 const context = vm.createContext({
-    document: {body: element("body"), getElementById: element, hidden: false,
+    AbortController, TextEncoder, setTimeout: () => {}, clearTimeout() {}, clearInterval() {},
+    document: {createElement: () => element(Symbol()), body: element("body"), getElementById: element, hidden: false,
         querySelector: element, querySelectorAll: selector => {
             if (selector === '[data-state]') return ['POWER_OFF', 'DAMP', 'HOME', 'ZERO', 'RL'].map(state => {
                 const button = element('state-' + state); button.dataset.state = state; return button;
@@ -252,6 +257,94 @@ async function main() {
     for (let i = 0; i < 22; ++i) await tick();
     close(run("motion.value.vx"), 0.6);
     assert.equal(run("pointers.size"), 1, "missing velocity replies must not cancel current input");
+    run("call = async (op, args) => { captured.push({op,args}); return {ok:true}; };");
+    const task = {...walk, name: "brain", category: "realtime", instruction_mode: true,
+        presets: [{key: "open", display_name: "开冰箱", group: "冰箱", aliases:["打开冰箱", "冰箱"]},
+            {key: "close", display_name: "关冰箱", group: "冰箱", aliases:["冰箱"]},
+            {key: "drawer", display_name: "拉开抽屉", group: "抽屉"}]};
+    render({...catalog, policies: [{...walk, planners: [task]}]});
+    assert.equal(element("planner-panel").hidden, true);
+    assert.equal(element("instruction-panel").hidden, false);
+    run('previewTicket = "test"; status.environment = "sim"; catalog.preview_paths = {"walk:brain":"preview_walk_brain"}; render()');
+    assert.equal(run("previewSession"), null);
+    element("enter-instruction").onclick();
+    assert.equal(captured.at(-1).op, "planner");
+    assert.equal(captured.at(-1).args.argument, "");
+    run('status.planner = {phase:"RUNNING",name:"brain",preset_argument:""}; render()');
+    assert.equal(element("instruction-state").textContent, "等待指令");
+    assert.equal(run("previewSession.source"), "preview_walk_brain");
+    assert.equal(element("camera-legend").hidden, true);
+    assert.equal(element("instruction-presets").children.length, 2);
+    const buttons = element("instruction-presets").querySelectorAll("button");
+    const mic = element("instruction-mic");
+    assert.equal(element("instruction-voice").hidden, true);
+    context.window.OperatorBooth = {matchStep: require(path.join(root, "booth_scenes.js")).matchStep};
+    run("catalog.instruction_asr = true; render()");
+    assert.equal(element("instruction-voice").hidden, false);
+    const press = {...pointer(33, 0, 0), isPrimary:true};
+    const speak = async text => {
+        context.speech = text;
+        run(`call = async (op, args) => {
+            captured.push({op,args});
+            return {ok:true, data:{text:speech}};
+        }`);
+        await mic.onpointerdown(press);
+        assert.equal(captured.at(-1).args.action, "start");
+        await mic.onpointerup(press);
+        return captured.at(-1);
+    };
+    for (const text of ["", "不要打开冰箱", "冰箱", "开冰箱再关冰箱", "继续"])
+        assert.equal((await speak(text)).op, "instruction_mic");
+    assert.equal((await speak("打开 冰箱。")).args.argument, "open");
+    run('status.planner.preset_argument = "open"; render()');
+    assert.equal((await speak("停下！")).args.argument, "");
+    run('status.planner.preset_argument = ""; render()');
+    assert.equal((await speak("继续")).args.argument, "open");
+    for (const invalidate of ["status.owns_control=false; render()", "sendInstruction('')",
+        "status.planner.sequence=17; render()", "status.environment='real'; render()"]) {
+        await mic.onpointerdown(press);
+        let finish;
+        context.pendingTranscript = new Promise(resolve => { finish = resolve; });
+        run('call = async (op,args) => { captured.push({op,args}); return args.action === "finish" ? pendingTranscript : {}; }');
+        const result = mic.onpointerup(press);
+        run(invalidate);
+        const count = captured.length;
+        finish({data:{text:"开冰箱"}});
+        await result;
+        assert.equal(captured.length, count);
+        run('status.owns_control=true; status.environment="sim"; render()');
+    }
+    await mic.onpointerdown(press);
+    mic.onpointercancel(press);
+    assert.equal(captured.at(-1).args.action, "cancel");
+    await mic.onpointerup(press);
+    assert.equal(captured.at(-1).args.action, "cancel");
+    buttons[0].onclick();
+    assert.equal(captured.at(-1).args.argument, "open");
+    run('status.planner.preset_argument = "open"; render()');
+    assert.equal(element("instruction-state").textContent, "等待动作");
+    buttons[1].onclick();
+    assert.equal(captured.at(-1).args.argument, "close");
+    run('status.planner.preset_argument = "close"; status.planner.plan_count = 2; render()');
+    assert.equal(element("instruction-state").textContent, "执行中");
+    assert.equal(buttons[1].getAttribute("aria-pressed"), "true");
+    element("stop-instruction").onclick();
+    assert.equal(captured.at(-1).op, "planner");
+    assert.equal(captured.at(-1).args.argument, "");
+    run('status.planner.preset_argument = ""; render()');
+    assert.equal(element("resume-instruction").hidden, false);
+    element("resume-instruction").onclick();
+    assert.equal(captured.at(-1).args.argument, "close");
+    element("exit-instruction").onclick();
+    assert.equal(captured.at(-1).op, "planner_stop");
+    run("status.owns_control = false; render()");
+    assert.equal(buttons[1].disabled, true);
+    run('status.planner.phase = "STOPPING"; render()');
+    assert.equal(run("previewSession"), null);
+    assert.equal(element("camera-preview").hidden, true);
+    assert.equal(element("resume-instruction").hidden, true);
+    render(catalog);
+    assert.equal(element("instruction-panel").hidden, true);
     console.log("Web input regressions passed: ownership, presets, normalized axes, multitouch, neutral input and replies");
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

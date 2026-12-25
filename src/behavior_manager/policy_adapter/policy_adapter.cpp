@@ -15,6 +15,7 @@
 #include "history_actor_policy_adapter.h"
 #include "bfm_zero_policy_adapter.h"
 #include "reference_encoder.h"
+#include "motion_planner/reference/latent.h"
 #include "motion_planner/planner_binding.h"
 #include "runtime_logger.h"
 
@@ -1636,6 +1637,10 @@ struct SonicClip {
  *
  * 配置 planners 后，参考在三个来源之间切换并做 transition_duration 过渡：
  * 目录的待命参考、目录中的交互动作、规划器的发布（显式轨迹或目录动作名）。
+ *
+ * 规划器发布隐变量段时不经过 encoder：每步按 RL 时间取对应行直接交给 decoder，
+ * 同一行的附属关节目标经 AuxiliaryTargets() 给出。隐变量没有可插值的运动学参考，
+ * 接管时立即生效；交还时以实测姿态为起点过渡回待命参考，附属关节同步回到默认位置。
  */
 class SonicPolicyAdapter final : public PolicyAdapter, private motion_planner::ReferenceSink {
 public:
@@ -1645,6 +1650,7 @@ public:
         model_dof_count_ = policy_config.action_joint_index.empty()
             ? static_cast<int>(policy_config.rl_default_pos.size())
             : static_cast<int>(policy_config.action_joint_index.size());
+        heading_layout_ = config_.encoder.layout == "v1_1";
         ValidateConfig();
         if (config_.encoder.Enabled()) {
             const auto &settings = config_.encoder;
@@ -1721,6 +1727,10 @@ public:
         switch_requested_ = false;
         planner_owned_ = false;
         planner_continuous_ = false;
+        latent_active_ = false;
+        aux_releasing_ = false;
+        aux_target_.clear();
+        tool_attached_ = false;
         if (planner_) planner_->Reset();
         UpdateHeadingOffset();
     }
@@ -1734,6 +1744,10 @@ public:
         }
         last_robot_quat_ = RobotQuaternion(robot);
         if (planner_) {
+            // Start of the crossfade when a latent reference is handed back.
+            for (int joint = 0; joint < model_dof_count_; ++joint) {
+                measured_dof_pos_[joint] = static_cast<float>(robot.joint_pos[model_to_robot_[joint]]);
+            }
             motion_planner::MotionCommand command;
             command.vx = latest_command_.vx;
             command.vy = latest_command_.vy;
@@ -1741,6 +1755,13 @@ public:
             planner_->Step(robot, command, elapsed_s, switch_requested_ || ActionBusy());
         }
         UpdateInteractionStatus(elapsed_s);
+        UpdateAuxiliaryTargets(elapsed_s, robot.environment == robot_base::RuntimeEnvironment::SIMULATION);
+        if (latent_active_) {
+            policy.SetCustomArray(config_.encoder.observation_term,
+                latent_values_.data() + LatentRow(elapsed_s) * encoder_->Latent().size(),
+                static_cast<int>(encoder_->Latent().size()));
+            return;
+        }
         if (!interactive_) handoff_.Sample(PlaybackElapsed(elapsed_s),
             static_cast<int>(ActiveClip().frames.size()), config_);
 
@@ -1756,11 +1777,22 @@ public:
         AppendFutureDof(sample, false, transition_alpha, values);
         AppendFutureDof(sample, true, transition_alpha, values);
 
-        // 以下字段属于其他 encoder mode，在 G1 mode 下按官方 masking 置零。
-        AppendZeros(config_.future_frames, values);  // future root z
-        AppendZeros(1, values);    // motion_root_z_position
-        AppendZeros(kOrientationDim, values);  // motion_anchor_orientation
-        AppendFutureOrientation(robot, sample, transition_alpha, values);
+        if (heading_layout_) {
+            // v1_1：多帧朝向在前，随后的当前帧朝向取其第 0 帧；不含根部高度。
+            const std::size_t first_frame = values.size();
+            AppendFutureOrientation(robot, sample, transition_alpha, values);
+            for (int i = 0; i < kOrientationDim; ++i) {
+                const float value = values[first_frame + i];
+                values.push_back(value);
+            }
+        } else {
+            // 以下字段属于其他 encoder mode，在 G1 mode 下按官方 masking 置零。
+            AppendZeros(config_.future_frames, values);  // future root z
+            AppendZeros(1, values);    // motion_root_z_position
+            AppendZeros(kOrientationDim, values);  // motion_anchor_orientation
+            AppendFutureOrientation(robot, sample, transition_alpha, values);
+        }
+        // 其余字段属于其他 encoder mode，在 G1 mode 下置零。
         AppendZeros(kLowerBodyDofCount * config_.future_frames, values);
         AppendZeros(kLowerBodyDofCount * config_.future_frames, values);
         AppendZeros(kVrPositionDim, values);
@@ -1861,7 +1893,12 @@ public:
         return planner_ ? &planner_->Status() : nullptr;
     }
 
+    const std::vector<double> *AuxiliaryTargets() const override {
+        return aux_target_.empty() ? nullptr : &aux_target_;
+    }
+
 private:
+    static constexpr std::size_t kLatentRowCapacity = 1024;  // Rows of one latent reference.
     static constexpr int kEncoderModeDim = 4;
     static constexpr int kPositionDim = 3;
     static constexpr int kOrientationDim = 6;
@@ -1887,6 +1924,12 @@ private:
             }
             model_to_robot_[joint] = robot_joint;
         }
+        measured_dof_pos_.assign(model_dof_count_, 0.0F);
+        // Sized once: a latent reference is copied on the inference thread.
+        if (encoder_) latent_values_.reserve(kLatentRowCapacity * encoder_->Latent().size());
+        latent_aux_.reserve(kLatentRowCapacity * config_.auxiliary_joints.Count());
+        aux_target_.reserve(config_.auxiliary_joints.Count());
+        aux_release_source_.reserve(config_.auxiliary_joints.Count());
         // Holds explicit planner trajectories; not selectable as a catalog action.
         planner_clip_index_ = clips_.size();
         clips_.emplace_back();
@@ -1898,6 +1941,12 @@ private:
                 auto frames = ConvertTrajectory(trajectory, mapping);
                 return [target, frames = std::move(frames)]() mutable { target->swap(frames); };
             };
+        if (encoder_ && !config_.encoder.latent_space.empty()) {
+            Bind<motion_reference::Latent>([this](const auto &latent, double start, bool replace, double now) {
+                return FollowLatent(latent, start, replace, now);
+            }, {{"space", config_.encoder.latent_space}, {"dim", std::to_string(config_.encoder.latent_dim)},
+                {"aux_dim", std::to_string(config_.auxiliary_joints.Count())}});
+        }
         motion_planner::ReferenceSink &sink = *this;
         planner_ = std::make_unique<motion_planner::PlannerBinding>(config_.planners, sink);
     }
@@ -1915,9 +1964,11 @@ private:
     std::string FollowAction(const std::string &action, double elapsed_s) override {
         const auto clip = clips_by_name_.find(action);
         if (clip == clips_by_name_.end()) return "action " + action + " is not in the catalog";
+        const SonicFrame source = TransitionSource(elapsed_s);
+        LeaveLatent(elapsed_s);
         TakePlannerReference();
         planner_continuous_ = false;
-        SwitchReference(CurrentReference(elapsed_s), clip->second, elapsed_s, true);
+        SwitchReference(source, clip->second, elapsed_s, true);
         return {};
     }
 
@@ -1934,8 +1985,9 @@ private:
             return {};
         }
         // Sample the crossfade source before the planner clip is overwritten.
-        const SonicFrame source = CurrentReference(elapsed_s);
+        const SonicFrame source = TransitionSource(elapsed_s);
         install();
+        LeaveLatent(elapsed_s);
         TakePlannerReference();
         planner_continuous_ = !finite;
         SwitchReference(source, planner_clip_index_, elapsed_s, true);
@@ -1946,10 +1998,120 @@ private:
         return {};
     }
 
+    std::string FollowLatent(const motion_reference::Latent &latent,
+        double start_time_s, bool replace, double elapsed_s) {
+        const auto &settings = config_.encoder;
+        if (!encoder_ || settings.latent_space.empty()) {
+            return "the policy does not declare a latent space";
+        }
+        if (latent.space != settings.latent_space) {
+            return "latent space " + latent.space + " differs from the policy's " + settings.latent_space;
+        }
+        const std::size_t rows = latent.RowCount();
+        const std::size_t aux_count = config_.auxiliary_joints.Count();
+        if (latent.dim != settings.latent_dim || rows == 0 || rows > kLatentRowCapacity) {
+            return "latent has " + std::to_string(rows) + " rows of " + std::to_string(latent.dim) +
+                " values; the policy takes up to " + std::to_string(kLatentRowCapacity) + " rows of " +
+                std::to_string(settings.latent_dim);
+        }
+        if (latent.aux_dim != 0 && static_cast<std::size_t>(latent.aux_dim) != aux_count) {
+            return "latent carries " + std::to_string(latent.aux_dim) +
+                " auxiliary targets, the robot has " + std::to_string(aux_count) + " auxiliary joints";
+        }
+        latent_values_.assign(latent.values.begin(), latent.values.end());
+        latent_aux_.assign(latent.aux_target_pos.begin(), latent.aux_target_pos.end());
+        latent_rows_ = static_cast<int>(rows);
+        latent_aux_dim_ = latent.aux_dim;
+        latent_fps_ = latent.fps;
+        latent_start_s_ = start_time_s;
+        if (!replace || !latent_active_) {
+            TakePlannerReference();
+            // A latent has no kinematic counterpart to blend with: it takes over at once.
+            active_clip_index_ = default_clip_index_;
+            transition_active_ = false;
+            playback_active_ = false;
+            canceling_ = false;
+            interaction_transition_ = false;
+        }
+        planner_continuous_ = true;
+        latent_active_ = true;
+        aux_releasing_ = false;
+        (void)elapsed_s;
+        return {};
+    }
+
     void FollowStandby(double elapsed_s) override {
+        const SonicFrame source = TransitionSource(elapsed_s);
+        LeaveLatent(elapsed_s);
         planner_owned_ = false;
         planner_continuous_ = false;
-        SwitchReference(CurrentReference(elapsed_s), default_clip_index_, elapsed_s, false);
+        SwitchReference(source, default_clip_index_, elapsed_s, false);
+    }
+
+    // Where a crossfade starts: the kinematic reference in use, or the measured pose
+    // while a latent is followed.
+    SonicFrame TransitionSource(double elapsed_s) const {
+        if (!latent_active_) return CurrentReference(elapsed_s);
+        SonicFrame measured;
+        measured.dof_pos = measured_dof_pos_;
+        measured.dof_vel.assign(model_dof_count_, 0.0F);
+        measured.root_quat = last_robot_quat_;
+        return measured;
+    }
+
+    // Stops following the latent; auxiliary joints return to their default positions
+    // over the catalog transition.
+    void LeaveLatent(double elapsed_s) {
+        if (!latent_active_) return;
+        latent_active_ = false;
+        if (aux_target_.empty()) return;
+        aux_release_source_ = aux_target_;
+        aux_release_start_s_ = elapsed_s;
+        aux_releasing_ = true;
+    }
+
+    std::size_t LatentRow(double elapsed_s) const {
+        const double row = std::floor((elapsed_s - latent_start_s_) * latent_fps_ + 1.0e-6);
+        return static_cast<std::size_t>(std::clamp(row, 0.0, static_cast<double>(latent_rows_ - 1)));
+    }
+
+    void UpdateAuxiliaryTargets(double elapsed_s, bool simulation) {
+        const auto &joints = config_.auxiliary_joints;
+        const std::size_t count = joints.Count();
+        // Request the default hand pose during startup, before the planner needs its first observation.
+        const bool use_tool = planner_ &&
+            (simulation ? planner_->Engaged() : planner_->Status().phase == robot_base::PlannerStatus::Phase::RUNNING) &&
+            std::any_of(config_.planners.planners.begin(), config_.planners.planners.end(),
+                [&](const auto &p) { return p.requires_auxiliary && p.name == planner_->Status().planner; });
+        if (use_tool) tool_attached_ = true;
+        if (latent_active_ && latent_aux_dim_ > 0) {
+            const float *row = latent_aux_.data() + LatentRow(elapsed_s) * count;
+            aux_target_.resize(count);
+            for (std::size_t i = 0; i < count; ++i) {
+                const double target = row[i];
+                aux_target_[i] = joints.lower.empty() ? target
+                    : std::clamp(target, joints.lower[i], joints.upper[i]);
+            }
+            return;
+        }
+        if (!aux_releasing_) {
+            // Keep the tool attached through standby between instructions. A returning
+            // hand must finish its release before the simulator detaches it.
+            if (use_tool) {
+                aux_target_ = joints.default_pos;
+            } else if (tool_attached_) {
+                tool_attached_ = false;
+                aux_target_.clear();
+            }
+            return;
+        }
+        const double duration = config_.reference_motion_catalog.transition_duration;
+        const double alpha = duration <= 0.0 ? 1.0
+            : SmoothStep01((elapsed_s - aux_release_start_s_) / duration);
+        for (std::size_t i = 0; i < count; ++i) {
+            aux_target_[i] = (1.0 - alpha) * aux_release_source_[i] + alpha * joints.default_pos[i];
+        }
+        aux_releasing_ = alpha < 1.0;
     }
 
     // Progress of the action or finite trajectory the planner selected.
@@ -2021,15 +2183,17 @@ private:
             static_cast<std::size_t>(config_.future_frames);
         const std::size_t model_dof_count =
             static_cast<std::size_t>(model_dof_count_);
-        return kEncoderModeDim +
+        const std::size_t shared = kEncoderModeDim +
             2 * future_frames * model_dof_count +
-            future_frames + 1 + kOrientationDim +
+            kOrientationDim +
             kOrientationDim * future_frames +
             2 * kLowerBodyDofCount * future_frames +
             kVrPositionDim + kVrOrientationDim +
             kSmplJointCount * kPositionDim * future_frames +
             kOrientationDim * future_frames +
             kWristPositionDim * future_frames;
+        // The release layout also carries the root height of every frame and of the current one.
+        return heading_layout_ ? shared : shared + future_frames + 1;
     }
 
     std::vector<std::vector<double>> LoadCsv(
@@ -2395,6 +2559,9 @@ private:
         double transition_alpha,
         std::vector<float> &output) const {
         const Eigen::Quaternionf robot_quat = RobotQuaternion(robot);
+        // release: relative to the body frame; v1_1: relative to the robot heading only.
+        const Eigen::Quaternionf frame_quat = heading_layout_
+            ? YawQuaternion(QuaternionYaw(robot_quat)) : robot_quat;
         const auto &clip = ActiveClip();
         for (int future = 0; future < config_.future_frames; ++future) {
             const int offset = playback_active_
@@ -2410,7 +2577,7 @@ private:
                         .normalized();
             }
             const Eigen::Matrix3f rotation =
-                (robot_quat.conjugate() * reference)
+                (frame_quat.conjugate() * reference)
                     .normalized()
                     .toRotationMatrix();
             output.push_back(rotation(0, 0));
@@ -2424,6 +2591,7 @@ private:
 
     Config config_;
     int model_dof_count_ = 0;
+    bool heading_layout_ = false;  // Encoder input in the v1_1 layout.
     std::unique_ptr<ReferenceEncoder> encoder_;
     std::vector<SonicClip> clips_;
     std::unordered_map<std::string, std::size_t> clips_by_name_;
@@ -2447,6 +2615,19 @@ private:
     std::size_t planner_clip_index_ = 0;  // Extra clip filled from planner trajectories.
     bool planner_owned_ = false;          // The active clip was selected by the planner.
     bool planner_continuous_ = false;     // Following a realtime trajectory on the RL timeline.
+    bool latent_active_ = false;          // The decoder input comes from a planner's latent.
+    int latent_rows_ = 0;
+    int latent_aux_dim_ = 0;
+    double latent_fps_ = 50.0;
+    double latent_start_s_ = 0.0;         // RL time of row 0.
+    std::vector<float> latent_values_;    // Rows x latent dimension.
+    std::vector<float> latent_aux_;       // Rows x auxiliary joints; empty without targets.
+    std::vector<float> measured_dof_pos_;  // Latest joint positions in model joint order.
+    std::vector<double> aux_target_;      // Auxiliary targets of this step; empty: not commanded.
+    std::vector<double> aux_release_source_;  // Targets when the latent was handed back.
+    double aux_release_start_s_ = 0.0;
+    bool tool_attached_ = false;         // Only planners requesting a detachable tool own its lifetime.
+    bool aux_releasing_ = false;          // Auxiliary joints are returning to their defaults.
     Eigen::Quaternionf last_robot_quat_ = Eigen::Quaternionf::Identity();
     Eigen::Quaternionf heading_offset_ = Eigen::Quaternionf::Identity();
 };
@@ -2508,13 +2689,19 @@ Config LoadConfig(const std::string &yaml_path,
     }
     if (type) {
         config.type = *type;
-        const bool tracking_adapter = config.type == "sonic" || config.type == "supermimic" ||
-            config.type == "bfm_zero" || config.type == "instinctmj";
-        if (!tracking_adapter &&
-            (yaml.Read<std::vector<std::string>>(adapter_base + ".planners") ||
-                yaml.Read<std::string>(adapter_base + ".auto_planner"))) {
-            throw std::runtime_error("[policy_adapter] " + adapter_base +
-                ".planners 只用于跟踪类 adapter（sonic、supermimic、bfm_zero、instinctmj）");
+        const auto *entry = FindAdapter(config.type);
+        if (!entry) throw std::runtime_error("[policy_adapter] 不支持的 type: " + config.type);
+        if (!entry->supports_planners &&
+            (yaml.Contains(adapter_base + ".planners") || yaml.Contains(adapter_base + ".auto_planner"))) {
+            throw std::runtime_error("[policy_adapter] " + config.type + " does not support planners");
+        }
+        if (entry->settings == AdapterType::Settings::Common) {
+            config.motion_fps = yaml.Read<double>(adapter_base + ".motion_fps").value_or(50.0);
+            config.auxiliary_joints = robot_base::AuxiliaryJoints::FromYaml(yaml);
+            if (entry->supports_planners)
+                config.planners = motion_planner::LoadHostConfig(yaml_path, policy_name, robot_dir, config.motion_fps);
+            if (entry->load) entry->load(yaml, adapter_base, robot_dir, config);
+            return config;
         }
         if (config.type == "instinctmj") {
             auto &cfg = config.instinct;
@@ -2663,6 +2850,12 @@ Config LoadConfig(const std::string &yaml_path,
                 encoder_base + ".observation_term").value_or("sonic_latent");
             encoder.latent_dim = yaml.Read<int>(encoder_base + ".latent_dim").value_or(
                 config.type == "bfm_zero" ? 0 : (config.type == "supermimic" ? 32 : 64));
+            encoder.layout = yaml.Read<std::string>(encoder_base + ".layout").value_or("release");
+            if (encoder.layout != "release" && encoder.layout != "v1_1") {
+                throw std::runtime_error("[policy_adapter] " + encoder_base +
+                    ".layout 只支持 release 和 v1_1");
+            }
+            encoder.latent_space = yaml.Read<std::string>(encoder_base + ".latent_space").value_or("");
             encoder.runtime.provider = yaml.Read<std::string>(
                 encoder_base + ".runtime.provider").value_or("cpu");
             encoder.runtime.threads = yaml.Read<int>(encoder_base + ".runtime.threads").value_or(1);
@@ -2717,13 +2910,14 @@ Config LoadConfig(const std::string &yaml_path,
                     pair("hip_pitch"), pair("knee"), pair("hip_yaw")};
             }
         }
+        config.auxiliary_joints = robot_base::AuxiliaryJoints::FromYaml(yaml);
         const auto catalog = yaml.Read<std::string>(
             adapter_base + ".catalog");
         if (config.planners.Enabled() && (!catalog || catalog->empty())) {
             throw std::runtime_error("[policy_adapter] " + adapter_base +
                 ".planners 需要同时配置 catalog 提供待命参考");
         }
-        if (tracking_adapter && catalog && !catalog->empty()) {
+        if (entry->supports_planners && catalog && !catalog->empty()) {
             const std::string catalog_base = *catalog;
             auto &motion_catalog = config.reference_motion_catalog;
             motion_catalog.transition_duration = yaml.Read<double>(
@@ -2874,55 +3068,61 @@ Config LoadConfig(const std::string &yaml_path,
     return config;
 }
 
-static std::unique_ptr<PolicyAdapter> CreateBehavior(const Config &config,
-    const rl_policy::PolicyExecutorConfig &policy_config) {
-    if (config.type.empty()) return nullptr;
-    if (config.type == "instinctmj") {
+namespace {
+
+const bool registered = [] {
+    const auto builtin = [](const char *name, AdapterType::Factory create, bool supports_planners = false) {
+        RegisterAdapter(name, {std::move(create), {}, supports_planners, AdapterType::Settings::Legacy});
+    };
+    builtin("instinctmj", [](const Config &cfg, const rl_policy::PolicyExecutorConfig &policy)
+            -> std::unique_ptr<PolicyAdapter> {
 #ifdef HAS_PERCEPTIVE_POLICY
-        return CreateInstinctMJPolicyAdapter(config, policy_config);
+        return CreateInstinctMJPolicyAdapter(cfg, policy);
 #else
+        (void)cfg;
+        (void)policy;
         throw std::runtime_error("InstinctMJ requires perception support");
 #endif
+    }, true);
+    builtin("supermimic", [](const auto &cfg, const auto &policy) {
+        return std::make_unique<SupermimicPolicyAdapter>(cfg, policy);
+    }, true);
+    builtin("bfm_zero", CreateBfmZeroAdapter, true);
+    builtin("stance_motion", CreateStanceMotionPolicyAdapter);
+    builtin("history_actor", CreateHistoryActorPolicyAdapter);
+    const auto tracking = [](AdapterType::Factory factory) {
+        return [factory](const Config &config, const rl_policy::PolicyExecutorConfig &policy) {
+            if (config.manual_start)
+                throw std::runtime_error("[policy_adapter] manual start 当前仅支持 MJLab 参考播放");
+            if (config.reference_action.Enabled())
+                throw std::runtime_error("[policy_adapter] reference_action 仅适用于 MJLab adapter");
+            return factory(config, policy);
+        };
+    };
+    builtin("joint_trajectory", tracking(CreateJointTrajectoryPolicyAdapter));
+    for (const auto *name : {"mjlab", "mjlab_tracking"}) {
+        builtin(name, [](const auto &cfg, const auto &policy) {
+            return std::make_unique<MjlabPolicyAdapter>(cfg, policy);
+        });
     }
-    if (config.type == "supermimic") {
-        return std::make_unique<SupermimicPolicyAdapter>(config, policy_config);
-    }
-    if (config.type == "bfm_zero") return CreateBfmZeroAdapter(config, policy_config);
-    if (config.type == "stance_motion") {
-        return CreateStanceMotionPolicyAdapter(config, policy_config);
-    }
-    if (config.type == "history_actor") {
-        return CreateHistoryActorPolicyAdapter(config, policy_config);
-    }
-    if (config.manual_start && config.type != "mjlab" &&
-        config.type != "mjlab_tracking") {
-        throw std::runtime_error(
-            "[policy_adapter] manual start 当前仅支持 MJLab 参考播放");
-    }
-    if (config.type == "joint_trajectory") {
-        if (config.reference_action.Enabled()) {
-            throw std::runtime_error(
-                "[policy_adapter] joint_trajectory 不支持 reference_action");
-        }
-        return CreateJointTrajectoryPolicyAdapter(config, policy_config);
-    }
-    if (config.type == "mjlab" || config.type == "mjlab_tracking") {
-        return std::make_unique<MjlabPolicyAdapter>(config, policy_config);
-    }
-    if (config.reference_action.Enabled()) {
-        throw std::runtime_error(
-            "[policy_adapter] reference_action 仅适用于 MJLab adapter");
-    }
-    if (config.type == "protomotions") {
-        return std::make_unique<ProtomotionsPolicyAdapter>(
-            config, policy_config);
-    }
-    if (config.type == "sonic") {
-        return std::make_unique<SonicPolicyAdapter>(config, policy_config);
-    }
-    throw std::runtime_error(
-        "[policy_adapter] 不支持的 type: " + config.type);
+    builtin("protomotions", tracking([](const auto &cfg, const auto &policy) {
+        return std::make_unique<ProtomotionsPolicyAdapter>(cfg, policy);
+    }));
+    builtin("sonic", tracking([](const auto &cfg, const auto &policy) {
+        return std::make_unique<SonicPolicyAdapter>(cfg, policy);
+    }), true);
+    return true;
+}();
+
+std::unique_ptr<PolicyAdapter> CreateBehavior(const Config &config,
+        const rl_policy::PolicyExecutorConfig &policy_config) {
+    if (config.type.empty()) return nullptr;
+    const auto *entry = FindAdapter(config.type);
+    if (!entry) throw std::runtime_error("[policy_adapter] 不支持的 type: " + config.type);
+    return entry->create(config, policy_config);
 }
+
+}  // namespace
 
 std::unique_ptr<PolicyAdapter> Create(const Config &config, const rl_policy::PolicyExecutorConfig &policy_config) {
     auto behavior = CreateBehavior(config, policy_config);

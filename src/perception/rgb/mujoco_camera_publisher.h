@@ -11,6 +11,7 @@
 
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "robot_base.h"
@@ -50,7 +51,8 @@ public:
 
     /** @param model, data 当前物理步的 mjModel / mjData，只在调用期间读取 */
     void Prepare(const void *model);
-    void Observe(double time, const void *model, const void *data);
+    void Observe(double time, const void *model, const void *data,
+            const std::vector<std::pair<int, float>> *visibility = nullptr);
 
 private:
     class Impl;

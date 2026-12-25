@@ -31,6 +31,7 @@ Android App 不是第二套控制实现：页面仍通过 WebSocket 调用操作
 浏览器/Android 不直接读写 SHM，C++ 客户端也不链接 transport、RL 或电机库。
 
 机型可用 `operator_service.camera_preview: {policy: ..., port: ...}` 指定单策略预览和本地 WebRTC 网关；多策略使用 `camera_preview.sources`，各项以 `policy` 注册。服务按已接管的策略选择网关路径 `preview_<policy>`。
+仿真源可再指定 `planner`，只在该策略下的指定规划器处于 `RUNNING` 时使用 `preview_<policy>_<planner>`，退出时关闭。
 HMI 将有权限的网页会话的 SDP 协商请求转给回环地址上对应视频流的 WHEP 接口，不转发视频数据。
 实机和仿真使用同一页面；切离该策略、故障、会话断开或退出管理时关闭对应视频会话。
 观看无需接管控制权。
@@ -337,8 +338,19 @@ WebSocket 路径 `/api/v1/ws`；JSON UTF-8 文本，版本 `v: 1`。建立连接
 | preset | `{"name":"fast"}` | 持有者选择 slow/fast，成功后在状态和语音中确认 |
 | interaction / cancel | `{"action":"key"}` / `{}` | 开始、取消交互动作 |
 | planner / planner_stop | `{"name":"key","argument":"..."}` / `{}` | 启动、停止当前策略登记的规划器；`argument` 可省略，离线规划器用它传任务描述，最长 255 字节 |
+| instruction_mic | `{"action":"start"}`、`{"action":"finish"}` 或 `{"action":"cancel"}` | 仿真指令面板按住录音、松开转写或取消。仅在持权、RL 和指令规划器运行时可用。转写返回 `data.text`，不直接下发动作 |
 | reference_start | `{}` | 开始手动参考动作 |
 | ack | `{}` | POWER_OFF 下确认已解除的锁存故障 |
+
+可选的板端麦克风需要配置 `operator_service.instruction_asr_port` 和进程环境变量 `HUMANOID_ASR_TOKEN`。
+HMI 只向网页公布 `catalog.instruction_asr`。每次按住时，HMI 向控制机单独建立一条短连接，发送令牌行，
+收到 `ready` 后提示录音。松开时发送单字节 `E`，板端返回一行 `{"text":"..."}`。连接关闭即取消。
+语音服务不持有控制权，网页将整句与预设的 `display_name`、`aliases` 进行唯一匹配，复用同一 `planner` 请求。
+识别期间失权、离开仿真、切换指令或取消都会废弃结果。通道只用于可信专网或点对点 VPN。
+
+指令模式的预设可选配 `sim_goal`（1–32），对应仿真场景 MJCF 的 `<custom>` 中名为 `sim_goal_N` 的文本。
+driver 在当前场景持续检查条件。HMI 确认该预设已被 control 接受后，收到对应条件成立的新反馈时，
+发送同一规划器的空指令，回到待命。已换令、失权或故障时不触发。未配置条件、无反馈或实机运行时保留手动停止。
 
 状态包含 `online/state/zero_ready/policy/velocity/fault/owner/owns_control/interaction/request`，
 以及 `environment`（`sim`、`real` 或 `unknown`）和 `planner`。

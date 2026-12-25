@@ -23,9 +23,13 @@ Json Encode(const Planner &p) {
     Json result = {{"name", p.name}, {"display_name", p.display_name.empty() ? p.name : p.display_name},
         {"category", p.category}, {"type", p.type}, {"minimum", Encode(p.minimum)},
         {"maximum", Encode(p.maximum)}, {"service_smoothing", p.client_smoothing}};
-    for (const auto &preset : p.presets)
+    if (p.instruction_mode) result["instruction_mode"] = true;
+    for (const auto &preset : p.presets) {
         result["presets"].push_back({{"key", preset.key}, {"display_name", preset.display_name},
             {"heights_cm", preset.heights_cm}});
+        if (!preset.group.empty()) result["presets"].back()["group"] = preset.group;
+        if (!preset.aliases.empty()) result["presets"].back()["aliases"] = preset.aliases;
+    }
     if (p.slow_limits) result["teleop"]["slow_limits"] = Encode(*p.slow_limits);
     if (p.fast_limits) result["teleop"]["fast_limits"] = Encode(*p.fast_limits);
     return result;
@@ -181,6 +185,7 @@ Policy DecodePolicy(const Json &v) {
         planner.display_name = entry.value("display_name", planner.name);
         planner.category = entry.value("category", "realtime");
         planner.type = entry.value("type", "");
+        planner.instruction_mode = entry.value("instruction_mode", false);
         planner.minimum = ReadVelocity(entry.value("minimum", Json::object()));
         planner.maximum = ReadVelocity(entry.value("maximum", Json::object()));
         planner.client_smoothing = entry.value("service_smoothing", true);
@@ -189,7 +194,8 @@ Policy DecodePolicy(const Json &v) {
         if (limits.contains("fast_limits")) planner.fast_limits = ReadVelocity(limits.at("fast_limits"));
         for (const auto &preset : entry.value("presets", Json::array()))
             planner.presets.push_back({preset.at("key"), preset.at("display_name"),
-                preset.value("heights_cm", std::vector<int>{})});
+                preset.value("heights_cm", std::vector<int>{}), preset.value("group", ""),
+                preset.value("aliases", std::vector<std::string>{})});
         p.planners.push_back(std::move(planner));
     }
     p.auto_planner = v.value("auto_planner", "");

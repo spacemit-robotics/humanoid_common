@@ -26,6 +26,8 @@ struct PlannerConfig {
     std::string type;
     Category category = Category::REALTIME;
     robot_base::EnvironmentSet environments;
+    bool instruction_mode = false;  ///< 无参考时仍接受新的任务指令。
+    bool requires_auxiliary = false;  ///< 需要当前机器人提供附属关节状态。
     bool preload = false;          ///< true：构造宿主时完成加载；false：首次启动时加载
     bool keep_loaded = true;       ///< 停止后保留已加载的规划器，再次启动不重新加载
     double stop_timeout_s = 10.0;  ///< 停止时等待规划器回到静止的上限 (s)；0 表示一直等待
@@ -35,6 +37,7 @@ struct PlannerConfig {
     MotionCommand minimum_command;
     MotionCommand maximum_command;
     PlannerContext context;
+    const motion_reference::Schema *reference_type = nullptr;
 };
 
 using InstallReference = std::function<void()>;

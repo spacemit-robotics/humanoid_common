@@ -31,6 +31,9 @@
 | `Reset` | `void` | `void` | 清零所有物理状态数据，但不改变 `num_dof` (自由度数量) |
 | `IsValid` | `void` | `bool` | 校验内部向量容器（如位置、速度）的尺寸是否与 `num_dof` 严格匹配 |
 
+`aux_joint_pos` / `aux_joint_vel` 是附属关节（见 1.4）的位置和速度，两者大小相同，
+机型没有附属关节时为空；`Reset` 把它们清零并保持大小。
+
 ### 1.3 `ThreadLoop` (线程管理)
 
 统一的线程调度配置与生命周期管理，供所有模块使用。
@@ -89,6 +92,30 @@ robot_base:
 
 三项均由 `behavior_manager` 做维度和有限值校验；使用通用 FSM 时必须完整配置。
 
+身体 `num_dof` 个关节之外的关节（灵巧手、夹爪等）在 `robot_base.auxiliary_joints`
+中声明，由 `AuxiliaryJoints::FromYaml` 读取。节点不存在时表示机型没有附属关节。
+
+```yaml
+robot_base:
+  auxiliary_joints:
+    names: [left_finger, right_finger]   # 决定状态和目标的顺序，最多 32 个
+    default_pos: [0.0, 0.0]              # 可选，缺省为全零
+    kp: [1.5, 1.5]
+    kd: [0.1, 0.1]
+    lower: [-1.0, -1.0]                  # 可选，与 upper 成对出现
+    upper: [1.0, 1.0]
+```
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `names` | `vector<string>` | 附属关节名，不能为空或重复；driver backend 按名字对应到自己的执行器 |
+| `default_pos` | `vector<double>` | 初始位置，也是收到目标之前的目标 (rad) |
+| `kp` / `kd` | `vector<double>` | 附属关节的 PD 增益，非负 |
+| `lower` / `upper` | `vector<double>` | 目标位置的上下限 (rad)；省略表示不限 |
+
+各向量长度须与 `names` 相同，数值须有限，`default_pos` 须落在上下限之内；
+不满足时 `FromYaml` 抛出异常。
+
 ### 1.5 数据契约与工具函数
 
 **`ControlCmd`** — 控制器下发到底层驱动/仿真的指令：
@@ -103,6 +130,7 @@ robot_base:
 | `target_torque` | `std::vector<double>` | HYBRID 前馈力矩或 TORQUE 直接目标力矩 (Nm)，大小 = num_dof |
 | `kp` | `std::vector<double>` | PD 控制比例增益，大小 = num_dof |
 | `kd` | `std::vector<double>` | PD 控制微分增益，大小 = num_dof |
+| `aux_target_pos` | `std::vector<double>` | 附属关节目标位置 (rad)，顺序同 `robot_base.auxiliary_joints.names`；为空表示本帧不下发附属关节目标 |
 
 **`Command`** — HMI 下发到控制层的上层指令：
 

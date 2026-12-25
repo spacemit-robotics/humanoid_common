@@ -10,6 +10,7 @@
 
 #include "transport_udp_impl.h"
 
+#include <cerrno>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -194,7 +195,17 @@ transport_udp::Udp *TransportUdpImpl::Receiver(Channel channel) const {
 
 bool TransportUdpImpl::SendPacket(Channel channel, const void *data, std::size_t size) {
     auto *sender = Sender(channel);
-    return sender && sender->Send(data, size) == static_cast<int>(size);
+    if (!sender) return false;
+    // 仅仿真状态包允许一次有界重试。实机和控制指令始终保持非阻塞。
+    const bool sim_state = channel == Channel::STATE && size == sizeof(RobotStatePacket) &&
+        static_cast<const RobotStatePacket *>(data)->environment ==
+            static_cast<uint8_t>(robot_base::RuntimeEnvironment::SIMULATION);
+    const int sent = sender->Send(data, size, sim_state ? kUdpTimeoutMs : 0);
+    if (sent < 0 && sim_state) {
+        const int error = errno;
+        std::cerr << "[transport_udp] simulation state send failed, errno=" << error << "\n";
+    }
+    return sent == static_cast<int>(size);
 }
 
 std::size_t TransportUdpImpl::RecvPacket(Channel channel, void *data, std::size_t capacity) {

@@ -13,6 +13,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "protocol.h"
@@ -56,6 +57,8 @@ struct Config {
     std::string action_preview_root;
     std::map<std::string, std::string> preview_paths;
     uint16_t preview_port = 0;
+    std::string asr_host, asr_token;
+    uint16_t asr_port = 0;
     int voice_chat_port = 0;  // >0 时网页显示「语音对话」，链到同一主机这个端口的 http 入口
     double heartbeat_hz = 20;
     double status_timeout = 0.6;
@@ -76,6 +79,7 @@ struct Config {
     std::map<std::string, robot_base::EnvironmentSet> planner_environments;  // Keyed by planner name.
     std::vector<std::string> joint_names;
     std::string feedback_frame_id;
+    std::map<std::pair<std::string, std::string>, uint32_t> sim_goals;  // (planner, preset) -> goal bit
 };
 Config LoadConfig(const std::string &path);
 using ProfileQuery = std::function<std::string(const std::vector<std::string> &)>;
@@ -106,6 +110,7 @@ public:
     void MarkCommandSent() { command_sent_ = true; }
     uint64_t AcknowledgeSequence() const { return acknowledge_sequence_; }
     bool Authenticated(uint64_t session) const;
+    std::optional<uint64_t> InstructionSession(uint64_t session) const;
     bool PreviewAuthorized(const std::string &ticket) const;
     std::string PreviewPath() const;
     std::optional<std::string> TakeBoothNarration(const std::string &ticket);
@@ -147,6 +152,8 @@ private:
     void RevokeVoice();
     void UpdateAuthority();
     void CancelPendingPlannerStart();
+    void CheckSimulationGoal(const robot_base::RobotFeedback &sample, double now);
+    void QueuePlanner(bool start, const std::string &name, const std::string &argument);
     void ReleaseControl(const std::string &reason);
     void ClearInput(const std::string &reason, bool immediate);
     void ClearVelocity(bool immediate);
@@ -218,6 +225,9 @@ private:
     RequestResult result_;
     std::string pending_target_;
     std::string planner_preset_argument_;
+    uint64_t sim_stop_sequence_ = 0;
+    double preset_since_ = 0.0;
+    std::string sim_goal_label_;
     robot_base::ControlMode source_mode_ = robot_base::ControlMode::POWER_OFF;
     std::future<bool> login_result_;
     uint64_t login_session_ = 0;

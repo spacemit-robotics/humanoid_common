@@ -15,6 +15,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "driver_backend.h"
 #include "robot_base.h"
@@ -49,6 +50,38 @@ bool ExpectedCompiled(driver_runtime::BackendKind kind) {
 #endif
     }
     return false;
+}
+
+void VerifyDriverThreadConfig() {
+    using driver_runtime::BackendKind;
+    robot_base::ThreadLoop thread;
+    thread.cpu_id = 1;
+    thread.sched = "fifo";
+    thread.priority = 70;
+    thread.lock_memory = true;
+    driver_runtime::ConfigureDriverThread(BackendKind::WHOLE_BODY, thread);
+    assert(thread.cpu_id == 1 && thread.cpu_affinity.empty() && thread.lock_memory);
+    assert(thread.sched == "fifo" && thread.priority == 70);
+
+    driver_runtime::ConfigureDriverThread(BackendKind::MUJOCO, thread);
+    assert(!thread.lock_memory && thread.sched == "fifo" && thread.priority == 70);
+#if defined(__x86_64__)
+    assert(thread.cpu_id == -1 && thread.cpu_affinity.empty());
+#else
+    assert(thread.cpu_id == 1 && thread.cpu_affinity.empty());
+#endif
+
+    thread.cpu_id = -1;
+    thread.cpu_affinity = {2};
+    driver_runtime::ConfigureDriverThread(BackendKind::MUJOCO, thread);
+#if defined(__x86_64__)
+    assert(thread.cpu_affinity.empty());
+#else
+    assert(thread.cpu_affinity == std::vector<int>{2});
+#endif
+    thread.cpu_affinity = {2, 4};
+    driver_runtime::ConfigureDriverThread(BackendKind::MUJOCO, thread);
+    assert(thread.cpu_affinity == (std::vector<int>{2, 4}));
 }
 
 void VerifyFactory(driver_runtime::BackendKind kind) {
@@ -247,6 +280,7 @@ int main(int argc, char *argv[]) {
         }
         assert(rejected);
 
+        VerifyDriverThreadConfig();
         VerifyFactory(driver_runtime::BackendKind::MUJOCO);
         VerifyFactory(driver_runtime::BackendKind::WHOLE_BODY);
         rejected = false;

@@ -160,7 +160,8 @@ public:
         mocap_quat_.resize(static_cast<std::size_t>(model_->nmocap) * 4);
     }
 
-    void Observe(double time, const mjModel *model, const mjData *data) {
+    void Observe(double time, const mjModel *model, const mjData *data,
+            const std::vector<std::pair<int, float>> *visibility) {
         if (failed_.load(std::memory_order_acquire)) return;
         std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
         if (!lock) return;
@@ -179,6 +180,10 @@ public:
                 runtime_logging::Log(runtime_logging::Level::kError, e.what(), false);
                 return;
             }
+        }
+        // The private rendering model is idle while pending_ is false.
+        if (visibility) {
+            for (const auto &[id, alpha] : *visibility) model_->geom_rgba[4 * id + 3] = alpha;
         }
         std::copy(data->qpos, data->qpos + model_->nq, qpos_.begin());
         std::copy(data->mocap_pos, data->mocap_pos + mocap_pos_.size(), mocap_pos_.begin());
@@ -339,8 +344,9 @@ void MujocoCameraPublisher::Prepare(const void *model) {
     impl_->Prepare(static_cast<const mjModel *>(model));
 }
 
-void MujocoCameraPublisher::Observe(double time, const void *model, const void *data) {
-    impl_->Observe(time, static_cast<const mjModel *>(model), static_cast<const mjData *>(data));
+void MujocoCameraPublisher::Observe(double time, const void *model, const void *data,
+        const std::vector<std::pair<int, float>> *visibility) {
+    impl_->Observe(time, static_cast<const mjModel *>(model), static_cast<const mjData *>(data), visibility);
 }
 
 }  // namespace perception

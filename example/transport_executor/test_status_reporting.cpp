@@ -25,6 +25,10 @@ void TestFeedbackSnapshot() {
     state.base_quat = {0.5, 0.5, 0.5, 0.5};
     state.gyro = {0.1, 0.2, 0.3};
     state.acceleration = {0, 0, 9.81};
+    state.sim_goals = 5;
+    state.environment = robot_base::RuntimeEnvironment::REAL;
+    assert(transport::MakeFeedbackSnapshot(state, 7, 1, 0, true).sim_goals == 0);
+    state.environment = robot_base::RuntimeEnvironment::SIMULATION;
     auto feedback = transport::MakeFeedbackSnapshot(state, 7, 1700000000, 0.002, true);
     feedback.stream_id = 42;
     feedback.packet_sequence = 3;
@@ -32,7 +36,7 @@ void TestFeedbackSnapshot() {
     transport::RobotFeedbackPacket packet;
     transport::EncodeFeedback(feedback, &packet);
     const auto restored = transport::DecodeFeedback(packet);
-    assert(restored.stream_id == 42 && restored.packet_sequence == 3);
+    assert(restored.stream_id == 42 && restored.packet_sequence == 3 && restored.sim_goals == 5);
     assert(transport::FeedbackPacketSize(packet.num_dof) < sizeof(packet));
     assert(restored.sequence == 7 && restored.source_time_s == state.time && restored.age_s == 0.002);
     assert(restored.received_at_unix_s == 1700000000);

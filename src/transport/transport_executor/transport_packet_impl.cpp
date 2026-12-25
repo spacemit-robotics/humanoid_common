@@ -48,6 +48,7 @@ bool TransportPacketImpl::SendStateV2(const robot_base::RobotData &state,
     }
     EncodeFault(fault, &p.fault);
     p.environment = static_cast<uint8_t>(state.environment);
+    EncodeAuxiliaryState(state, &p);
 
     if (!ValidRobotStatePacket(p)) return false;
     if (!SendPacket(Channel::STATE, &p, sizeof(p))) return false;
@@ -88,6 +89,7 @@ bool TransportPacketImpl::RecvStateV2(robot_base::RobotData &state,
         state.joint_temperature[i] = p.joint_temperature[i];
         state.joint_error[i] = p.joint_error[i];
     }
+    DecodeAuxiliaryState(p, &state);
 
     if (!DecodeFault(p.fault, &fault)) return false;
 
@@ -118,6 +120,7 @@ bool TransportPacketImpl::SendControlV2(const robot_base::ControlCmd &cmd) {
         p.kp[i] = cmd.kp[i];
         p.kd[i] = cmd.kd[i];
     }
+    EncodeAuxiliaryTargets(cmd, &p);
 
     if (!ValidControlCmdPacket(p)) return false;
     if (!SendPacket(Channel::CONTROL, &p, sizeof(p))) return false;
@@ -148,6 +151,7 @@ bool TransportPacketImpl::RecvControl(robot_base::ControlCmd& cmd) {
         cmd.kp[i] = p.kp[i];
         cmd.kd[i] = p.kd[i];
     }
+    DecodeAuxiliaryTargets(p, &cmd);
 
     return true;
 }

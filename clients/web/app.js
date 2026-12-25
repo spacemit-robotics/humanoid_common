@@ -108,11 +108,11 @@ function scheduleReconnect() {
   reconnectDelay = Math.min(reconnectDelay * 2, 5000);
   tell("连接暂不可用，正在自动重连，无需重新扫码"); render();
 }
-function call(op, args = {}) {
+function call(op, args = {}, timeout = 2000) {
   return new Promise((resolve, reject) => {
     if (!socket || socket.readyState !== WebSocket.OPEN) { reject(new Error("连接已断开")); return; }
     const request = ++id;
-    const timer = setTimeout(() => { pending.delete(request); reject(new Error(messages.timeout)); }, 2000);
+    const timer = setTimeout(() => { pending.delete(request); reject(new Error(messages.timeout)); }, timeout);
     pending.set(request, {resolve, reject, timer});
     socket.send(JSON.stringify({v:1,id:request,op,args}));
   });
@@ -219,6 +219,151 @@ function commandProfile() {
   if (status?.planner?.phase !== 'RUNNING') return policy;
   return policy?.planners?.find(planner => planner.name === status.planner.name) || policy;
 }
+// Instruction mode keeps one planner session open between commands. Only exit
+// releases the planner. Never infer execution from an HTTP/WebSocket acknowledgement.
+let instructionSignature = "", resumeArgument = "";
+const mic = $("instruction-mic"), transcript = $("instruction-transcript");
+let recording = null;
+function endRecording(note) {
+  if (!recording) return;
+  clearTimeout(recording.limit);
+  recording = null;
+  mic.dataset.recording = "false";
+  mic.querySelector("span").textContent = "按住说话";
+  transcript.textContent = note;
+}
+function cancelRecording(note = "录音已取消") {
+  if (!recording) return;
+  endRecording(note);
+  if (authenticated) call("instruction_mic", {action:"cancel"}).catch(() => {});
+}
+function micAvailable() {
+  return catalog?.instruction_asr && status?.environment === "sim" && status.online && status.owns_control &&
+    status.state === "RL" && status.planner?.phase === "RUNNING" && status.planner.name === instructionPlanner()?.name &&
+    status.request?.phase !== "accepted" && !status.fault?.active && !status.fault?.latched &&
+    authenticated && !suspended && !document.hidden && document.body.dataset.mode === "control" &&
+    performance.now() - lastStatusAt < STATUS_PAUSE_MS;
+}
+mic.oncontextmenu = e => e.preventDefault();
+mic.onpointerdown = async e => {
+  if (e.button !== 0 || !e.isPrimary || recording || mic.disabled || !micAvailable()) return;
+  e.preventDefault();
+  mic.setPointerCapture(e.pointerId);
+  const run = recording = {pointer:e.pointerId, sequence:status.planner.sequence};
+  transcript.textContent = "正在打开麦克风…";
+  try {
+    await call("instruction_mic", {action:"start"}, 2500);
+    if (recording !== run) return;
+    if (!micAvailable() || run.sequence !== status.planner.sequence) return cancelRecording();
+    run.ready = true;
+    run.limit = setTimeout(() => cancelRecording("录音超时，请重试"), 7500);
+    mic.dataset.recording = "true";
+    mic.querySelector("span").textContent = "松开发送";
+    transcript.textContent = "正在录音，请说一条指令";
+  } catch {
+    if (recording === run) cancelRecording("无法录音，请检查控制板麦克风和语音服务");
+  }
+};
+mic.onpointercancel = mic.onlostpointercapture = e => {
+  if (recording?.pointer === e.pointerId) cancelRecording();
+};
+mic.onpointerup = async e => {
+  const run = recording;
+  if (!run || run.pointer !== e.pointerId) return;
+  if (!run.ready) return cancelRecording("请等麦克风就绪再说话");
+  run.pointer = null;
+  clearTimeout(run.limit);
+  mic.dataset.recording = "false";
+  mic.querySelector("span").textContent = "识别中…";
+  transcript.textContent = "正在识别";
+  try {
+    const {data} = await call("instruction_mic", {action:"finish"}, 8500);
+    if (recording !== run) return;
+    if (!micAvailable() || run.sequence !== status.planner.sequence) return endRecording("本次指令已失效");
+    const choices = instructionPlanner().presets.map(p => ({
+      key:p.key, label:p.display_name, aliases:[p.display_name, ...(p.aliases || [])]
+    }));
+    choices.push({key:"", label:"停止动作", aliases:["停", "停下", "停止", "停止动作", "停下来"]});
+    choices.push({key:resumeArgument, label:"继续", resume:true, aliases:["继续", "继续执行"]});
+    const match = window.OperatorBooth.matchStep(choices, data.text);
+    if (!match) return endRecording(data.text ? "未匹配指令 · " + data.text : "未听清，请重试");
+    if (match.resume && (!match.key || status.planner.preset_argument)) return endRecording("没有可继续的动作");
+    endRecording(data.text + " → " + match.label);
+    sendInstruction(match.key);
+  } catch {
+    if (recording === run) cancelRecording("识别失败，请重试");
+  }
+};
+function instructionPlanner() {
+  return activePolicy()?.planners?.find(p => p.instruction_mode);
+}
+function renderInstructions(planner, canControl, busy, actionBusy) {
+  const current = status?.planner;
+  const selected = planner && current?.name === planner.name;
+  const engaged = selected && plannerEngaged();
+  const running = engaged && current.phase === "RUNNING";
+  const argument = running ? current.preset_argument || "" : "";
+  const canSend = running && canControl && !busy;
+  $("instruction-voice").hidden = !running || !catalog?.instruction_asr || status?.environment !== "sim";
+  mic.disabled = !canSend || !micAvailable();
+  if (recording && (mic.disabled || recording.sequence !== current?.sequence)) cancelRecording();
+  if (!running || !canControl) transcript.textContent = "对着控制板麦克风说出下方指令";
+  const signature = JSON.stringify([status?.policy, planner?.name, planner?.presets]);
+  if (signature !== instructionSignature) {
+    instructionSignature = signature;
+    resumeArgument = "";
+    const groups = new Map();
+    for (const preset of planner?.presets || []) {
+      const group = preset.group || "";
+      if (!groups.has(group)) {
+        const row = document.createElement("div");
+        if (group) {
+          const label = document.createElement("strong");
+          label.textContent = group;
+          row.append(label);
+        }
+        groups.set(group, row);
+      }
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = preset.display_name || preset.key;
+      button.value = preset.key;
+      button.onclick = () => sendInstruction(preset.key);
+      groups.get(group).append(button);
+    }
+    $("instruction-presets").replaceChildren(...groups.values());
+  }
+  $("instruction-panel").hidden = !planner;
+  if (!planner) return;
+  if (!engaged || !status.owns_control || status.state !== "RL") resumeArgument = "";
+  else if (argument) resumeArgument = argument;
+  const preset = planner.presets?.find(p => p.key === argument);
+  const phase = !selected ? "IDLE" : current.phase;
+  $("instruction-state").textContent = running
+    ? (!argument ? "等待指令" : current.plan_count ? "执行中" : "等待动作")
+    : plannerPhases[phase] || phase;
+  $("instruction-detail").textContent = running
+    ? (argument ? plannerSummary(current, preset?.display_name || argument) : current.detail || "保持待命，点击预设开始动作")
+    : selected && current.detail ? current.detail : plannerHints[phase] || "在当前仿真场景中操作";
+  $("enter-instruction").hidden = !!engaged;
+  $("enter-instruction").disabled = !canControl || busy || actionBusy || plannerEngaged();
+  $("instruction-controls").hidden = !engaged;
+  $("stop-instruction").disabled = !canSend || (!argument && !recording);
+  $("resume-instruction").hidden = !resumeArgument || !!argument;
+  $("resume-instruction").disabled = !canSend;
+  $("exit-instruction").disabled = !canControl || busy || phase === "STOPPING";
+  for (const button of $("instruction-presets").querySelectorAll("button")) {
+    button.disabled = !canSend;
+    button.setAttribute("aria-pressed", String(argument === button.value));
+  }
+}
+function sendInstruction(argument) {
+  cancelRecording();
+  const planner = instructionPlanner();
+  if (!planner || !status.owns_control || status.state !== "RL") return;
+  endMotion();
+  return request("planner", {name: planner.name, argument});
+}
 function plannerSummary(planner, name) {
   if (!planner) return '';
   const parts = [];
@@ -242,7 +387,7 @@ function controlOwnerLabel(owner, owns) {
 }
 // Only WebRTC negotiation goes through HTTP. The receive-only video track is independent of teleop.
 let previewSession = null;
-function updatePreview(active) {
+function updatePreview(active, firstPerson = false) {
   if ((previewSession?.source || false) === (active || false)) return;
   if (previewSession) {
     previewSession.replaced = !!active;
@@ -255,6 +400,11 @@ function updatePreview(active) {
     video.srcObject = null; video.hidden = true;
     return;
   }
+  $("camera-title").textContent = firstPerson ? "移动操作 · 第一视角" : "相机预览";
+  $("camera-legend").hidden = firstPerson;
+  video.width = firstPerson ? 320 : 640;
+  video.height = firstPerson ? 240 : 180;
+  video.setAttribute("aria-label", firstPerson ? "移动操作相机画面" : "彩色画面与对齐深度");
   const session = new AbortController(), ticket = previewTicket;
   session.source = active;
   previewSession = session;
@@ -354,9 +504,11 @@ function render() {
   const owns = held && !managed?.returning;
   const interrupt = managed && (managed.source === 'navigation' || managed.source === 'voice' ||
     managed.voice === 'armed');
+  const plannerView = status?.environment === 'sim' && status.planner?.phase === 'RUNNING' &&
+    catalog?.preview_paths?.[status.policy + ':' + status.planner.name];
   updatePreview(online && admin && previewTicket && !suspended && !document.hidden &&
     document.body.dataset.mode === 'control' && ['real','sim'].includes(status.environment) && status.state === 'RL' &&
-    !status.fault?.latched && catalog?.preview_paths?.[status.policy]);
+    !status.fault?.latched && (plannerView || catalog?.preview_paths?.[status.policy]), !!plannerView);
   const fault = status?.fault;
   const busy = status?.request.phase === "accepted";
   const environment = {sim:"仿真", real:"实机"}[status?.environment];
@@ -521,7 +673,9 @@ function render() {
   $("motion-state").textContent = managed?.returning ? "正在收稳" : rl ? (movable ? '可操作' : '定点站立') : owns ? '等待 RL'
     : online && status.owner ? ownerLabel : '等待接管';
   const actionBusy = ['BLEND_IN','PLAYING','HOLDING','BLEND_OUT'].includes(status?.interaction.phase);
-  const planners = trajectory ? [] : (p?.planners || []);
+  const instructions = trajectory ? null : instructionPlanner();
+  renderInstructions(instructions, rl, busy, actionBusy);
+  const planners = trajectory ? [] : (p?.planners || []).filter(planner => !planner.instruction_mode);
   const plannerSignature = JSON.stringify([status?.policy || '', p?.auto_planner || '',
     planners.map(planner => [planner.name, planner.display_name, planner.category])]);
   if (plannerSignature !== lastPlannerCatalog) {
@@ -529,9 +683,10 @@ function render() {
     $("planner").value = (planners.find(planner => planner.name === p?.auto_planner) || planners[0])?.name || '';
     lastPlannerCatalog = plannerSignature;
   }
-  const plannerPhase = status?.planner?.phase || 'IDLE';
+  const inInstructions = !!instructions && instructions.name === status?.planner?.name;
+  const plannerPhase = inInstructions ? 'IDLE' : status?.planner?.phase || 'IDLE';
   const engaged = plannerEngaged();
-  const plannerShown = engaged || plannerPhase === 'FAILED';
+  const plannerShown = !inInstructions && (engaged || plannerPhase === 'FAILED');
   if (plannerShown && planners.some(planner => planner.name === status.planner.name)) $("planner").value = status.planner.name;
   const selectedPlanner = planners.find(planner => planner.name === $("planner").value);
   $("planner-panel").hidden = !planners.length;
@@ -569,7 +724,8 @@ function render() {
   if (plannerPreparing && !plannerProgress) $("planner-progress").removeAttribute('value');
   else $("planner-progress").value = plannerProgress;
   $("planner-progress-label").textContent = plannerPreparing && !plannerProgress ? '' : `${Math.round(plannerProgress * 100)}%`;
-  $("planner-detail").textContent = plannerSummary(status?.planner, selectedPlanner?.display_name || selectedPlanner?.name);
+  $("planner-detail").textContent = inInstructions ? "" :
+    plannerSummary(status?.planner, selectedPlanner?.display_name || selectedPlanner?.name);
   // 规划器和交互动作共用同一条参考动作：一方占用时另一方不可启动
   $("start-planner").disabled = !rl || busy || engaged || actionBusy || !selectedPlanner;
   $("stop-planner").disabled = !rl || busy || !plannerShown;
@@ -807,6 +963,10 @@ for (const [id, op] of [["takeover", "takeover"], ["grant-voice", "voice_grant"]
 $("acquire").onclick = () => request('acquire');
 $("release").onclick = () => releaseControl();
 $("policy").onchange = () => render();
+$("enter-instruction").onclick = () => sendInstruction("");
+$("stop-instruction").onclick = () => sendInstruction("");
+$("exit-instruction").onclick = () => { cancelRecording(); endMotion(); request("planner_stop"); };
+$("resume-instruction").onclick = () => sendInstruction(resumeArgument);
 $("planner").onchange = () => render();
 function applyPlannerPreset(useDefaultHeight) {
   const name = status?.planner?.name;
@@ -866,6 +1026,7 @@ window.operatorReconnect = () => {
   if (token) connect();
 };
 function suspend(reason) {
+  cancelRecording();
   updatePreview(false);
   clientEvent(reason);
   renderVoiceMonitor();
@@ -879,14 +1040,20 @@ document.addEventListener('visibilitychange', () => { if (document.hidden) suspe
 window.addEventListener('pagehide', () => suspend('pagehide'));
 window.addEventListener('pageshow', resume);
 window.addEventListener('online', resume);
-window.addEventListener('blur', () => endMotion());
+window.addEventListener('blur', () => { cancelRecording(); endMotion(); });
 window.addEventListener('error', e => clientEvent('script_error', e.message));
 window.addEventListener('unhandledrejection', e => clientEvent('promise_error', e.reason?.message || String(e.reason)));
 window.addEventListener('keydown', e => {
   if ($("action-preview").open) return;
   if (['INPUT','SELECT','TEXTAREA'].includes(e.target.tagName) || e.repeat) return;
   if (document.body.dataset.mode !== 'control') return;
-  if (e.code === 'Space') { e.preventDefault(); neutralInput(); }
+  if (e.code === 'Space') {
+    e.preventDefault();
+    cancelRecording();
+    if (status?.planner?.name === instructionPlanner()?.name && !$("stop-instruction").disabled &&
+        !$("instruction-panel").hidden) sendInstruction("");
+    else neutralInput();
+  }
   if (e.key.toLowerCase() === 'c' && !$("cancel-action").disabled) request('cancel');
   const key = e.key.toLowerCase();
   if ('wsadjl'.includes(key) && key.length === 1 && motionAllowed()) { e.preventDefault(); keys.add(key); }

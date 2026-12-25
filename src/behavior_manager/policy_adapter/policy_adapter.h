@@ -9,7 +9,9 @@
 #ifndef POLICY_ADAPTER_H
 #define POLICY_ADAPTER_H
 
+#include <any>
 #include <array>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <set>
@@ -93,6 +95,7 @@ struct ReferenceMotionCatalogConfig {
 
 /** @brief 单个策略的适配器配置，由机型 YAML 提供参数。 */
 struct Config {
+    std::any extension;  ///< 私有配置，由同一注册项读取和消费。
     std::string type;
     std::string reference_file;
     double motion_fps = 50.0;
@@ -115,11 +118,18 @@ struct Config {
     ReferenceMotionCatalogConfig reference_motion_catalog;
     // policy_adapter.planners：跟踪策略可选用的参考动作规划器，待命参考由 catalog 提供。
     motion_planner::HostConfig planners;
+    // robot_base.auxiliary_joints：规划器的发布带附属关节目标时，由适配器逐步给出。
+    robot_base::AuxiliaryJoints auxiliary_joints;
 
     struct EncoderConfig {
         std::string model_path;
         std::string observation_term = "sonic_latent";
         int latent_dim = 64;
+        /// 参考编码输入的排布，对应上游发布的两种 encoder：release（根部朝向相对机身）
+        /// 或 v1_1（根部朝向相对机器人航向，不含根部高度）。只用于 SONIC。
+        std::string layout = "release";
+        /// 隐变量空间的标识，只用于 SONIC。配置后策略才接受规划器发布的隐变量段，且只接受同一标识。
+        std::string latent_space;
         rl_policy::InferenceRuntimeConfig runtime;
 
         bool Enabled() const { return !model_path.empty(); }
@@ -298,6 +308,14 @@ public:
         (void)kd;
     }
 
+    /**
+     * @brief 本步的附属关节目标位置 (rad)，顺序同 robot_base.auxiliary_joints.names
+     *
+     * 在推理线程、PrepareInputs 之后调用。返回空指针表示适配器当前不给附属关节下发
+     * 目标，driver 保持已有目标。返回的数组在下一次 PrepareInputs 之前有效。
+     */
+    virtual const std::vector<double> *AuxiliaryTargets() const { return nullptr; }
+
     /** @brief 开始手动参考时间轴；重复请求不会重新计时。 */
     virtual bool StartPlayback(double) { return false; }
 
@@ -328,6 +346,21 @@ public:
     /** @brief 适配器类型，用于日志 */
     virtual const char *Type() const = 0;
 };
+
+struct AdapterType {
+    using Factory = std::function<std::unique_ptr<PolicyAdapter>(
+        const Config &, const rl_policy::PolicyExecutorConfig &)>;
+    using Loader = std::function<void(const robot_base::YamlFile &, const std::string &base,
+        const std::string &robot_dir, Config &config)>;
+    enum class Settings { Common, Legacy };
+    Factory create;
+    Loader load = {};  // Optional private settings, independent of planner support.
+    bool supports_planners = true;
+    Settings settings = Settings::Common;
+};
+
+void RegisterAdapter(const std::string &name, AdapterType type);
+const AdapterType *FindAdapter(const std::string &name);
 
 /**
  * @brief 根据 YAML type 创建适配器

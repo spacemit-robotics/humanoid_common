@@ -50,9 +50,15 @@ const char *KindName(Kind kind) {
 std::string ValidateOutput(const PlannerOutput &output, int num_dof) {
     const auto &trajectory = output.trajectory;
     const std::size_t frames = trajectory.FrameCount();
+    const bool has_trajectory = !(trajectory.joint_pos.empty() && trajectory.joint_vel.empty() &&
+        trajectory.root_pos.empty() && trajectory.root_quat.empty());
     if (!output.action.empty()) {
-        return trajectory.joint_pos.empty() && trajectory.joint_vel.empty() && trajectory.root_pos.empty() &&
-            trajectory.root_quat.empty() ? "" : "output names an action and also carries a trajectory";
+        return !has_trajectory && output.reference.Empty() ? ""
+            : "output names an action and also carries a trajectory or a typed reference";
+    }
+    if (!output.reference.Empty()) {
+        return has_trajectory ? "output carries both a trajectory and a typed reference"
+            : output.reference.Validate();
     }
     if (trajectory.num_dof != num_dof) {
         return "trajectory has " + std::to_string(trajectory.num_dof) + " joints, robot has " +

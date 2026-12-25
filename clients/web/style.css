@@ -121,6 +121,17 @@ progress:indeterminate::-webkit-progress-bar { background: transparent; }
 progress:indeterminate::-moz-progress-bar { background: transparent; }
 @keyframes progress-sweep { from { background-position: 200% 0; } to { background-position: 0 0; } }
 @media (prefers-reduced-motion: reduce) { progress:indeterminate { animation: none; } }
+#instruction-presets { display: grid; gap: 8px; margin: 12px 0; }
+#instruction-presets > div { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+#instruction-presets strong { min-width: 3.5em; font-size: 13px; color: var(--muted); }
+#instruction-presets button { padding: 6px 10px; min-height: 32px; font-size: 12px; }
+#instruction-presets button[aria-pressed="true"] { background: #eaf7cc; border-color: #7da61d; }
+#instruction-controls .select-row { flex-wrap: wrap; }
+#instruction-voice { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+#instruction-mic { touch-action: none; user-select: none; -webkit-touch-callout: none; flex: none; }
+#instruction-mic[data-recording="true"] { background: var(--accent); border-color: #7da61d; }
+#instruction-transcript { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+#exit-instruction { margin-left: auto; }
 .planner-panel .progress-row { margin-top: 14px; }
 .planner-panel .progress-row span:empty { display: none; }
 .reference-button { margin-top: 12px; }

@@ -48,6 +48,8 @@ struct ControlOutput {
     std::vector<double> target_vel;  ///< 目标关节速度 (rad/s)
     std::vector<double> target_torque;  ///< HYBRID: 前馈力矩；TORQUE: 直接目标力矩 (Nm)
     std::vector<double> kp, kd;      ///< PD 参数
+    /// 附属关节目标位置 (rad)；为空表示当前状态不给附属关节下发目标
+    std::vector<double> aux_target_pos;
     bool enable = false;             ///< 使能标志
 };
 

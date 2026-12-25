@@ -9,8 +9,12 @@
 #ifndef PLANNER_BINDING_H
 #define PLANNER_BINDING_H
 
+#include <functional>
+#include <map>
 #include <memory>
+#include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "motion_planner.h"
 #include "planner_host.h"
@@ -26,8 +30,8 @@ namespace motion_planner {
  * 都在跟踪策略的推理线程调用。交互动作的状态只描述操作端发起的目录动作，
  * 这里的切换不应改动它。
  *
- * FollowAction / FollowTrajectory 成功时返回空串；跟踪策略无法采用这次发布时
- * 返回原因并保持原有参考不变，规划器随即进入 FAILED，参考回到待命。
+ * FollowAction / FollowTrajectory / FollowReference 成功时返回空串；跟踪策略无法采用
+ * 这次发布时返回原因并保持原有参考不变，规划器随即进入 FAILED，参考回到待命。
  */
 class ReferenceSink {
 public:
@@ -48,11 +52,44 @@ public:
         bool replace,
         double time_s) = 0;
 
+    // Bind once before constructing PlannerBinding. The typed callback runs on the
+    // inference thread, without deserialization, registry locks or command parsing.
+    template <class T, class Handler>
+    void Bind(Handler handler, motion_reference::Parameters parameters = {}) {
+        const auto *schema = &motion_reference::Lookup<T>();
+        const bool added = handlers_.emplace(schema, Binding{
+            [handler](const motion_reference::Reference &ref, bool replace, double now) {
+                return handler(ref.Get<T>(), ref.start_time_s, replace, now);
+            }, std::move(parameters)}).second;
+        if (!added) throw std::invalid_argument("duplicate reference binding: " + schema->id);
+    }
+
+    bool Accepts(const motion_reference::Schema *schema) const { return handlers_.count(schema) != 0; }
+
+    const motion_reference::Parameters &ParametersFor(const motion_reference::Schema *schema) const {
+        return handlers_.at(schema).parameters;
+    }
+
+    std::string FollowReference(const motion_reference::Reference &ref, bool replace, double now) {
+        if (ref.Empty()) return "empty reference";
+        const auto it = handlers_.find(ref.Type());
+        if (it == handlers_.end()) return "the tracker does not accept " + ref.Type()->id;
+        return it->second.apply(ref, replace, now);
+    }
+
     /** @brief 从当前参考过渡回待命参考。 */
     virtual void FollowStandby(double time_s) = 0;
 
     /** @brief 目录动作或有限轨迹的播放进度；跟随连续轨迹时不会调用。 */
     virtual PlaybackState Playback(double time_s) const = 0;
+
+private:
+    using Handler = std::function<std::string(const motion_reference::Reference &, bool, double)>;
+    struct Binding {
+        Handler apply;
+        motion_reference::Parameters parameters;
+    };
+    std::map<const motion_reference::Schema *, Binding> handlers_;
 };
 
 /**
@@ -110,7 +147,8 @@ private:
     robot_base::PlannerRequest request_;
     std::shared_ptr<const PlannerOutput> output_;  // Publication handed to the sink.
     bool following_ = false;
-    bool continuous_ = false;  // Following a realtime trajectory on the RL time axis.
+    bool continuous_ = false;  // Following a realtime trajectory or typed reference on the RL time axis.
+    const motion_reference::Schema *current_type_ = nullptr;
 };
 
 }  // namespace motion_planner

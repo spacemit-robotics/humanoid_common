@@ -39,10 +39,22 @@ find_package(Eigen3 REQUIRED)
 find_package(yaml-cpp REQUIRED)
 find_package(Boost 1.70 REQUIRED)
 find_package(nlohmann_json 3.7 REQUIRED)
+# 规划器和大脑共享参考格式，关闭大脑时跟踪策略仍需使用。
+add_library(humanoid_motion_reference SHARED
+    src/behavior_manager/motion_planner/reference/registry.cpp
+    src/behavior_manager/motion_planner/reference/latent.cpp)
+target_include_directories(humanoid_motion_reference PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/behavior_manager>)
+target_link_libraries(humanoid_motion_reference PUBLIC nlohmann_json::nlohmann_json)
+install(TARGETS humanoid_motion_reference LIBRARY DESTINATION lib)
+
 option(HUMANOID_ENABLE_PERCEPTION "Build ZMQ perceptive locomotion" ON)
-if(HUMANOID_ENABLE_PERCEPTION)
+option(HUMANOID_ENABLE_BRAIN "Build brain sessions and motion planner" ${HUMANOID_ENABLE_PERCEPTION})
+if(HUMANOID_ENABLE_BRAIN OR HUMANOID_ENABLE_PERCEPTION)
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(ZMQ REQUIRED IMPORTED_TARGET libzmq)
+endif()
+if(HUMANOID_ENABLE_PERCEPTION)
     find_package(OpenCV REQUIRED COMPONENTS core imgproc photo)
     add_library(humanoid_depth SHARED src/perception/frame_stream.cpp
         src/perception/depth/depth_frame.cpp src/perception/depth/sim_depth.cpp
@@ -58,6 +70,18 @@ if(HUMANOID_ENABLE_PERCEPTION)
     endif()
     install(TARGETS humanoid_depth LIBRARY DESTINATION lib)
     install(FILES src/perception/rgb/camera_stream.h DESTINATION include/perception/rgb)
+endif()
+
+if(HUMANOID_ENABLE_BRAIN)
+    # 机器人状态和动作段的消息格式与收发通道，control 和大脑进程共用。
+    add_library(humanoid_brain_link SHARED
+        src/brain_service/link/brain_link.cpp
+        src/brain_service/link/zmq_channel.cpp)
+    target_include_directories(humanoid_brain_link PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/brain_service/link>)
+    target_link_libraries(humanoid_brain_link PUBLIC humanoid_motion_reference
+        PRIVATE nlohmann_json::nlohmann_json PkgConfig::ZMQ)
+    install(TARGETS humanoid_brain_link LIBRARY DESTINATION lib)
 endif()
 
 
@@ -275,6 +299,7 @@ if(BUILD_RL)
         src/behavior_manager/motion_planner/planner_host.cpp
         src/behavior_manager/motion_planner/planner_binding.cpp
         src/behavior_manager/policy_adapter/policy_adapter.cpp
+        src/behavior_manager/policy_adapter/registry.cpp
         src/behavior_manager/policy_adapter/sonic_planner.cpp
         src/behavior_manager/policy_adapter/sonic_motion_planner.cpp
         src/behavior_manager/policy_adapter/BT_action_planner.cpp
@@ -301,6 +326,11 @@ if(BUILD_RL)
         target_link_libraries(behavior_manager PRIVATE perception_input OpenSSL::Crypto)
         target_compile_definitions(behavior_manager PRIVATE HAS_PERCEPTIVE_POLICY)
     endif()
+    if(HUMANOID_ENABLE_BRAIN)
+        # 规划器类型 brain：与大脑进程交换机器人状态和动作段
+        target_sources(behavior_manager PRIVATE src/behavior_manager/motion_planner/brain_planner.cpp)
+        target_link_libraries(behavior_manager PRIVATE humanoid_brain_link)
+    endif()
     target_include_directories(behavior_manager
         PUBLIC
             $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -313,7 +343,7 @@ if(BUILD_RL)
     )
 
     target_link_libraries(behavior_manager
-        PUBLIC  robot_base
+        PUBLIC  robot_base humanoid_motion_reference
         PRIVATE Eigen3::Eigen ${RL_LIB} cnpy
     )
 endif()
@@ -486,7 +516,7 @@ if(BUILD_MUJOCO_BACKEND OR BUILD_WHOLE_BODY_BACKEND)
     if(HUMANOID_ENABLE_PERCEPTION AND BUILD_MUJOCO_BACKEND AND _x86)
         pkg_check_modules(EGL REQUIRED IMPORTED_TARGET egl)
         target_sources(driver_runtime PRIVATE src/perception/depth/mujoco_depth_publisher.cpp
-            src/perception/rgb/mujoco_camera_publisher.cpp)
+            src/perception/rgb/mujoco_camera_publisher.cpp src/perception/mujoco_scene_task.cpp)
         target_link_libraries(driver_runtime PRIVATE PkgConfig::EGL)
         target_compile_definitions(driver_runtime PRIVATE HAS_SIM_DEPTH)
     endif()
@@ -500,6 +530,39 @@ if(BUILD_MUJOCO_BACKEND OR BUILD_WHOLE_BODY_BACKEND)
     install(TARGETS driver_runtime RUNTIME DESTINATION bin)
 else()
     message(STATUS "No driver backend found, skipping driver_runtime")
+endif()
+
+if(HUMANOID_ENABLE_BRAIN)
+    add_library(brain_session STATIC src/brain_service/session.cpp)
+    target_include_directories(brain_session PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>)
+    target_link_libraries(brain_session PUBLIC humanoid_brain_link robot_base)
+    add_library(brain_main OBJECT src/runtime/brain/brain_runtime.cpp)
+    target_link_libraries(brain_main PUBLIC brain_session)
+endif()
+
+# VLA adds RGB and action replay to the generic entry point.
+if(HUMANOID_ENABLE_BRAIN AND HUMANOID_ENABLE_PERCEPTION)
+    find_package(Cnpy REQUIRED)
+    # Include each registration TU in the executable even when no factory symbol is referenced.
+    add_library(vla_bridge OBJECT
+        src/brain_service/vla/latent_output.cpp
+        src/brain_service/vla/vla_bridge.cpp
+        src/brain_service/vla/action_models.cpp)
+    target_include_directories(vla_bridge PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/brain_service/vla)
+    target_link_libraries(vla_bridge PUBLIC brain_session robot_base humanoid_brain_link humanoid_depth PRIVATE cnpy)
+    find_library(VLA_LIB NAMES vla PATHS ${CMAKE_INSTALL_PREFIX}/lib NO_DEFAULT_PATH)
+    find_path(VLA_INCLUDE_DIR NAMES vla_service.h PATHS ${CMAKE_INSTALL_PREFIX}/include NO_DEFAULT_PATH)
+    if(VLA_LIB AND VLA_INCLUDE_DIR)
+        message(STATUS "vla: ${VLA_LIB}")
+        target_include_directories(vla_bridge PRIVATE ${VLA_INCLUDE_DIR})
+        target_link_libraries(vla_bridge PRIVATE ${VLA_LIB})
+        target_compile_definitions(vla_bridge PRIVATE HAS_LIBVLA)
+    else()
+        message(STATUS "vla not found in ${CMAKE_INSTALL_PREFIX}, vla_runtime only replays action chunks")
+    endif()
+    add_executable(vla_runtime)
+    target_link_libraries(vla_runtime PRIVATE brain_main vla_bridge)
+    install(TARGETS vla_runtime RUNTIME DESTINATION bin)
 endif()
 
 # ============================================================================
@@ -651,6 +714,33 @@ if(BUILD_TESTS)
         target_link_libraries(test_sim_depth PRIVATE perception_input)
         target_compile_options(test_sim_depth PRIVATE -UNDEBUG)
         add_test(NAME sim_depth COMMAND test_sim_depth)
+        if(HUMANOID_ENABLE_BRAIN)
+            add_executable(test_brain_link example/runtime/test_brain_link.cpp)
+            target_link_libraries(test_brain_link PRIVATE humanoid_brain_link humanoid_depth)
+            target_compile_options(test_brain_link PRIVATE -UNDEBUG)
+            add_test(NAME brain_link COMMAND test_brain_link)
+            add_executable(test_vla_bridge example/runtime/test_vla_bridge.cpp)
+            target_link_libraries(test_vla_bridge PRIVATE vla_bridge cnpy)
+            add_test(NAME vla_bridge COMMAND test_vla_bridge)
+            set_tests_properties(vla_bridge PROPERTIES TIMEOUT 120)
+        endif()
+        if(BUILD_MUJOCO_BACKEND AND _x86)
+            add_executable(test_sim_camera example/runtime/test_sim_camera.cpp
+                src/perception/rgb/mujoco_camera_publisher.cpp)
+            target_include_directories(test_sim_camera PRIVATE ${MUJOCO_INCLUDE_DIR})
+            target_link_libraries(test_sim_camera PRIVATE
+                humanoid_depth robot_base PkgConfig::EGL PkgConfig::ZMQ ${MUJOCO_LIB})
+            target_compile_options(test_sim_camera PRIVATE -UNDEBUG)
+            add_test(NAME sim_camera COMMAND test_sim_camera)
+            set_tests_properties(sim_camera PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+            add_executable(test_scene_task example/runtime/test_scene_task.cpp
+                src/perception/mujoco_scene_task.cpp)
+            target_include_directories(test_scene_task PRIVATE src/perception ${MUJOCO_INCLUDE_DIR})
+            target_link_libraries(test_scene_task PRIVATE robot_base ${MUJOCO_LIB})
+            target_compile_options(test_scene_task PRIVATE -UNDEBUG)
+            add_test(NAME scene_task COMMAND test_scene_task)
+            set_tests_properties(scene_task PROPERTIES TIMEOUT 30)
+        endif()
         add_executable(test_clock_anchor_server example/runtime/test_clock_anchor_server.cpp
             src/perception/clock_anchor_server.cpp)
         target_include_directories(test_clock_anchor_server PRIVATE src/perception)
@@ -812,6 +902,23 @@ if(BUILD_RL)
         target_link_libraries(test_motion_planner PRIVATE behavior_manager robot_base Threads::Threads)
         add_test(NAME motion_planner COMMAND test_motion_planner)
         set_tests_properties(motion_planner PROPERTIES TIMEOUT 60)
+        if(HUMANOID_ENABLE_BRAIN)
+            add_executable(test_brain_planner example/behavior_manager/test_brain_planner.cpp)
+            target_include_directories(test_brain_planner PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/include
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/behavior_manager)
+            target_link_libraries(test_brain_planner PRIVATE
+                behavior_manager robot_base humanoid_brain_link Threads::Threads)
+            add_test(NAME latent_stream COMMAND test_brain_planner)
+            set_tests_properties(latent_stream PROPERTIES TIMEOUT 120)
+            add_executable(test_reference_extension example/runtime/test_reference_extension.cpp)
+            target_include_directories(test_reference_extension PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/behavior_manager ${RL_INCLUDE_DIR})
+            target_link_libraries(test_reference_extension PRIVATE
+                behavior_manager brain_session robot_base Eigen3::Eigen ${RL_LIB} Threads::Threads)
+            add_test(NAME reference_extension COMMAND test_reference_extension)
+            set_tests_properties(reference_extension PROPERTIES TIMEOUT 30)
+        endif()
         add_executable(test_supermimic example/behavior_manager/test_supermimic.cpp)
         target_include_directories(test_supermimic PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/include

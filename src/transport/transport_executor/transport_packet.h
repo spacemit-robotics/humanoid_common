@@ -10,7 +10,7 @@
  *
  * 设计说明：
  * - 使用 #pragma pack(1) 保证内存布局紧凑，可直接 memcpy
- * - 固定数组大小 kMaxDof=64，覆盖所有机器人自由度
+ * - 固定数组大小 kMaxDof=64，覆盖所有机器人自由度；附属关节另有 kMaxAux 个槽位
  * - PacketHeader 包含 magic/version/type/seq，用于校验和调试
  *
  * 与 robot_base 的关系：
@@ -38,8 +38,9 @@ namespace transport {
 // ==================== 协议常量 ====================
 
 static constexpr uint32_t kMagic = 0x484D5253;  ///< "HMRS" 魔数
-static constexpr uint16_t kVersion = 8;         ///< 协议版本（运行环境、规划器请求及状态回传）
+static constexpr uint16_t kVersion = 9;         ///< 协议版本（状态和控制命令携带附属关节）
 static constexpr int kMaxDof = 64;              ///< 最大自由度数
+static constexpr int kMaxAux = static_cast<int>(robot_base::kMaxAuxiliaryJoints);  ///< 最大附属关节数
 static constexpr std::size_t kPolicyNameLength = 64;
 static constexpr std::size_t kInteractionNameLength = 64;
 static constexpr std::size_t kPlannerNameLength = 64;
@@ -127,6 +128,9 @@ struct RobotStatePacket {
     uint32_t joint_error[kMaxDof] = {0};
     FaultPacket fault{};
     uint8_t environment = 0;  ///< robot_base::RuntimeEnvironment
+    int32_t num_aux = 0;      ///< 附属关节数量；后端不提供附属关节时为 0
+    double aux_joint_pos[kMaxAux] = {0.0};
+    double aux_joint_vel[kMaxAux] = {0.0};
 };
 
 /**
@@ -145,6 +149,8 @@ struct ControlCmdPacket {
     double target_torque[kMaxDof] = {0.0};
     double kp[kMaxDof] = {0.0};
     double kd[kMaxDof] = {0.0};
+    int32_t num_aux = 0;  ///< 附属关节目标数量；0 表示本条命令不带附属关节目标
+    double aux_target_pos[kMaxAux] = {0.0};
 };
 
 /** @brief 策略切换结果的固定布局。 */
@@ -190,6 +196,7 @@ struct RobotFeedbackPacket {
     double orientation[4] = {1, 0, 0, 0};
     double angular_velocity[3] = {};
     double acceleration[3] = {};
+    uint32_t sim_goals = 0;  ///< Live scene predicates, zero outside simulation.
     RobotFeedbackJoint joints[kMaxDof]{};
 };
 
@@ -219,7 +226,7 @@ struct ControlStatusPacket {
 
 #pragma pack(pop)
 
-static_assert(sizeof(ControlStatusPacket) == 846, "Unexpected v8 control status packet size");
+static_assert(sizeof(ControlStatusPacket) == 846, "Unexpected control status packet size");
 static_assert(kMaxDof == robot_base::RobotFeedback::kMaxJoints, "Feedback joint capacity must match");
 
 inline std::size_t FeedbackPacketSize(int num_dof) {
@@ -290,6 +297,7 @@ inline void EncodeFeedback(const robot_base::RobotFeedback &value, RobotFeedback
     packet->fresh = value.fresh ? 1 : 0;
     packet->sequence = value.sequence;
     packet->num_dof = value.num_dof;
+    packet->sim_goals = value.sim_goals;
     packet->source_time_s = value.source_time_s;
     packet->received_at_unix_s = value.received_at_unix_s;
     packet->age_s = value.age_s;
@@ -317,6 +325,7 @@ inline robot_base::RobotFeedback DecodeFeedback(const RobotFeedbackPacket &packe
     value.fresh = packet.fresh != 0;
     value.sequence = packet.sequence;
     value.num_dof = packet.num_dof;
+    value.sim_goals = packet.sim_goals;
     value.source_time_s = packet.source_time_s;
     value.received_at_unix_s = packet.received_at_unix_s;
     value.age_s = packet.age_s;
@@ -582,7 +591,10 @@ inline bool CanEncodeRobotState(const robot_base::RobotData &state,
         !AllFinite(state.base_vel) || !AllFinite(state.joint_pos) ||
         !AllFinite(state.joint_vel) || !AllFinite(state.joint_torque) ||
         !AllFinite(state.joint_temperature) || !CanEncodeFault(fault) ||
-        !robot_base::IsValidRuntimeEnvironment(state.environment)) {
+        !robot_base::IsValidRuntimeEnvironment(state.environment) ||
+        state.aux_joint_pos.size() > static_cast<std::size_t>(kMaxAux) ||
+        state.aux_joint_vel.size() != state.aux_joint_pos.size() ||
+        !AllFinite(state.aux_joint_pos) || !AllFinite(state.aux_joint_vel)) {
         return false;
     }
     double quaternion_norm_squared = 0.0;
@@ -600,7 +612,9 @@ inline bool CanEncodeControl(const robot_base::ControlCmd &command) {
         !robot_base::IsValidActuationMode(command.actuation_mode) ||
         !AllFinite(command.target_pos) || !AllFinite(command.target_vel) ||
         !AllFinite(command.target_torque) || !AllFinite(command.kp) ||
-        !AllFinite(command.kd)) {
+        !AllFinite(command.kd) ||
+        command.aux_target_pos.size() > static_cast<std::size_t>(kMaxAux) ||
+        !AllFinite(command.aux_target_pos)) {
         return false;
     }
     for (std::size_t i = 0; i < num_dof; ++i) {
@@ -668,7 +682,10 @@ inline bool ValidRobotStatePacket(const RobotStatePacket &packet) {
         !FinitePrefix(packet.joint_vel, packet.num_dof) ||
         !FinitePrefix(packet.joint_torque, packet.num_dof) ||
         !FinitePrefix(packet.joint_temperature, packet.num_dof) ||
-        !ValidFaultPacket(packet.fault) || !ValidEnvironmentValue(packet.environment)) {
+        !ValidFaultPacket(packet.fault) || !ValidEnvironmentValue(packet.environment) ||
+        packet.num_aux < 0 || packet.num_aux > kMaxAux ||
+        !FinitePrefix(packet.aux_joint_pos, packet.num_aux) ||
+        !FinitePrefix(packet.aux_joint_vel, packet.num_aux)) {
         return false;
     }
     double quaternion_norm_squared = 0.0;
@@ -687,13 +704,39 @@ inline bool ValidControlCmdPacket(const ControlCmdPacket &packet) {
         !FinitePrefix(packet.target_vel, packet.num_dof) ||
         !FinitePrefix(packet.target_torque, packet.num_dof) ||
         !FinitePrefix(packet.kp, packet.num_dof) ||
-        !FinitePrefix(packet.kd, packet.num_dof)) {
+        !FinitePrefix(packet.kd, packet.num_dof) ||
+        packet.num_aux < 0 || packet.num_aux > kMaxAux ||
+        !FinitePrefix(packet.aux_target_pos, packet.num_aux)) {
         return false;
     }
     for (int i = 0; i < packet.num_dof; ++i) {
         if (packet.kp[i] < 0.0 || packet.kd[i] < 0.0) return false;
     }
     return true;
+}
+
+/** @brief 写入附属关节状态；调用前须已通过 CanEncodeRobotState。 */
+inline void EncodeAuxiliaryState(const robot_base::RobotData &state, RobotStatePacket *packet) {
+    packet->num_aux = static_cast<int32_t>(state.aux_joint_pos.size());
+    std::copy(state.aux_joint_pos.begin(), state.aux_joint_pos.end(), packet->aux_joint_pos);
+    std::copy(state.aux_joint_vel.begin(), state.aux_joint_vel.end(), packet->aux_joint_vel);
+}
+
+/** @brief 读出附属关节状态；调用前须已通过 ValidRobotStatePacket。 */
+inline void DecodeAuxiliaryState(const RobotStatePacket &packet, robot_base::RobotData *state) {
+    state->aux_joint_pos.assign(packet.aux_joint_pos, packet.aux_joint_pos + packet.num_aux);
+    state->aux_joint_vel.assign(packet.aux_joint_vel, packet.aux_joint_vel + packet.num_aux);
+}
+
+/** @brief 写入附属关节目标；调用前须已通过 CanEncodeControl。 */
+inline void EncodeAuxiliaryTargets(const robot_base::ControlCmd &command, ControlCmdPacket *packet) {
+    packet->num_aux = static_cast<int32_t>(command.aux_target_pos.size());
+    std::copy(command.aux_target_pos.begin(), command.aux_target_pos.end(), packet->aux_target_pos);
+}
+
+/** @brief 读出附属关节目标；调用前须已通过 ValidControlCmdPacket。 */
+inline void DecodeAuxiliaryTargets(const ControlCmdPacket &packet, robot_base::ControlCmd *command) {
+    command->aux_target_pos.assign(packet.aux_target_pos, packet.aux_target_pos + packet.num_aux);
 }
 
 inline void EncodePlannerRequest(const robot_base::PlannerRequest &request,

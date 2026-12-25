@@ -2,13 +2,14 @@
 
 ## 项目简介
 
-人形机器人通用控制层，提供三进程（driver / control / hmi）及以下共享模块：
+人形机器人通用控制层，提供 driver、control、hmi 三个基础进程和可选的大脑进程。
 
 - `robot_base` — 统一数据结构与 YAML 配置解析
 - `behavior_manager` — FSM 行为管理（POWER_OFF / DAMP / HOME / ZERO / RL / SAFETY）
 - `transport` — 跨进程通信（UDP / SHM / DDS 可切换）
 - [`perception`](src/perception/README.md) — 按机器人状态时间订阅深度图与地形高度图
 - `operator_service` — 终端、App、网页和手柄的操作请求、控制权与结果确认
+- [`brain_service`](#大脑进程vla_runtime) — 大脑会话、与控制进程的通信和 VLA 算法接入
 
 所有机型（g1、asimov、tinker、tiangong、qinglong、go1）共用本模块的二进制，机型差异由各机型仓库的 `config/<robot>.yaml` 描述。
 
@@ -23,6 +24,7 @@
 - HMI 常驻服务与独立终端客户端；实机支持网页、Android 和本机手柄接入
 - 策略、动作和规划器可按运行环境（仿真 / 实机）分别启用
 - 跟踪类策略（SONIC、SuperMimic）的参考动作规划器框架：机型 YAML 登记，操作端启动和停止
+- 可选的大脑进程 `vla_runtime`：订阅相机流和机器人状态，运行视觉-语言-动作模型，经规划器框架驱动跟踪策略
 - 可选离线音频播报，以及运行日志和故障前后数据采集
 - x86_64 与 riscv64（K3 板卡）双平台编译
 
@@ -181,6 +183,9 @@ PR 档含 `humanoid-common-functional`（前三个公共模块跑通离线流程
                                                               └──────────────┘
 ```
 
+可选的大脑进程 `vla_runtime` 不在这条链路上：它订阅 driver 的相机流和 control 侧规划器
+发布的机器人状态，把模型输出的动作段发回规划器，见[大脑进程](#大脑进程vla_runtime)。
+
 ### Driver backend
 
 机型 YAML 通过以下字段选择 driver：
@@ -194,6 +199,12 @@ driver:
 或用 `--backend whole_body` 选择实机。覆盖只影响该进程，既不重写 YAML，
 也不覆盖策略、FSM 或硬件安全配置；日志记录实际选择的后端。
 重复、缺值或未知参数在设备初始化前拒绝。
+
+在 x86_64 PC 上运行 MuJoCo 时，若机型配置通过 `robot_base.threads.driver_main`
+的 `cpu_id` 或单元素 `cpu_affinity` 绑定单核，驱动会沿用进程启动时允许的 CPU 范围，
+让物理线程和窗口渲染线程可以分核运行。显式指定的多核列表仍生效。
+需要限制 PC 仿真用核时，可通过 `taskset` 启动默认配置。K3 和 `whole_body` 后端
+仍使用机型配置的绑核策略。
 
 whole_body 设备初始化失败（`WHOLE_BODY_ERR_DEVICE`）、尚未进入命令循环时，driver 返回退出码 `75`
 （启动设备暂不可用）。机型启动器可在有限时间内重建本次启动的进程来重试初始化。
@@ -221,11 +232,44 @@ HMI 的 `online=1` 仅表示 HMI 与 control 连通，不能作为硬件就绪�
 旧配置缺少该字段时默认选择 `mujoco`。`driver_runtime` 只负责 transport、信号和
 backend 生命周期；MuJoCo 与整机硬件细节分别封装在私有 adapter 中，不进入 common
 公共 API。选择了当前构建未包含的 backend 时，进程会在启动阶段明确失败。
+构建 MuJoCo 后端前，先更新并编译 `components/simulation/mujoco`，再编译本包。
+即使机型未配置灵巧手，驱动也需要支持附属执行器和工具换装的 `mujoco_sim` 头文件和库。
 
 `RobotData` 在原位置/速度基础上携带关节力矩、温度、错误码和 IMU 加速度；
 `ControlCmd` 携带执行器模式及位置、速度、力矩、KP/KD 命令。力矩向量为空时
-按全零处理。SHM/UDP 使用同一版二进制协议，协议版本不匹配会拒绝数据包，
+按全零处理。SHM/UDP/DDS 使用同一版二进制协议，协议版本不匹配会拒绝数据包，
 不会静默按旧布局解析。
+
+身体 `num_dof` 个关节之外的关节（灵巧手、夹爪等）称为附属关节，在机型 YAML 的
+`robot_base.auxiliary_joints` 中按名字声明，最多 32 个。`RobotData.aux_joint_pos /
+aux_joint_vel` 回传它们的位置和速度，`ControlCmd.aux_target_pos` 下发目标位置，
+顺序都与声明一致。未声明时这几个向量为空，状态包和控制包里的附属关节数为 0。
+MuJoCo 按 `names` 查找附属执行器。支持动态换装的场景在收到整组目标后装上工具，
+收到空目标后待接触解除再卸下。工具未装上时没有附属关节反馈。固定模型收到空目标时保留已有目标，
+模型中完全没有附属执行器时忽略这些目标。`whole_body` 后端目前不接附属关节。
+RL 状态下的目标来自策略适配器：规划器发布的隐变量段带附属关节目标时，跟踪策略按行
+取出并下发，规划器停止后附属关节回到 `default_pos`；其余状态不下发附属关节目标。
+
+场景可以在自己的 XML 里声明一个按关节开度判定的任务，MuJoCo 后端在仿真过程中
+观察它并记录结果，不参与控制：
+
+```xml
+<custom>
+  <text name="scene_task" data="open the fridge door in front of you"/>  <!-- 任务描述 -->
+  <text name="scene_task_joint" data="fridge_door_joint"/>               <!-- 被观察的关节 -->
+  <text name="scene_task_condition" data="at_least"/>     <!-- at_least（默认）或 at_most -->
+  <numeric name="scene_task_success" data="0 1.5708 0.5 1"/>
+</custom>
+```
+
+`scene_task_success` 的四个数依次是关节完全关闭和完全打开时的位置、判定用的开度
+和需要保持的时间 (s)。开度为 `(关节位置 − 关闭位置) / (打开位置 − 关闭位置)`，
+限制在 0 到 1 之间；`at_least` 表示开度不低于判定值，`at_most` 表示不高于判定值，
+条件连续保持到规定时间即判定完成，之后不再撤销，仿真重置后重新开始判定。启动时
+`events.log` 记录一行任务说明，完成时再记录一行；`sim_scene_task.csv` 每 0.1 s 仿真
+时间记录一行关节位置、开度、已保持的时间和是否完成。场景没有声明任务时不产生
+这些记录；声明不完整或关节不存在时记录一条错误并停止观察。在仿真窗口里切换场景后按
+新场景的声明重新判定。与仿真相机流一样只在 x86_64 的 MuJoCo 后端提供。
 
 每个 backend 在 `RobotData.environment` 中上报所处的运行环境：MuJoCo 为仿真，
 `whole_body` 为实机。control 把它随 `ControlStatus` 回传给操作服务，并据此执行
@@ -254,7 +298,7 @@ POWER_OFF，不转发 HMI 上电命令，也不启动运行期 `driver_state_tim
 ### Runtime 日志
 
 日志落盘实现是 common 内部能力，不额外扩展对外数据接口；上节所述结构化故障由
-`TransportBaseV2` 在 SHM/UDP v8 协议中与原有数据并行传递。
+`TransportBaseV2` 在 SHM/UDP/DDS v9 协议中与原有数据并行传递。
 机型 YAML 可按需启用：
 
 ```yaml
@@ -287,7 +331,9 @@ logging:
 `control_timing.csv` 记录周期、迟到和跳周期统计；`driver_motor.csv`、
 `driver_joint.csv`、`driver_imu.csv`、`driver_coupling.csv` 分别记录物理电机命令与
 反馈、统一关节反馈、IMU 接收质量和耦合机构数值状态；`control_trace.csv` 和
-`control_joint.csv` 记录控制状态及最终关节目标/反馈。`control_rate_hz` 和
+`control_joint.csv` 记录控制状态及最终关节目标/反馈。driver 的状态带附属关节时，
+`control_aux_joint.csv` 另记录每个附属关节的位置、速度和目标位置；命令不带附属关节
+目标的帧目标列为空。`control_rate_hz` 和
 `hardware_rate_hz` 可分别提高控制与实机硬件诊断采样率，未配置时继承 `rate_hz`。
 driver/control 的固定屏显示只在交互终端启用，由后台最新快照线程刷新；重定向到
 文件时不再写入周期性 ANSI 屏幕内容。`runtime_logging::Log` 的控制台输出和落盘
@@ -468,8 +514,8 @@ HMI 只接受匹配当前请求的结果，同名策略重试使用新序号。
 前置策略已准备时可以返回 READY，此时实际运行策略名仍由 `active_policy` 表示，
 不把“已选择目标动作”混同于“目标动作已开始”。
 
-固定布局协议版本为 v8，`Command / ControlStatus` 的 C++ 布局包含策略切换状态、
-运行环境以及规划器的请求和状态。启动方式使用命令 6（悬挂）、7（坐姿），命令 8 单独请求返座。
+固定布局协议版本为 v9，`Command / ControlStatus` 的 C++ 布局包含策略切换状态、
+运行环境以及规划器的请求和状态，`RobotData / ControlCmd` 的布局包含附属关节。启动方式使用命令 6（悬挂）、7（坐姿），命令 8 单独请求返座。
 状态包原有的准备标志字节低三位依次表示 ZERO 就绪、坐姿流程、当前坐姿操作就绪。
 坐姿启动时，`seat_ready` 在掉电阶段表示可进入阻尼，在阻尼阶段表示可坐姿复位，坐稳后表示可起身。ZERO 或 RL 中该标志表示可请求返座。
 坐姿上电、复位、起身使用控制器发布的状态包序号区分新请求与迟到的重发。HMI 心跳复用请求序号，取消后发送带序号的松键通知。操作服务重启后沿用控制端序号。设备反馈未更新或有未处理的故障时，不报告坐姿就绪。
@@ -538,6 +584,9 @@ rl_policy:
           planners: [sonic_planner]
 ```
 
+规划器的一次发布可以是显式轨迹、动作目录里的动作名，或直接给跟踪策略解码器的
+隐变量段（可带同步的附属关节目标）。
+
 规划器加载、预热和离线生成期间机器人保持待命，操作端显示阶段和进度；运行期间显示
 规划耗时和频率，速度指令的范围和档位取该规划器的 `command` 配置。规划器失败时参考
 回到待命并显示原因，RL 继续运行。规划器占用参考期间不能播放目录动作，目录动作播放
@@ -545,6 +594,129 @@ rl_policy:
 
 类别、登记字段、运行阶段、新增规划器类型和让新的跟踪策略接入规划器的方法见
 [`src/behavior_manager/motion_planner/README.md`](src/behavior_manager/motion_planner/README.md)。
+
+### 大脑进程（vla_runtime）
+
+[`runtime/brain`](src/runtime/brain/brain_runtime.cpp) 负责进程启动和退出。
+[`brain_service`](src/brain_service) 管理会话，按名称选择算法。`vla/` 实现视觉语言动作推理，
+`link/` 与控制进程的 [`brain` 规划器](src/behavior_manager/motion_planner/brain_planner.cpp)
+交换机器人状态和运动参考。规划器将参考交给当前跟踪策略。
+
+下列扩展入口相互独立，新增实现随对应的 CMake 目标一起编译。推理线程只调用已绑定的回调。
+
+| 要更换的部分 | 扩展入口 | 约定 |
+| --- | --- | --- |
+| 大脑算法 | [Source](src/brain_service/source.h) 和 `RegisterSource` | 工厂读取算法自己的配置，`Predict` 读取当前指令的状态历史，返回观测时刻与参考。无结果时返回 `nullopt` |
+| 参考格式 | [Register<T>](src/behavior_manager/motion_planner/reference/reference.h) | 两端链接同一类型定义，提供版本标识、校验、时效和编解码。改用新的 VLA 输出格式时通过 `RegisterOutput` 登记字段映射 |
+| 跟踪策略 | [RegisterAdapter](src/behavior_manager/policy_adapter/policy_adapter.h) 和 [Bind<T>](src/behavior_manager/motion_planner/planner_binding.h) | 只需注册工厂，专有配置回调可选。构造 `PlannerBinding` 前绑定支持的参考类型 |
+| 传输方式 | [RegisterTransport](src/brain_service/link/channel.h) | 提供单向发布和订阅的构造函数，双方的 `transport` 默认为 `zmq` |
+
+[Session](src/brain_service/session.cpp) 负责状态历史、指令切换、请求间隔和结果发布。
+只使用本体状态的算法可设置 `HUMANOID_ENABLE_BRAIN=ON`、`HUMANOID_ENABLE_PERCEPTION=OFF`。
+将算法注册源文件与 `brain_main` 目标链接即可复用同一入口。只链接一个算法时可以省略
+`brain_runtime.source`。线程配置取 `robot_base.threads.<算法名>_main`。
+[VLA 实现](src/brain_service/vla/vla_bridge.cpp) 另需感知模块，自行处理相机配对、模型、回放参数和配对日志。
+
+[独立扩展示例](example/runtime/test_reference_extension.cpp) 只读关节状态，通过测试专用的
+`test/target/v1` 传一个标量。跟踪器在 `PrepareInputs()` 推进规划器，通过 `OnAction()` 输出结果。
+测试覆盖参考不兼容、持续目标、限时目标、换指令、超时和退出。参考含义不同时仍需转换或适配跟踪器。
+
+共用机型 YAML 时，可用 `brain_runtime.planner` 指向 `motion_planners` 下的条目。
+`SessionConfig::FromYaml` 检查两端的参考类型和传输方式。分开配置时可省略此项。
+运行中，规划器随状态发出参考类型和跟踪器在 `Bind<T>` 中声明的参数。
+大脑在首次推理前核对类型和双方都声明的参数，冲突时通过原动作通道返回原因。
+旧端未声明的参数仍在消费实际参考时校验。两端地址错误或网络不通时，仍按超时处理。
+
+以下是随 SDK 提供的 VLA 配置。保留原有可执行文件名、
+启动命令和 `vla_runtime` 配置。`latent/v1` 继续使用原版 `action_chunk` 消息头和二进制布局，
+新格式在消息头中写入 `reference_type` 和独立的 `metadata`，由注册的编解码器处理负载。
+
+```text
+driver_runtime ── 相机流 ──────────────────────────────┐
+     │  ▲                                              ▼
+ 机器人状态  控制指令（含附属关节目标）              vla_runtime
+     ▼  │                                           │  ▲
+control_runtime ─ StateRL ─ 跟踪策略 ◄─ 隐变量段 ─ brain 规划器
+                                         动作段 ◄───┘  └──► 机器人状态、任务指令
+```
+
+三条数据流都是单向的发布/订阅通道，消息为 JSON 头加二进制负载，任何一端可以单独重启：
+
+| 数据流 | 发布端 | 内容 | 格式 |
+| --- | --- | --- | --- |
+| 相机流 | driver 的 MuJoCo 后端（`simulation.mujoco.cameras`） | RGB 帧和采集时刻 | `src/perception/rgb/camera_stream.h` |
+| 机器人状态 | `brain` 规划器，运行期间每个 RL 步一条 | 关节、附属关节、基座姿态、状态时间、任务指令、是否在等待动作段 | `src/brain_service/link/brain_link.h` |
+| 动作段 | `vla_runtime` | 隐变量和附属关节目标各若干行、观测采集时刻、推理耗时 | `src/brain_service/link/brain_link.h` |
+
+相机帧和机器人状态带同一个时钟域的时间（仿真为仿真时间）。`vla_runtime` 取最新一帧，
+在收到的状态里找时间最近的一条配对，相差超过 `pair_tolerance` 的帧不用；动作段的第 0 行
+对应这一帧的采集时刻。同一时刻只有一次推理，上一次结束后隔 `request_gap` 再开始下一次。
+规划器未运行、等待指令、正在交还参考，或超过 `state_timeout` 没有新状态时不推理。
+切换会话或指令时清空配对缓存，丢弃早于这条指令首个状态的图像。迟到的旧动作段由规划器丢弃。
+
+```yaml
+brain_runtime:
+  source: vla
+  planner: vla            # 对应 motion_planners.vla，可选
+vla_runtime:
+  reference_type: latent/v1
+  camera:
+    endpoint: "tcp://127.0.0.1:5580"       # 相机流地址（连接）
+    model_input: ego_view                  # 该相机在模型输入里的名字
+  state_endpoint: "tcp://127.0.0.1:5581"   # 规划器发布机器人状态的地址（连接）
+  action_endpoint: "tcp://*:5582"          # 动作段发布地址（绑定）
+  request_gap: 0.2        # 上一次推理结束到下一次开始的间隔 (s)，默认 0.2
+  pair_tolerance: 0.05    # 相机帧与配对状态的最大时间差 (s)，默认 0.05
+  state_timeout: 1.0      # 多久没有新状态就停止推理 (s)，默认 1.0
+  model:                  # 交给 VLA 推理库的参数；相对路径按 robot_base.robot_dir 解析
+    backend: gr00t_n17
+    assets: policy/gr00t_n17/model.gguf
+    auxiliary: policy/gr00t_n17/mmproj.gguf
+  state:                  # 模型的各组状态输入取自机器人状态的哪一部分
+    - {name: left_arm, source: joint_pos, indices: [15, 16, 17, 18, 19, 20, 21]}
+    - {name: left_hand, source: aux_joint_pos, indices: [0, 1, 2, 3, 4, 5, 6]}
+    - {name: projected_gravity, source: projected_gravity}
+  action:
+    fps: 50               # 动作段的行频 (Hz)，默认 50
+    latent: {field: motion_token, space: sonic_v1_1, dim: 64}   # dim 可选，声明后校验模型每行宽度
+    auxiliary:            # 可选：输出字段的各通道对应哪些附属关节，须把全部附属关节各覆盖一次
+      - {field: left_hand_joints, joints: [0, 1, 2, 3, 4, 5, 6]}
+      - {field: right_hand_joints, joints: [7, 8, 9, 10, 11, 12, 13]}
+```
+
+`state` 的 `source` 取 `joint_pos`（身体关节位置，`indices` 为 `RobotData::joint_pos` 的
+序号）、`aux_joint_pos`（附属关节位置，序号同 `robot_base.auxiliary_joints.names`）或
+`projected_gravity`（基座坐标系下的重力方向，3 维）。模型的分组名、输出字段名和关节
+对应关系都在机型 YAML 里，common 不含任何机型或模型的常数。
+
+control 侧在 `motion_planners` 登记一个 `brain` 规划器，两端配置相同的 `reference_type`。将规划器名写入跟踪策略的
+`policy_adapter.planners`；跟踪策略须声明相同的隐变量空间（SONIC 为 `encoder.latent_space`）。
+开启 `command.instruction_mode` 后，网页提供独立的移动操作入口。空参数进入待命或停止当前指令，
+非空参数只接受预设键。退出规划器或释放控制权后交还参考。普通步态规划器的行为保持不变。
+仿真可通过[操作服务](src/operator_service/README.md)接入板端按住说话，网页将转写结果与预设显示名和
+`aliases` 整句匹配，复用按钮的预设键。语音组件无需链接到运控进程。
+字段和收段规则见
+[`motion_planner/README.md`](src/behavior_manager/motion_planner/README.md#大脑规划器-brain)。
+
+```bash
+vla_runtime <config.yaml>                                    # 加载模型推理
+vla_runtime <config.yaml> --replay chunks.npz --replay-latency 400   # 回放记录的动作段
+```
+
+- 在 K3 上先按 `components/model_zoo/vla/README.md` 准备配套的 MTMD 依赖，在该目录
+  `mm` 后再编译本包。`model.assets` 和 `model.auxiliary` 分别指向同一模型包的两个
+  GGUF 文件。启动时检查两个路径，模型内容和配对由推理库校验。x86_64 或未链接推理库时使用回放。
+- 需要提前初始化推理内核时，可在 `vla_runtime.model` 下配置
+  `warmup: {width: 320, height: 240, instruction: "stand still"}`，尺寸与模型的相机输入一致。
+  发布通道建立前会用全黑 RGB 帧、直立基座和全零关节做一次推理，校验输出后丢弃。
+  预热失败会终止启动。没有该配置或指定 `--replay` 时跳过预热。
+- `--replay` 不加载模型：按顺序发布 NPZ 文件里的动作段，每个数组是一个输出字段，形状
+  `[段数, 步数, 通道数]`、float32；`--replay-latency` 给出每段的耗时 (ms)。用完后进程退出。
+  用于在没有推理硬件的机器上走通 相机流 → 配对 → 动作段 → 规划器 → 跟踪策略。
+- `vla_runtime` 与三个核心进程只通过上述地址连接，可以运行在另一台机器上；跨机时把
+  三个地址改成对端的 IP。主线程的调度和绑核取 `robot_base.threads.vla_main`（可选）。
+- 每发布一段在 `vla_chunks.csv` 记录帧时间、配对的状态时间、推理耗时和步数；推理失败
+  记录警告并等待 `request_gap` 后继续。
 
 ### 策略链调度（prerequisite chain）
 
@@ -819,7 +991,6 @@ TUI、Web、Android 共用此目录，不需要为机型编写新界面。
 - **sim2sim 模式**：`control_sim2sim_runtime` 始终发 `ControlMode::RL`
 - 常规 MuJoCo 启动在进入 `RL` 时取消悬挂，进入 `POWER_OFF` 或 `DAMP` 时启用悬挂。
 - 坐姿仿真（`start_seated`）关闭悬挂。场景应提供名为 `startup_support` 的初始躯干约束，模拟操作员扶稳上身。首次坐姿复位 4 秒后或提前退出复位时释放。只有重置场景才重新启用。
-  缺少 `Simulator::ReleaseEquality` 接口的旧版 `mujoco_sim` 仍可用于普通仿真，坐姿仿真会在加载前报错。请先更新并编译 MuJoCo 组件，再重新编译 humanoid_common。
 - **whole_body driver**：转换为整机控制模式，并由组件本地安全门控与 watchdog 约束
 
 设计原则：跨层接口字段必须用通用语义，禁止携带某一具体后端（mujoco 悬挂等）的私有概念。
@@ -884,6 +1055,7 @@ RL 频率均来自 control 端回传，不在 HMI 本地预判。主界面用左
 | --- | --- |
 | cmake 报 `rl not found` | 先编译安装 `components/model_zoo/rl`，确认 `--prefix` 路径一致 |
 | `driver_runtime` 未生成 | 先编译安装 `components/simulation/mujoco` 或 `components/control/whole_body` |
+| 编译 `mujoco_backend.cpp` 时找不到 `AuxiliaryActuators` 或 `ObserveFrame::visual_model` | 将 `components/simulation/mujoco` 更新到 [`a7c5ed3`](https://github.com/spacemit-robotics/simulation_mujoco/commit/a7c5ed32eeb03a5f8d14f797bbc0a1e78ab4b5ac) 或更高版本，重新编译安装后再构建本包。若仍报错，检查 `CMakeCache.txt` 中的 `MUJOCO_SIM_INCLUDE_DIR` 和 `MUJOCO_SIM_LIB` 是否指向同一套新安装的头文件和库。 |
 | YAML 选择的 backend unavailable | 编译对应组件后重新编译 `humanoid_common` |
 | control_runtime 启动后无数据 | 检查 YAML 中 `transport.type` 及 IP 配置，确认 driver/control 两端可互相 ping 通 |
 

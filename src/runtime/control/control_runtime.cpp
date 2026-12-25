@@ -89,6 +89,9 @@ struct ControlTelemetrySnapshot {
     static constexpr size_t kJoints = 128;
     size_t count = 0;
     std::array<std::array<double, 8>, kJoints> joints{};
+    size_t aux_count = 0;        // 状态携带的附属关节数；0 表示不记录
+    bool aux_commanded = false;  // 本条命令带附属关节目标
+    std::array<std::array<double, 3>, robot_base::kMaxAuxiliaryJoints> aux{};  // 位置、速度、目标
     std::array<char, 128> policy{};
     double wall_time = 0.0, device_time = 0.0;
     double control_hz = 0.0, rl_hz = 0.0, age = 0.0, progress_age = 0.0;
@@ -199,8 +202,34 @@ void RecordControlTelemetry(const robot_base::RobotData &state,
 
 void RecordTiming(const char *stream, const runtime_timing::Summary &timing, double wall_time);
 
+// 附属关节的位置、速度和目标；本条命令不带目标时目标列留空。
+void RecordAuxiliaryJoints(const ControlTelemetrySnapshot &sample,
+        const std::vector<std::string> &aux_joint_names) {
+    if (sample.aux_count == 0) return;
+    static std::string header;
+    if (header.empty()) {
+        std::ostringstream text;
+        text << "wall_time_s,device_time_s";
+        for (size_t i = 0; i < sample.aux_count; ++i) {
+            const std::string prefix = ColumnPrefix(aux_joint_names[i]);
+            for (const char *field : {"position", "velocity", "target_position"}) {
+                text << "," << prefix << "." << field;
+            }
+        }
+        header = text.str();
+    }
+    std::ostringstream row;
+    row << std::fixed << std::setprecision(9) << sample.wall_time << "," << sample.device_time;
+    for (size_t i = 0; i < sample.aux_count; ++i) {
+        row << "," << sample.aux[i][0] << "," << sample.aux[i][1] << ",";
+        if (sample.aux_commanded) row << sample.aux[i][2];
+    }
+    runtime_logging::RecordCsv("control_aux_joint", header, row.str());
+}
+
 void FormatControlTelemetry(const ControlTelemetrySnapshot &sample,
-        const std::vector<std::string> &joint_names) {
+        const std::vector<std::string> &joint_names,
+        const std::vector<std::string> &aux_joint_names) {
     if (sample.timing_record) {
         RecordTiming("control_timing", sample.timing, sample.wall_time);
         return;
@@ -225,6 +254,7 @@ void FormatControlTelemetry(const ControlTelemetrySnapshot &sample,
     RecordControlTelemetry(state, control, sample.mode, sample.policy.data(),
         sample.hmi_connected, command, sample.control_hz, sample.rl_hz,
         sample.age, sample.progress_age, fault, joint_names, sample.wall_time);
+    RecordAuxiliaryJoints(sample, aux_joint_names);
 }
 
 void RecordTiming(const char *stream, const runtime_timing::Summary &timing, double wall_time) {
@@ -309,10 +339,12 @@ int main(int argc, char *argv[]) {
     runtime_config::PolicyCommandLimitMap policy_command_limits;
     runtime_config::PolicyCommandLimitMap planner_command_limits;
     std::unique_ptr<runtime_logging::Session> logging_session;
+    std::vector<std::string> aux_joint_names;
     int startup_ready_fd = -1;
     try {
         startup_ready_fd = StartupReadyFd();
         yaml_file = robot_base::YamlFile::Load(yaml_path);
+        aux_joint_names = robot_base::AuxiliaryJoints::FromYaml(yaml_file).names;
         trajectory_enabled = yaml_file.Read<bool>("behavior_manager.trajectory.enabled").value_or(false);
         if (!trajectory_enabled) {
             policy_command_limits = runtime_config::LoadPolicyCommandLimits(yaml_file);
@@ -403,8 +435,8 @@ int main(int argc, char *argv[]) {
             std::vector<std::string>{});
     const auto logging_config = runtime_logging::GetConfig();
     runtime_logging::SnapshotWorker<ControlTelemetrySnapshot> telemetry_worker(
-        [&joint_names](const ControlTelemetrySnapshot &sample) {
-            FormatControlTelemetry(sample, joint_names);
+        [&joint_names, &aux_joint_names](const ControlTelemetrySnapshot &sample) {
+            FormatControlTelemetry(sample, joint_names, aux_joint_names);
         });
     const auto telemetry_period =
         std::chrono::duration_cast<std::chrono::steady_clock::duration>(
@@ -659,6 +691,7 @@ int main(int argc, char *argv[]) {
             ctrl.target_torque = out.target_torque;
             ctrl.kp = out.kp;
             ctrl.kd = out.kd;
+            ctrl.aux_target_pos = out.aux_target_pos;
             // 透传 FSM 状态作为通用控制模式，由 driver backend 自主解释。
             ctrl.mode = ToControlMode(bm.CurrentState());
             if (!transport->SendControlV2(ctrl)) {
@@ -706,6 +739,16 @@ int main(int argc, char *argv[]) {
                     latest_state.joint_torque[i], latest_control.target_pos[i],
                     latest_control.target_vel[i], latest_control.target_torque[i],
                     latest_control.kp[i], latest_control.kd[i]};
+            }
+            // 附属关节只在状态带齐已声明的关节时记录（场景不带这些执行器时状态为空）。
+            if (!aux_joint_names.empty() && latest_state.aux_joint_pos.size() == aux_joint_names.size() &&
+                latest_state.aux_joint_vel.size() == aux_joint_names.size()) {
+                sample.aux_count = aux_joint_names.size();
+                sample.aux_commanded = latest_control.aux_target_pos.size() == sample.aux_count;
+                for (size_t i = 0; i < sample.aux_count; ++i) {
+                    sample.aux[i] = {latest_state.aux_joint_pos[i], latest_state.aux_joint_vel[i],
+                        sample.aux_commanded ? latest_control.aux_target_pos[i] : 0.0};
+                }
             }
             const auto policy = bm.CurrentPolicyName();
             std::copy_n(policy.data(), std::min(policy.size(), sample.policy.size() - 1), sample.policy.data());

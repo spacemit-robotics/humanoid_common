@@ -33,6 +33,7 @@
 #include "depth/mujoco_depth_publisher.h"
 #include "rgb/mujoco_camera_publisher.h"
 #include "depth/depth_profile_loader.h"
+#include "mujoco_scene_task.h"
 #endif
 #include "mujoco_sim.h"
 
@@ -44,8 +45,8 @@ namespace driver_runtime {
 namespace {
 
 #ifdef HAS_SIM_DEPTH
-// A publisher and its private rendering model belong to one scene. Rebind
-// their endpoints and warm the CPU buffers on a background thread; the driver
+// The publishers, their private rendering models and the scene's task belong to one
+// scene. Rebind the endpoints and warm the CPU buffers on a background thread; the driver
 // keeps sending state even if the new camera workers start.
 class SceneSensors {
 public:
@@ -101,40 +102,39 @@ public:
         }
         for (const auto &[address, config] : bindings)
             depths_.push_back(std::make_unique<perception::MujocoDepthPublisher>(address, config));
-        prepare_depth_ = !depths_.empty();
         for (auto &camera : perception::LoadSimCameras(yaml_file))
             colors_.push_back(std::make_unique<perception::MujocoCameraPublisher>(std::move(camera)));
+        prepared_ = !HasCameras();
     }
     bool HasCameras() const { return !depths_.empty() || !colors_.empty(); }
+    // Copying a large scene holds the physics thread for a good part of the driver state
+    // timeout, so every camera gets its model here and none at its first subscription.
     void Prepare(const void *model) {
-        if (prepare_depth_) {
-            for (const auto &depth : depths_) depth->Prepare(model);
-            prepare_depth_ = false;
-        }
+        if (prepared_) return;
+        for (const auto &depth : depths_) depth->Prepare(model);
         for (const auto &color : colors_) color->Prepare(model);
+        prepared_ = true;
     }
-    bool WaitForInitialDepth() const {
-        return prepare_depth_;
-    }
+    bool Prepared() const { return prepared_; }
+    uint32_t Goals() const { return task_.Goals(); }
     void Observe(const mujoco_sim::SimState &state, const mujoco_sim::ObserveFrame &frame) {
-        if (prepare_depth_) {
-            for (const auto &depth : depths_) depth->Prepare(frame.model);
-            prepare_depth_ = false;
-        }
-        for (const auto &depth : depths_) depth->Observe(state.time, frame.data);
-        for (const auto &color : colors_) color->Observe(state.time, frame.model, frame.data);
+        Prepare(frame.model);
+        for (const auto &depth : depths_) depth->Observe(state.time, frame.data, frame.geom_alpha);
+        for (const auto &color : colors_) color->Observe(state.time, frame.model, frame.data, frame.geom_alpha);
+        task_.Observe(state.time, frame.model, frame.data);
     }
 private:
     std::vector<std::unique_ptr<perception::MujocoDepthPublisher>> depths_;
-    bool prepare_depth_ = false;
+    bool prepared_ = false;
     std::vector<std::unique_ptr<perception::MujocoCameraPublisher>> colors_;
+    perception::MujocoSceneTask task_;  // Idle unless the scene model declares a task.
 };
 
 class SceneInputs {
 public:
     explicit SceneInputs(std::string yaml)
         : yaml_(std::move(yaml)), active_(std::make_unique<SceneSensors>(yaml_)),
-            initial_depth_(active_->WaitForInitialDepth()), worker_([this] { Work(); }) {}
+            preparing_(!active_->Prepared()), worker_([this] { Work(); }) {}
     ~SceneInputs() {
         { std::lock_guard<std::mutex> lock(mutex_); stop_ = true; }
         wake_.notify_one();
@@ -146,12 +146,15 @@ public:
         next_ = path;
         wake_.notify_one();
     }
-    bool WaitingForInitialDepth() const { return initial_depth_; }
+    bool Preparing() const { return preparing_; }
+    uint32_t Goals() const { return goals_; }
     void Observe(const mujoco_sim::SimState &state, const mujoco_sim::ObserveFrame &frame) {
         std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+        goals_ = 0;
         if (!lock || active_generation_ != generation_ || !active_) return;
         active_->Observe(state, frame);
-        initial_depth_ = false;
+        goals_ = active_->Goals();
+        preparing_ = false;
     }
 private:
     void Work() {
@@ -191,7 +194,8 @@ private:
     }
     std::string yaml_;
     std::unique_ptr<SceneSensors> active_;
-    bool initial_depth_, stop_ = false;
+    uint32_t goals_ = 0;  // Physics thread only.
+    bool preparing_, stop_ = false;
     std::uint64_t generation_ = 0, active_generation_ = 0;
     std::string next_;
     std::mutex mutex_;
@@ -244,8 +248,16 @@ public:
             yaml_file.Read<std::vector<double>>("robot_base.kp").value_or(std::vector<double>{});
         const auto kd =
             yaml_file.Read<std::vector<double>>("robot_base.kd").value_or(std::vector<double>{});
+        // The scene's actuators carry the names listed in robot_base.auxiliary_joints.
+        const auto auxiliary_joints = robot_base::AuxiliaryJoints::FromYaml(yaml_file);
+        mujoco_sim::AuxiliaryActuators auxiliary;
+        auxiliary.names = auxiliary_joints.names;
+        auxiliary_count_ = auxiliary.names.size();
+        auxiliary.default_pos = auxiliary_joints.default_pos;
+        auxiliary.kp = auxiliary_joints.kp;
+        auxiliary.kd = auxiliary_joints.kd;
         simulator_ = std::make_unique<mujoco_sim::Simulator>(yaml_path, robot_name, num_dof,
-            scene_path, default_joint_pos, kp, kd, !seated);
+            scene_path, default_joint_pos, kp, kd, !seated, auxiliary);
         // The local simulation launcher owns the other runtimes and starts a fresh session.
         if (const char *request = std::getenv("HUMANOID_SIM_RESTART_FILE"); request && *request) {
             simulator_->SetRestartCallback([path = std::string(request)](const std::string &scene) {
@@ -274,7 +286,13 @@ public:
 #endif
 #if defined(HAS_SIM_DEPTH) || defined(HAS_SIM_TERRAIN)
         // The simulator has one observer. Terrain follows the live model while cameras rebind asynchronously.
-        simulator_->SetObserveCallback([this](const auto &state, const auto &frame) {
+        simulator_->SetObserveCallback([this](const auto &state, auto frame) {
+            // The view layout stays constant across tool exchanges. Sensor publishers
+            // cache body/geometry IDs and own private copies of this model.
+            if (frame.visual_model) {
+                frame.model = frame.visual_model;
+                frame.data = frame.visual_data;
+            }
 #ifdef HAS_SIM_TERRAIN
             if (terrain_) terrain_->Observe(state.time, frame.model, frame.data);
 #endif
@@ -295,12 +313,15 @@ public:
 #ifdef HAS_SIM_DEPTH
                 // Both callbacks run on the physics thread. The first observation supplies
                 // the live model; finish camera allocation before starting the state stream.
-                if (inputs_->WaitingForInitialDepth()) return std::nullopt;
+                if (inputs_->Preparing()) return std::nullopt;
 #endif
                 robot_base::RobotData state;
                 state.num_dof = sim_state.num_dof;
                 state.joint_pos = sim_state.joint_pos;
                 state.joint_vel = sim_state.joint_vel;
+                // Empty when the scene model has no auxiliary actuators.
+                state.aux_joint_pos = sim_state.aux_joint_pos;
+                state.aux_joint_vel = sim_state.aux_joint_vel;
                 state.has_joint_feedback = true;
                 state.base_pos = sim_state.base_pos;
                 // SimState leaves its quaternion zero when the model has no floating base.
@@ -311,6 +332,9 @@ public:
                 state.gyro = sim_state.gyro;
                 state.rpy = sim_state.rpy;
                 state.time = sim_state.time;
+#ifdef HAS_SIM_DEPTH
+                state.sim_goals = inputs_->Goals();
+#endif
                 state.environment = robot_base::RuntimeEnvironment::SIMULATION;
                 if (!publish_state(state, {})) {
                     throw std::runtime_error("failed to publish MuJoCo state");
@@ -355,6 +379,14 @@ public:
                 control.target_vel = command->target_vel;
                 control.kp = command->kp;
                 control.kd = command->kd;
+                // A target can request attachment before there are any measured fingers.
+                if (!command->aux_target_pos.empty()) {
+                    if (command->aux_target_pos.size() != auxiliary_count_) {
+                        throw std::runtime_error(
+                            "auxiliary target count does not match robot_base.auxiliary_joints");
+                    }
+                    control.aux_target_pos = command->aux_target_pos;
+                }
                 return control;
             },
             should_continue);
@@ -370,6 +402,7 @@ private:
 #endif
     // Destroy the simulator and its render callbacks before their publishers.
     void (*release_support_)(mujoco_sim::Simulator &) = nullptr;
+    std::size_t auxiliary_count_ = 0;
     std::unique_ptr<mujoco_sim::Simulator> simulator_;
 };
 

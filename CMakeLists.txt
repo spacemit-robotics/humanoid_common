@@ -4,6 +4,7 @@ project(humanoid_common LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_INCLUDE_DIRECTORIES_PROJECT_BEFORE ON)
 
 # mm 默认不传 CMAKE_BUILD_TYPE。StateRL runtime benchmark 会执行本包中的
 # 控制与推理路径，因此必须与 Release 构建的 RL 库保持一致，不能混入 O0。

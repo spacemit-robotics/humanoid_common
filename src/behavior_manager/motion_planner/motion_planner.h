@@ -21,7 +21,7 @@
 #include <string>
 #include <vector>
 
-#include "motion_reference/reference.h"
+#include "motion_planner/reference/reference.h"
 #include "robot_base.h"
 
 namespace behavior_manager {

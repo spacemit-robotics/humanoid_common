@@ -30,8 +30,8 @@
 #include "rgb/camera_stream.h"
 #include "robot_base.h"
 #include "vla_bridge.h"
-#include "motion_reference/latent.h"
-#include "runtime/brain/session.h"
+#include "motion_planner/reference/latent.h"
+#include "brain_service/session.h"
 #include "zmq_channel.h"
 
 namespace {

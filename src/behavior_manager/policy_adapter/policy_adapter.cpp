@@ -15,7 +15,7 @@
 #include "history_actor_policy_adapter.h"
 #include "bfm_zero_policy_adapter.h"
 #include "reference_encoder.h"
-#include "motion_reference/latent.h"
+#include "motion_planner/reference/latent.h"
 #include "motion_planner/planner_binding.h"
 #include "runtime_logger.h"
 

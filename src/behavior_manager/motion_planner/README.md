@@ -15,6 +15,7 @@
 | `motion_planner.h/.cpp` | 接口 `RealtimePlanner`、`OfflinePlanner`，发布内容 `PlannerOutput`，按 `type` 注册的工厂 |
 | `planner_host.h/.cpp` | `PlannerHost`：读取机型登记，在后台线程加载、启动、生成、停止规划器，上报阶段、进度和统计 |
 | `planner_binding.h/.cpp` | `PlannerBinding`、`ReferenceSink`：把规划器的发布转换成跟踪策略的参考切换 |
+| [`reference/`](reference/reference.h) | `PlannerOutput::reference` 的类型注册、校验、时效和编解码，包含内置的 [隐变量段](reference/latent.h) |
 | `../policy_adapter/sonic_motion_planner.cpp` | 已注册的类型 `sonic_planner` |
 | `brain_planner.cpp` | 已注册的类型 `brain`，把另一进程发布的运动参考交给跟踪策略 |
 | `../../runtime/common/planner_catalog.h` | control 与操作服务共用的登记读取 |
@@ -42,6 +43,10 @@ PlannerStatus → ControlStatus.planner → 操作服务 status.planner → 终�
 `PlannerOutput` 的三种入口互斥。`trajectory` 和 `action` 保留本地显式轨迹和目录动作，
 `reference` 可携带任意已注册的实时参考。只有实时规划器可以发布 `reference`。
 [隐变量段](#隐变量段) 是内置的一种格式。
+
+`reference/` 单独编译为 `humanoid_motion_reference`。关闭 `HUMANOID_ENABLE_BRAIN` 后，
+跟踪策略和本地规划器仍可使用这套参考格式。启用大脑时，[通信模块](../../brain_service/link)
+链接同一个参考库，大脑进程无需链接 `behavior_manager`。
 
 ## 机型配置
 

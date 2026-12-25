@@ -39,9 +39,12 @@ find_package(Eigen3 REQUIRED)
 find_package(yaml-cpp REQUIRED)
 find_package(Boost 1.70 REQUIRED)
 find_package(nlohmann_json 3.7 REQUIRED)
+# 规划器和大脑共享参考格式，关闭大脑时跟踪策略仍需使用。
 add_library(humanoid_motion_reference SHARED
-    src/motion_reference/registry.cpp src/motion_reference/latent.cpp)
-target_include_directories(humanoid_motion_reference PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>)
+    src/behavior_manager/motion_planner/reference/registry.cpp
+    src/behavior_manager/motion_planner/reference/latent.cpp)
+target_include_directories(humanoid_motion_reference PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/behavior_manager>)
 target_link_libraries(humanoid_motion_reference PUBLIC nlohmann_json::nlohmann_json)
 install(TARGETS humanoid_motion_reference LIBRARY DESTINATION lib)
 
@@ -72,10 +75,10 @@ endif()
 if(HUMANOID_ENABLE_BRAIN)
     # 机器人状态和动作段的消息格式与收发通道，control 和大脑进程共用。
     add_library(humanoid_brain_link SHARED
-        src/brain_link/brain_link.cpp
-        src/brain_link/zmq_channel.cpp)
+        src/brain_service/link/brain_link.cpp
+        src/brain_service/link/zmq_channel.cpp)
     target_include_directories(humanoid_brain_link PUBLIC
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/brain_link>)
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/brain_service/link>)
     target_link_libraries(humanoid_brain_link PUBLIC humanoid_motion_reference
         PRIVATE nlohmann_json::nlohmann_json PkgConfig::ZMQ)
     install(TARGETS humanoid_brain_link LIBRARY DESTINATION lib)
@@ -530,7 +533,8 @@ else()
 endif()
 
 if(HUMANOID_ENABLE_BRAIN)
-    add_library(brain_session STATIC src/runtime/brain/session.cpp)
+    add_library(brain_session STATIC src/brain_service/session.cpp)
+    target_include_directories(brain_session PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>)
     target_link_libraries(brain_session PUBLIC humanoid_brain_link robot_base)
     add_library(brain_main OBJECT src/runtime/brain/brain_runtime.cpp)
     target_link_libraries(brain_main PUBLIC brain_session)
@@ -541,10 +545,10 @@ if(HUMANOID_ENABLE_BRAIN AND HUMANOID_ENABLE_PERCEPTION)
     find_package(Cnpy REQUIRED)
     # Include each registration TU in the executable even when no factory symbol is referenced.
     add_library(vla_bridge OBJECT
-        src/runtime/vla/latent_output.cpp
-        src/runtime/vla/vla_bridge.cpp
-        src/runtime/vla/action_models.cpp)
-    target_include_directories(vla_bridge PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/vla)
+        src/brain_service/vla/latent_output.cpp
+        src/brain_service/vla/vla_bridge.cpp
+        src/brain_service/vla/action_models.cpp)
+    target_include_directories(vla_bridge PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/brain_service/vla)
     target_link_libraries(vla_bridge PUBLIC brain_session robot_base humanoid_brain_link humanoid_depth PRIVATE cnpy)
     find_library(VLA_LIB NAMES vla PATHS ${CMAKE_INSTALL_PREFIX}/lib NO_DEFAULT_PATH)
     find_path(VLA_INCLUDE_DIR NAMES vla_service.h PATHS ${CMAKE_INSTALL_PREFIX}/include NO_DEFAULT_PATH)

@@ -21,7 +21,7 @@
 
 #include "brain_link.h"
 #include "message_framing.h"
-#include "motion_reference/latent.h"
+#include "motion_planner/reference/latent.h"
 #include "rgb/camera_stream.h"
 #include "zmq_channel.h"
 

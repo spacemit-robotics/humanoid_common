@@ -18,7 +18,7 @@
 #include <string>
 #include <vector>
 
-#include "motion_reference/reference.h"
+#include "motion_planner/reference/reference.h"
 
 namespace brain_link {
 

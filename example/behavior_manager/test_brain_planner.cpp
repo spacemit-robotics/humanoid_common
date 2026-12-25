@@ -24,7 +24,7 @@
 #include <vector>
 
 #include "brain_link.h"
-#include "motion_reference/latent.h"
+#include "motion_planner/reference/latent.h"
 #include "motion_planner/motion_planner.h"
 #include "robot_base.h"
 #include "zmq_channel.h"

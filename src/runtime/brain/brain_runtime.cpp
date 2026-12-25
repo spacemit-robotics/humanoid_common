@@ -17,7 +17,7 @@
 #include <string>
 #include <utility>
 
-#include "session.h"
+#include "brain_service/session.h"
 #include "robot_base.h"
 #include "runtime_logger.h"
 

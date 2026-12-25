@@ -2,13 +2,14 @@
 
 ## 项目简介
 
-人形机器人通用控制层，提供三进程（driver / control / hmi）及以下共享模块：
+人形机器人通用控制层，提供 driver、control、hmi 三个基础进程和可选的大脑进程。
 
 - `robot_base` — 统一数据结构与 YAML 配置解析
 - `behavior_manager` — FSM 行为管理（POWER_OFF / DAMP / HOME / ZERO / RL / SAFETY）
 - `transport` — 跨进程通信（UDP / SHM / DDS 可切换）
 - [`perception`](src/perception/README.md) — 按机器人状态时间订阅深度图与地形高度图
 - `operator_service` — 终端、App、网页和手柄的操作请求、控制权与结果确认
+- [`brain_service`](#大脑进程vla_runtime) — 大脑会话、与控制进程的通信和 VLA 算法接入
 
 所有机型（g1、asimov、tinker、tiangong、qinglong、go1）共用本模块的二进制，机型差异由各机型仓库的 `config/<robot>.yaml` 描述。
 
@@ -594,21 +595,25 @@ rl_policy:
 
 ### 大脑进程（vla_runtime）
 
-大脑进程和跟踪策略通过有版本的运动参考对接。下列扩展入口相互独立，新增实现随对应的
-CMake 目标一起编译。进程启动时按名称选择实现，推理线程只调用已绑定的回调。
+[`runtime/brain`](src/runtime/brain/brain_runtime.cpp) 负责进程启动和退出。
+[`brain_service`](src/brain_service) 管理会话，按名称选择算法。`vla/` 实现视觉语言动作推理，
+`link/` 与控制进程的 [`brain` 规划器](src/behavior_manager/motion_planner/brain_planner.cpp)
+交换机器人状态和运动参考。规划器将参考交给当前跟踪策略。
+
+下列扩展入口相互独立，新增实现随对应的 CMake 目标一起编译。推理线程只调用已绑定的回调。
 
 | 要更换的部分 | 扩展入口 | 约定 |
 | --- | --- | --- |
-| 大脑算法 | [Source](src/runtime/brain/source.h) 和 `RegisterSource` | 工厂读取算法自己的配置，`Predict` 读取当前指令的状态历史，返回观测时刻与参考。无结果时返回 `nullopt` |
-| 参考格式 | [Register<T>](src/motion_reference/reference.h) | 两端链接同一类型定义，提供版本标识、校验、时效和编解码。改用新的 VLA 输出格式时通过 `RegisterOutput` 登记字段映射 |
+| 大脑算法 | [Source](src/brain_service/source.h) 和 `RegisterSource` | 工厂读取算法自己的配置，`Predict` 读取当前指令的状态历史，返回观测时刻与参考。无结果时返回 `nullopt` |
+| 参考格式 | [Register<T>](src/behavior_manager/motion_planner/reference/reference.h) | 两端链接同一类型定义，提供版本标识、校验、时效和编解码。改用新的 VLA 输出格式时通过 `RegisterOutput` 登记字段映射 |
 | 跟踪策略 | [RegisterAdapter](src/behavior_manager/policy_adapter/policy_adapter.h) 和 [Bind<T>](src/behavior_manager/motion_planner/planner_binding.h) | 只需注册工厂，专有配置回调可选。构造 `PlannerBinding` 前绑定支持的参考类型 |
-| 传输方式 | [RegisterTransport](src/brain_link/channel.h) | 提供单向发布和订阅的构造函数，双方的 `transport` 默认为 `zmq` |
+| 传输方式 | [RegisterTransport](src/brain_service/link/channel.h) | 提供单向发布和订阅的构造函数，双方的 `transport` 默认为 `zmq` |
 
-[Session](src/runtime/brain/session.cpp) 负责状态历史、指令切换、请求间隔和结果发布。
+[Session](src/brain_service/session.cpp) 负责状态历史、指令切换、请求间隔和结果发布。
 只使用本体状态的算法可设置 `HUMANOID_ENABLE_BRAIN=ON`、`HUMANOID_ENABLE_PERCEPTION=OFF`。
 将算法注册源文件与 `brain_main` 目标链接即可复用同一入口。只链接一个算法时可以省略
 `brain_runtime.source`。线程配置取 `robot_base.threads.<算法名>_main`。
-[VLA 实现](src/runtime/vla/vla_bridge.cpp) 另需感知模块，自行处理相机配对、模型、回放参数和配对日志。
+[VLA 实现](src/brain_service/vla/vla_bridge.cpp) 另需感知模块，自行处理相机配对、模型、回放参数和配对日志。
 
 [独立扩展示例](example/runtime/test_reference_extension.cpp) 只读关节状态，通过测试专用的
 `test/target/v1` 传一个标量。跟踪器在 `PrepareInputs()` 推进规划器，通过 `OnAction()` 输出结果。
@@ -638,8 +643,8 @@ control_runtime ─ StateRL ─ 跟踪策略 ◄─ 隐变量段 ─ brain 规�
 | 数据流 | 发布端 | 内容 | 格式 |
 | --- | --- | --- | --- |
 | 相机流 | driver 的 MuJoCo 后端（`simulation.mujoco.cameras`） | RGB 帧和采集时刻 | `src/perception/rgb/camera_stream.h` |
-| 机器人状态 | `brain` 规划器，运行期间每个 RL 步一条 | 关节、附属关节、基座姿态、状态时间、任务指令、是否在等待动作段 | `src/brain_link/brain_link.h` |
-| 动作段 | `vla_runtime` | 隐变量和附属关节目标各若干行、观测采集时刻、推理耗时 | `src/brain_link/brain_link.h` |
+| 机器人状态 | `brain` 规划器，运行期间每个 RL 步一条 | 关节、附属关节、基座姿态、状态时间、任务指令、是否在等待动作段 | `src/brain_service/link/brain_link.h` |
+| 动作段 | `vla_runtime` | 隐变量和附属关节目标各若干行、观测采集时刻、推理耗时 | `src/brain_service/link/brain_link.h` |
 
 相机帧和机器人状态带同一个时钟域的时间（仿真为仿真时间）。`vla_runtime` 取最新一帧，
 在收到的状态里找时间最近的一条配对，相差超过 `pair_tolerance` 的帧不用；动作段的第 0 行

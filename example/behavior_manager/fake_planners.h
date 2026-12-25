@@ -20,7 +20,7 @@
 #include <thread>
 
 #include "motion_planner/motion_planner.h"
-#include "motion_reference/latent.h"
+#include "motion_planner/reference/latent.h"
 
 namespace fake_planners {
 

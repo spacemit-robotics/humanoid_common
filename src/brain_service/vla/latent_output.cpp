@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-#include "motion_reference/latent.h"
+#include "motion_planner/reference/latent.h"
 
 namespace vla_runtime {
 namespace {

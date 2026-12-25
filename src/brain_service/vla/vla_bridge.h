@@ -20,7 +20,7 @@
 #include <string>
 #include <vector>
 
-#include "runtime/brain/source.h"
+#include "brain_service/source.h"
 #include "rgb/camera_stream.h"
 #include "robot_base.h"
 

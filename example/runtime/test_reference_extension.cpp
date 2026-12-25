@@ -22,7 +22,7 @@
 
 #include "motion_planner/planner_binding.h"
 #include "policy_adapter/policy_adapter.h"
-#include "runtime/brain/session.h"
+#include "brain_service/session.h"
 
 namespace {
 namespace planner = behavior_manager::motion_planner;

@@ -232,6 +232,8 @@ HMI 的 `online=1` 仅表示 HMI 与 control 连通，不能作为硬件就绪�
 旧配置缺少该字段时默认选择 `mujoco`。`driver_runtime` 只负责 transport、信号和
 backend 生命周期；MuJoCo 与整机硬件细节分别封装在私有 adapter 中，不进入 common
 公共 API。选择了当前构建未包含的 backend 时，进程会在启动阶段明确失败。
+构建 MuJoCo 后端前，先更新并编译 `components/simulation/mujoco`，再编译本包。
+即使机型未配置灵巧手，驱动也需要支持附属执行器和工具换装的 `mujoco_sim` 头文件和库。
 
 `RobotData` 在原位置/速度基础上携带关节力矩、温度、错误码和 IMU 加速度；
 `ControlCmd` 携带执行器模式及位置、速度、力矩、KP/KD 命令。力矩向量为空时
@@ -989,7 +991,6 @@ TUI、Web、Android 共用此目录，不需要为机型编写新界面。
 - **sim2sim 模式**：`control_sim2sim_runtime` 始终发 `ControlMode::RL`
 - 常规 MuJoCo 启动在进入 `RL` 时取消悬挂，进入 `POWER_OFF` 或 `DAMP` 时启用悬挂。
 - 坐姿仿真（`start_seated`）关闭悬挂。场景应提供名为 `startup_support` 的初始躯干约束，模拟操作员扶稳上身。首次坐姿复位 4 秒后或提前退出复位时释放。只有重置场景才重新启用。
-  缺少 `Simulator::ReleaseEquality` 接口的旧版 `mujoco_sim` 仍可用于普通仿真，坐姿仿真会在加载前报错。请先更新并编译 MuJoCo 组件，再重新编译 humanoid_common。
 - **whole_body driver**：转换为整机控制模式，并由组件本地安全门控与 watchdog 约束
 
 设计原则：跨层接口字段必须用通用语义，禁止携带某一具体后端（mujoco 悬挂等）的私有概念。

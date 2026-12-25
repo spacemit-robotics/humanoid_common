@@ -1055,6 +1055,7 @@ RL 频率均来自 control 端回传，不在 HMI 本地预判。主界面用左
 | --- | --- |
 | cmake 报 `rl not found` | 先编译安装 `components/model_zoo/rl`，确认 `--prefix` 路径一致 |
 | `driver_runtime` 未生成 | 先编译安装 `components/simulation/mujoco` 或 `components/control/whole_body` |
+| 编译 `mujoco_backend.cpp` 时找不到 `AuxiliaryActuators` 或 `ObserveFrame::visual_model` | 将 `components/simulation/mujoco` 更新到 [`a7c5ed3`](https://github.com/spacemit-robotics/simulation_mujoco/commit/a7c5ed32eeb03a5f8d14f797bbc0a1e78ab4b5ac) 或更高版本，重新编译安装后再构建本包。若仍报错，检查 `CMakeCache.txt` 中的 `MUJOCO_SIM_INCLUDE_DIR` 和 `MUJOCO_SIM_LIB` 是否指向同一套新安装的头文件和库。 |
 | YAML 选择的 backend unavailable | 编译对应组件后重新编译 `humanoid_common` |
 | control_runtime 启动后无数据 | 检查 YAML 中 `transport.type` 及 IP 配置，确认 driver/control 两端可互相 ping 通 |
 

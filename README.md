@@ -11,7 +11,7 @@
 - `operator_service` — 终端、App、网页和手柄的操作请求、控制权与结果确认
 - [`brain_service`](#大脑进程vla_runtime) — 大脑会话、与控制进程的通信和 VLA 算法接入
 
-所有机型（g1、asimov、tinker、tiangong、qinglong、go1）共用本模块的二进制，机型差异由各机型仓库的 `config/<robot>.yaml` 描述。
+所有机型（如灵龙、G1、天工）共用本模块的二进制，机型差异由各机型仓库的 `config/<robot>.yaml` 描述。
 
 ## 功能特性
 
@@ -114,15 +114,13 @@ run_sim2sim_g1.sh   # 终端2（K3 板卡）
   → 后续控制周期 MapActionToTargetPos 并应用新动作
 ```
 
-benchmark 不复制上述调用顺序，而是通过 production `StateRL::Run()` 和
-`StateRL::InferStep()` 执行真实的双线程、condition variable、传感器快照、动作
-缓存和关节目标映射。传感器状态仍由工具生成，因此不包含 transport、CAN/关节
-总线或执行器闭环。
+benchmark 直接调用 `StateRL::Run()` 和 `StateRL::InferStep()`，线程、传感器快照、
+动作缓存和关节目标映射与实际运行相同。传感器状态由工具生成，因此结果不包含
+transport、CAN/关节总线或执行器闭环。
 
 它按 `behavior_manager.control_dt` 驱动控制周期，并按 YAML `rl_policy.rl_dt`
-触发推理。默认即为 `periodic`；不支持 throughput，也不提供可配置的 overrun
-策略。推理过载时完全沿用 StateRL 当前的 latest-snapshot 行为，并报告 release
-合并、未应用动作、旧动作复用周期和最大 release lag。
+触发推理，只测周期负载，不测吞吐量。推理过载时与实际运行一致，只取最新的
+传感器快照，并报告 release 合并、未应用动作、旧动作复用周期和最大 release lag。
 
 ```bash
 cd ~/spacemit_robot/output/staging/bin
@@ -141,12 +139,12 @@ CSV 会明确记录该覆盖。加 `--restart-smoke` 会在测量结束后复用
 主要指标包括控制周期误差、RL release 间隔抖动、推理线程唤醒时间、推理 service
 time、release-to-publish、publish-to-apply、action age、动作更新间隔、deadline
 miss、coalesced release 和未应用动作。`action age` 从 StateRL 接收传感器快照的
-release 时刻开始，到控制线程第一次使用对应动作结束；它仍不包含传感器进入
+release 时刻开始，到控制线程第一次使用对应动作结束，不包含传感器进入
 transport 前和关节命令离开 transport 后的时间。
 
 `--ort-spinning on|off` 显式控制 ONNX Runtime intra-op worker 的 busy-spin，默认
-`on` 保持原有行为。`off` 适合与 `on` 做 50 Hz 周期负载对照，但可能引入线程
-唤醒延迟；它不控制 SpaceMIT EP 内部线程。stdout 与 CSV 会记录实际值。
+`on`。设为 `off` 可以减少空转占用的 CPU，但可能增加线程唤醒延迟；
+它不控制 SpaceMIT EP 内部线程。stdout 与 CSV 会记录实际值。
 
 ### CI 测试
 
@@ -166,7 +164,7 @@ PR 档含 `humanoid-common-functional`（前三个公共模块跑通离线流程
 ### 三进程架构
 
 终端、Android App 和网页是外部客户端，不占用内部 HMI 写端；它们统一调用
-`hmi_runtime` 提供的操作服务。核心 driver/control/hmi 仍为三进程，sim2sim 仍为双进程。
+`hmi_runtime` 提供的操作服务。核心进程为 driver、control 和 hmi 三个，sim2sim 模式为两个。
 接口、控制权和扫码说明见 [操作服务](src/operator_service/README.md)。
 
 语音等外部智能体通过 [MCP 客户端](clients/mcp/README.md) 调用同一个操作接口；
@@ -212,24 +210,22 @@ whole_body 设备初始化失败（`WHOLE_BODY_ERR_DEVICE`）、尚未进入命�
 `WHOLE_BODY_RETRY`：driver 保持正常循环、不锁存故障、不要求 POWER_OFF，不进入
 100 ms 退避。反馈等待时发布保留原时间戳的最后有效状态，whole_body 保持上一组
 电机目标；恢复后继续接受最新命令。control 的状态推进超时仍独立生效，需与机型
-容错窗口对齐；不能通过伪造状态时间戳规避该检查。
+容错窗口对齐。
 超出窗口或硬件错误会锁存故障、保持失能，driver/control/HMI 不因电机事务超时而退出。
 失能发送仍失败时每 100 ms 重试；发送恢复后按正常周期读取新反馈。等待期间继续
 上报故障、消费并丢弃旧运动命令，不把缓存状态标为新反馈。通信恢复后只接受
 POWER_OFF，随后由 control 的人工故障确认流程解除锁存，不自动回到 RL。
 无效配置、状态发布失败等不可恢复错误仍退出；机型服务可重启进程，但必须重新
-进入 POWER_OFF，不恢复旧控制权或运动指令。回归项 `hardware_recovery` 使用假设备，
-覆盖容错窗口内不失能/不锁存/不退避，以及反复/持续断流、
-失能恢复后旧 RL 指令拒绝及正常退出。
+进入 POWER_OFF，不恢复旧控制权或运动指令。
 control 确认设备时间连续推进后，记录一次 `driver state stream ready`。
 启动器可通过 `HUMANOID_STARTUP_READY_FD` 传入继承的可写管道描述符（≥3）；
 control 就绪时向该非阻塞管道写入一次 `ready\n` 并关闭描述符。
-该通知不依赖日志等级、控制台开关或文件缓冲，不改变已有状态通信协议。
+该通知不受日志等级、控制台开关或文件缓冲影响。
 HMI 的 `online=1` 仅表示 HMI 与 control 连通，不能作为硬件就绪的依据。
 后台日志线程逐条刷新控制台事件，确保输出重定向到文件时，就绪消息也立即可见；
 刷新仍在后台执行，不把终端阻塞带回控制线程。
 
-旧配置缺少该字段时默认选择 `mujoco`。`driver_runtime` 只负责 transport、信号和
+省略 `driver.backend` 时默认选择 `mujoco`。`driver_runtime` 只负责 transport、信号和
 backend 生命周期；MuJoCo 与整机硬件细节分别封装在私有 adapter 中，不进入 common
 公共 API。选择了当前构建未包含的 backend 时，进程会在启动阶段明确失败。
 构建 MuJoCo 后端前，先更新并编译 `components/simulation/mujoco`，再编译本包。
@@ -246,7 +242,7 @@ aux_joint_vel` 回传它们的位置和速度，`ControlCmd.aux_target_pos` 下�
 顺序都与声明一致。未声明时这几个向量为空，状态包和控制包里的附属关节数为 0。
 MuJoCo 按 `names` 查找附属执行器。支持动态换装的场景在收到整组目标后装上工具，
 收到空目标后待接触解除再卸下。工具未装上时没有附属关节反馈。固定模型收到空目标时保留已有目标，
-模型中完全没有附属执行器时忽略这些目标。`whole_body` 后端目前不接附属关节。
+模型中完全没有附属执行器时忽略这些目标。`whole_body` 后端不支持附属关节。
 RL 状态下的目标来自策略适配器：规划器发布的隐变量段带附属关节目标时，跟踪策略按行
 取出并下发，规划器停止后附属关节回到 `default_pos`；其余状态不下发附属关节目标。
 
@@ -286,20 +282,18 @@ control 启动时先确认 driver 状态的设备时间在允许的包间隔内�
 POWER_OFF，不转发 HMI 上电命令，也不启动运行期 `driver_state_timeout_s` 看门狗。
 从首个无故障状态包起，确认过程最多等待 `behavior_manager.safety.driver_startup_timeout_s`
 （默认 1.5 s，且不小于运行期阈值）；永久停流或时间戳冻结会报超时并保留锁存。
-启动中的真实 driver 故障仍会传到 HMI；状态流就绪后按原运行期阈值保护。
+启动中的真实 driver 故障仍会传到 HMI；状态流就绪后按运行期阈值保护。
 
 ### 实时线程配置
 
 实时循环复用关节、观测、动作与驱动状态缓冲，控制线程以 try-lock 交接推理数据，
 不会等待被抢占的推理线程释放锁；等待期间仍执行动作有效期检查。
 线程可配置 `lock_memory: true`，启动时预触页并锁定已用内存，需服务设置
-`LimitMEMLOCK=infinity`。该选项默认关闭，不改变其他机型的运行配置。
+`LimitMEMLOCK=infinity`。该选项默认关闭。
 
 ### Runtime 日志
 
-日志落盘实现是 common 内部能力，不额外扩展对外数据接口；上节所述结构化故障由
-`TransportBaseV2` 在 SHM/UDP/DDS v9 协议中与原有数据并行传递。
-机型 YAML 可按需启用：
+三个进程都可以把运行日志写入磁盘，在机型 YAML 中按需启用：
 
 ```yaml
 logging:
@@ -326,7 +320,7 @@ logging:
     rate_hz: 2
 ```
 
-未配置时保留原控制行为且不落盘。启用后，每个 runtime 建立独立 session 目录：
+未配置时不写磁盘。启用后，每个 runtime 建立独立 session 目录：
 `events.log` 记录生命周期、FSM、策略和错误；`driver_timing.csv` 和
 `control_timing.csv` 记录周期、迟到和跳周期统计；`driver_motor.csv`、
 `driver_joint.csv`、`driver_imu.csv`、`driver_coupling.csv` 分别记录物理电机命令与
@@ -336,7 +330,7 @@ logging:
 目标的帧目标列为空。`control_rate_hz` 和
 `hardware_rate_hz` 可分别提高控制与实机硬件诊断采样率，未配置时继承 `rate_hz`。
 driver/control 的固定屏显示只在交互终端启用，由后台最新快照线程刷新；重定向到
-文件时不再写入周期性 ANSI 屏幕内容。`runtime_logging::Log` 的控制台输出和落盘
+文件时不写入周期性 ANSI 屏幕内容。`runtime_logging::Log` 的控制台输出和落盘
 都经有界后台队列，慢终端或文件写入不在调用线程执行；队列满时丢弃日志并记录数量。
 结构化故障仍经 transport 传递，不依赖日志是否写出。
 
@@ -355,10 +349,7 @@ whole_body 硬件后端的 CSV 格式化和终端显示也在后台执行；控�
 `driver_bus.csv` 按 `hardware_rate_hz` 每条总线一行，记录累计收发字节、有效帧、
 CRC/解码/重同步错误、未知 ID、读写/poll 错误及超时；同时保留最近失败事务的
 耗时、截止时间超出量、接收/发送情况、缺失反馈 ID 位图和 errno。控制线程仅在
-采样时复制已有计数，CSV 格式化和落盘均复用上述后台线程，没有新增串口操作、
-逐帧打印或等待磁盘。计数不参与控制决策，也不改变通信容错参数。
-`test_bus_telemetry` 用生产快照类型对比新增计数前后的复制开销，并故意阻塞消费
-线程，验证生产者仍可提交/丢弃快照；输出是快照交接成本，不是整个控制周期耗时。
+采样时复制计数，CSV 格式化和落盘在后台线程完成。这些计数只用于诊断，不参与控制决策。
 `read_mean_ms/read_max_ms` 是外设读取加关节映射耗时，
 `work_mean_ms/work_max_ms` 是循环主体耗时（不含主动休眠），用于定位周期超期。
 
@@ -368,8 +359,8 @@ CRC/解码/重同步错误、未知 ID、读写/poll 错误及超时；同时保
 和同一流的表头一致性，格式错误只写入 `events.log`，不会污染数据文件。资产哈希使用
 独立后台队列，不会阻塞控制循环或 CSV 落盘线程。
 
-启用 telemetry 后，`policy_enabled: true` 可独立开启策略诊断；未填写时仍沿用
-`level: debug` 才开启的兼容行为。StateRL 按每次实际推理采样
+启用 telemetry 后，`policy_enabled: true` 可独立开启策略诊断；未填写时只在
+`level: debug` 下开启。StateRL 按每次实际推理采样
 `control_policy_<策略名>.csv`。每行包含组装观测、ONNX 原始 action、策略执行器完成
 裁剪/平滑后的 action，以及 policy adapter 处理后最终用于关节映射的 action；同时记录
 推理发布时序和动作被控制线程采用后的最终关节目标。采样不受 `telemetry.rate_hz`
@@ -413,7 +404,7 @@ logging:
 
 - 正常期间按 `continuous_rate_hz` 写概览，各流的完整采样保留在后台内存环中。
   POWER_OFF 的 control、实机 driver 诊断采样降到 `idle_rate_hz`，不改变控制周期、
-  电机总线频率或 IMU 读取。故障片段采集中即使掉电仍按原诊断频率采集。
+  电机总线频率或 IMU 读取。故障片段采集期间即使掉电，也按正常诊断频率采集。
 - 错误事件及 whole_body 的通信重试触发前后片段，三个进程通过同一 boot ID、
   单调时钟和 incident ID 关联。`incident_*/trigger.json` 记录实际保留时长，
   `.complete` 表示片段关闭。连续故障合并，冷却时间内不重复生成海量片段。
@@ -427,7 +418,7 @@ logging:
   `try_lock` 失败即丢弃日志，不等待后台。策略快照上限 8192 维观测/128 维动作；
   超出只禁用该策略 trace 并告警，不影响推理。control 关节快照上限 128 轴。
   `logger_health.json` 每 5 秒更新队列/格式化丢弃数、I/O 错误、存储抑制数和内存环用量；
-  driver 原有诊断快照丢弃数仍在 `driver_timing.csv`。
+  driver 诊断快照的丢弃数在 `driver_timing.csv`。
 - 队列同时限制条数与估算字节数；每进程缓存最多 `max_memory_mb` 的记录载荷，
   先达到时间或内存上限就淘汰最旧记录。因此高维模型可能不足完整 30 秒，实际时长
   以 trigger 元数据为准；容量不是整个进程的 RSS 上限。
@@ -478,9 +469,9 @@ humanoid_logs.py export --config robot.yaml --output output/robot-diagnostics.ta
 | `VELOCITY` | 速度闭环，`target_vel` 为主目标 |
 | `TORQUE` | 力矩控制，`target_torque` 是直接目标力矩 |
 
-当前 FSM 和已有 RL 策略均输出 `HYBRID`，且前馈力矩默认为零，因此不改变
-现有机型行为。whole_body backend 会将该模式映射到 motor 组件；MuJoCo backend
-当前仅接受 `HYBRID/POSITION`，且不支持非零前馈力矩，传入时会明确报错。
+FSM 和内置 RL 策略均输出 `HYBRID`，前馈力矩默认为零。whole_body backend 将该模式
+映射到 motor 组件；MuJoCo backend 只接受 `HYBRID/POSITION`，不支持非零前馈力矩，
+传入时会报错。
 
 ### PD 增益数据流
 
@@ -499,13 +490,13 @@ HOME → ZERO 的位置插值从 HOME 最后一帧目标开始，保留受载状
 运行中切换由策略的 `switch_group` 显式启用：同组策略可在 RL 中请求切换。
 控制器先将速度降至零，等待当前 adapter 返回站立且无动作占用，再接入后台
 准备好的新策略；模型加载、旧推理线程回收不在控制循环中执行。
-未填写分组的策略仍仅能在 POWER_OFF/DAMP 选择。`display_name` 用于 Web/TUI
+未填写分组的策略只能在 POWER_OFF/DAMP 选择。`display_name` 用于 Web/TUI
 显示，不改变内部策略键名；可选范围仍由 `policy_names` 限定。
 
 HMI 的策略列表来自 YAML，不表示对应的模型和参考动作文件已经存在。
 在 POWER_OFF / DAMP 选择策略时，`Command.policy_request_sequence` 标识一次请求；
 Control 通过 `ControlStatus.policy_switch` 返回原请求序号、策略名及
-`PREPARING / READY / FAILED / REJECTED`。序号为零保留原有 C++ 调用方式。
+`PREPARING / READY / FAILED / REJECTED`。序号为零表示调用方不跟踪请求结果。
 HMI 只接受匹配当前请求的结果，同名策略重试使用新序号。
 
 加载失败保留原策略，立即显示错误并解除 HMI 的等待，不锁存为整机故障。
@@ -516,14 +507,10 @@ HMI 只接受匹配当前请求的结果，同名策略重试使用新序号。
 
 固定布局协议版本为 v9，`Command / ControlStatus` 的 C++ 布局包含策略切换状态、
 运行环境以及规划器的请求和状态，`RobotData / ControlCmd` 的布局包含附属关节。启动方式使用命令 6（悬挂）、7（坐姿），命令 8 单独请求返座。
-状态包原有的准备标志字节低三位依次表示 ZERO 就绪、坐姿流程、当前坐姿操作就绪。
+状态包的准备标志字节低三位依次表示 ZERO 就绪、坐姿流程、当前坐姿操作就绪。
 坐姿启动时，`seat_ready` 在掉电阶段表示可进入阻尼，在阻尼阶段表示可坐姿复位，坐稳后表示可起身。ZERO 或 RL 中该标志表示可请求返座。
 坐姿上电、复位、起身使用控制器发布的状态包序号区分新请求与迟到的重发。HMI 心跳复用请求序号，取消后发送带序号的松键通知。操作服务重启后沿用控制端序号。设备反馈未更新或有未处理的故障时，不报告坐姿就绪。
-包长不变，旧接收端会拒收扩展标志。
-必须一起重新编译、重启 driver、control、HMI 及使用这些结构的程序；
-不能混用旧二进制或旧版外部遥控端。RL 推理组件和模型格式没有改动。
-回归测试 `policy_switch` 覆盖失败回滚、重试、过期结果和 FSM；
-`hmi_policy_switch` 用真实 HMI 终端和隔离的 SHM 通道验证失败反馈、前置链和掉电优先。
+driver、control、HMI 和其他使用这些结构的程序须用同一版本编译，升级后一起重启。
 
 ### 运行环境与可用策略
 
@@ -625,11 +612,10 @@ rl_policy:
 `SessionConfig::FromYaml` 检查两端的参考类型和传输方式。分开配置时可省略此项。
 运行中，规划器随状态发出参考类型和跟踪器在 `Bind<T>` 中声明的参数。
 大脑在首次推理前核对类型和双方都声明的参数，冲突时通过原动作通道返回原因。
-旧端未声明的参数仍在消费实际参考时校验。两端地址错误或网络不通时，仍按超时处理。
+没有声明的参数在使用参考时校验。两端地址错误或网络不通时按超时处理。
 
-以下是随 SDK 提供的 VLA 配置。保留原有可执行文件名、
-启动命令和 `vla_runtime` 配置。`latent/v1` 继续使用原版 `action_chunk` 消息头和二进制布局，
-新格式在消息头中写入 `reference_type` 和独立的 `metadata`，由注册的编解码器处理负载。
+以下是随 SDK 提供的 VLA 配置。`latent/v1` 使用 `action_chunk` 消息头和二进制布局，
+其他参考格式在消息头中写入 `reference_type` 和独立的 `metadata`，由注册的编解码器处理负载。
 
 ```text
 driver_runtime ── 相机流 ──────────────────────────────┐
@@ -692,7 +678,7 @@ vla_runtime:
 control 侧在 `motion_planners` 登记一个 `brain` 规划器，两端配置相同的 `reference_type`。将规划器名写入跟踪策略的
 `policy_adapter.planners`；跟踪策略须声明相同的隐变量空间（SONIC 为 `encoder.latent_space`）。
 开启 `command.instruction_mode` 后，网页提供独立的移动操作入口。空参数进入待命或停止当前指令，
-非空参数只接受预设键。退出规划器或释放控制权后交还参考。普通步态规划器的行为保持不变。
+非空参数只接受预设键。退出规划器或释放控制权后交还参考。
 仿真可通过[操作服务](src/operator_service/README.md)接入板端按住说话，网页将转写结果与预设显示名和
 `aliases` 整句匹配，复用按钮的预设键。语音组件无需链接到运控进程。
 字段和收段规则见
@@ -744,24 +730,22 @@ rl_policy:
 动作结束仍保留所选模式，返回该模式的待命模型。
 
 需要外置参考动作或特殊模型输入的策略，在机型 YAML 的策略段配置
-`policy_adapter`。它是 `behavior_manager` 的内部子模块，不是与
-`behavior_manager` 平级的新 common 模块：
+`policy_adapter`。它是 `behavior_manager` 的内部子模块，分工如下：
 
 1. `model_zoo/rl` 负责推理后端、通用模型 I/O、feedback tensor 和观测项组装。
 2. [`policy_adapter`](src/behavior_manager/policy_adapter/) 负责参考动作读取、时间轴、朝向对齐，以及 ProtoMotions / SONIC / SuperMimic 的输入协议。
 3. 应用层机型仓库只提供模型、参考动作和 YAML 参数，不放 tracker C++ 代码。
 
 `stance_motion` 适配器支持同一个 RL 行为内部按命令选择预加载的站立/运动模型。
-两模型共用观测历史和上一动作，切换不退出 RL；通用的整项策略切换规则保持不变。
+两模型共用观测历史和上一动作，切换不退出 RL。
 模型路径、输入端口、历史帧数、命令逐帧增减量、站立和前向档位阈值、转向比例及
 6D 姿态参考系由机型 YAML 指定。协议的观测为角速度、6D 姿态、绝对关节角、
 关节速度、上一帧缩放动作；模型须共享 I/O、动作尺度、PD 与关节顺序。
 `StateRL` 通过 `SelectExecutor` 选择同一次推理的执行器，默认实现始终返回原执行器；
-adapter 自有执行器参与退出时的取消。内部选择记录在推理 CSV 的 `model_variant`，
-不伪装成交互动作请求，也不修改 transport 协议。该适配器不依赖某一种推理后端。
+adapter 自有执行器参与退出时的取消。当前使用的模型记录在推理 CSV 的 `model_variant`。
 
 `history_actor` adapter 提供本体观测历史和八维 gait 命令，关节映射、缩放、
-步频和站立相位条件由机型配置；不改变 RL 推理组件的模型接口。
+步频和站立相位条件由机型配置。
 
 其 `command_type: latent` 分支支持共享解码器、动作目录和 CSV 时间裁切。
 `reference_file` 是待命参考，动作的 `start_time`/`end_time` 按 `rl_dt` 取帧，
@@ -771,7 +755,7 @@ adapter 自有执行器参与退出时的取消。内部选择记录在推理 CS
 不会在控制循环或动作按钮处理时读取文件。
 
 `entry_target_transition_duration` 启用时，StateRL 保存进入时的关节目标作为固定
-插值起点，按推理帧推进到当前策略目标；不会反复以已混合的上一帧结果作为起点。
+插值起点，按推理帧推进到当前策略目标。
 最终目标仍执行策略限位，未配置此项的策略保持直接输出。
 
 机器人自由度取自策略 `rl_default_pos`，模型关节顺序取自
@@ -873,7 +857,7 @@ rl_policy:
           anchor_body_index: 0
 ```
 
-需要不同模型或增益的动作，仍可用 `policy_actions` 选择各自的策略配置，不需要在 common 中写动作名称。
+需要不同模型或增益的动作，用 `policy_actions` 选择各自的策略配置。
 
 SONIC 多动作模式复用 HMI 的交互动作页，但与 `joint_trajectory` 的局部关节
 接管不同：切换动作只更新策略的 `reference_obs`，ONNX 输出仍控制全部策略关节。
@@ -907,8 +891,7 @@ rl_policy:
 保持末帧，状态切换仍由 HMI/control 负责。
 
 MJLab 策略可配置 `start_mode: manual`。进入 RL 后策略继续按实时状态推理，但参考
-输入保持第 0 帧且参考速度为零；HMI 按 `G` 后开始时间轴。开始命令复用现有按键
-通道，使用现有 SHM/UDP 命令布局；未收到命令时保持等待，可再次按 `G`。
+输入保持第 0 帧且参考速度为零；HMI 按 `G` 后开始时间轴。没有反应时可再次按 `G`。
 
 MJLab 的 `reference_action` 未配置时保持标准策略行为。配置后，仅列出的机器人
 关节使用 `参考关节角 + residual_scale * clip(原始模型 action)`；其余关节仍按
@@ -953,7 +936,7 @@ interaction_actions:
 ```yaml
 policy_adapter:
   type: stance_motion
-  # 保留 motion_model_path、观测、命令缓变等原有字段。
+  # 此处省略 motion_model_path、观测、命令缓变等字段。
   joint_trajectory:
     catalog: interaction_actions
 ```
@@ -963,7 +946,6 @@ stance；动作中按住的速度不会在结束后自动生效，须先松开�
 双模型共享历史保存轨迹覆盖前的网络输出乘 `action_scale`，不把手势目标写回
 模型的上一动作；轨迹播放器独立保存合成目标，用于接管/收回的连续过渡。
 不额外注入 `applied_action` 观测项。
-未配置 `joint_trajectory` 的策略行为不变。
 
 `stance_motion.interaction_observation` 可显式声明 `joint_indices`、
 `neutral_positions` 和 `release_frames`：接管权重大于零时以固定关节角替代该组
@@ -973,14 +955,14 @@ q 观测和模型自身目标，dq 仍实测；权重归零立即恢复真实 q 
 
 轨迹目录或 `joint_trajectory` 内可选 `measured_entry_max_velocity`（rad/s），
 大于零时从实测关节角进入首帧，时长为最大角差/速度，入场即采用完整轨迹增益；
-默认 0 保留原先从策略目标混合的方式。`linear_blend: true` 使用线性进入/收回，
-默认 false 保留 smoothstep。二者可独立配置，不改变其他策略的默认行为。
+默认 0 表示从策略目标开始混合。`linear_blend: true` 使用线性进入/收回，
+默认 false 使用 smoothstep。二者可独立配置。
 
 目录或每个动作可选配置 `kp`、`kd`，长度与动作的 `joint_indices` 一致。
 默认增益和关节目标一起平滑接管/收回，并作为同一帧缓存传给 control；未接管关节
 保持策略增益。取消进入过渡中的动作从当时已应用的目标和增益权重收回。
 `hold_last_frame: true` 时，可用动作的 `max_hold_duration` 设置末帧保持秒数，
-超时自动收回；默认 0 保留原来的无限保持、人工取消行为。退出 RL 清除动作状态。
+超时自动收回；默认 0 表示一直保持，直到人工取消。退出 RL 清除动作状态。
 TUI、Web、Android 共用此目录，不需要为机型编写新界面。
 
 ### ControlMode 数据流（control → driver）
@@ -1009,9 +991,8 @@ TUI、Web、Android 共用此目录，不需要为机型编写新界面。
 
 ### hmi_tui 键盘操作
 
-hmi_tui 复用原 HMI 的彩色 ANSI 全屏界面，经公开客户端接口连接 hmi_runtime。
-FSM、当前策略、Control 实际采用速度和
-RL 频率均来自 control 端回传，不在 HMI 本地预判。主界面用左右键切换相邻 FSM，
+hmi_tui 是彩色全屏终端界面，经客户端接口连接 hmi_runtime。
+界面上的 FSM、当前策略、实际采用速度和 RL 频率均由 control 端回传。主界面用左右键切换相邻 FSM，
 策略和速度分别使用独立子页面。
 
 | 按键 | 动作 |
@@ -1032,7 +1013,7 @@ RL 频率均来自 control 端回传，不在 HMI 本地预判。主界面用左
 | `X` | 确认已经恢复的锁存故障 |
 | `Ctrl+C` | 退出客户端并释放控制权，不自动掉电 |
 
-`o/h/z/r` 保留为兼容快捷键，但合法性仍由 control 端 FSM 校验。HMI 以配置频率发送
+也可以按 `o/h/z/r` 直接请求对应状态，是否允许由 control 端 FSM 判断。HMI 以配置频率发送
 心跳；退出速度页、释放控制权或客户端失联将目标归零，由操作服务减速；离开 RL 和故障立即清零。
 终端没有松键事件，方向键按下后保持该方向，须按空格停止。档位和斜坡由 `operator_service.teleop` 配置；速度范围在每个策略的
 `command.limits.{min_vx,max_vx,min_vy,max_vy,min_wz,max_wz}` 中声明；未配置
@@ -1055,7 +1036,7 @@ RL 频率均来自 control 端回传，不在 HMI 本地预判。主界面用左
 | --- | --- |
 | cmake 报 `rl not found` | 先编译安装 `components/model_zoo/rl`，确认 `--prefix` 路径一致 |
 | `driver_runtime` 未生成 | 先编译安装 `components/simulation/mujoco` 或 `components/control/whole_body` |
-| 编译 `mujoco_backend.cpp` 时找不到 `AuxiliaryActuators` 或 `ObserveFrame::visual_model` | 将 `components/simulation/mujoco` 更新到 [`a7c5ed3`](https://github.com/spacemit-robotics/simulation_mujoco/commit/a7c5ed32eeb03a5f8d14f797bbc0a1e78ab4b5ac) 或更高版本，重新编译安装后再构建本包。若仍报错，检查 `CMakeCache.txt` 中的 `MUJOCO_SIM_INCLUDE_DIR` 和 `MUJOCO_SIM_LIB` 是否指向同一套新安装的头文件和库。 |
+| 编译 `mujoco_backend.cpp` 时找不到 `AuxiliaryActuators` 或 `ObserveFrame::visual_model` | 将 `components/simulation/mujoco` 更新到最新主线，重新编译安装后再构建本包。若仍报错，检查 `CMakeCache.txt` 中的 `MUJOCO_SIM_INCLUDE_DIR` 和 `MUJOCO_SIM_LIB` 是否指向同一套新安装的头文件和库。 |
 | YAML 选择的 backend unavailable | 编译对应组件后重新编译 `humanoid_common` |
 | control_runtime 启动后无数据 | 检查 YAML 中 `transport.type` 及 IP 配置，确认 driver/control 两端可互相 ping 通 |
 

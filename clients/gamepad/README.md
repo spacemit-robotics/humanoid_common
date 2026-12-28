@@ -5,14 +5,14 @@
 普通调度线程处理输入和回执，不占用 driver/control/RL 的实时线程。
 
 机型 YAML `operator_gamepad` 声明 enabled、device、vendor、product、layout、bindings；
-支持当前已验证的 `ds4_generic` 和标准 `xbox` 布局。DS4 通用布局严格检查
+支持 `ds4_generic` 和标准 `xbox` 布局。DS4 通用布局严格检查
 hid-generic 驱动，避免加载 hid-playstation 后错误解释相同 VID/PID。
 轴范围读取 EVIOCGABS，不假设一定是 0..255 或 int16；方向固定为机器人 X 前、Y 左、yaw 左转为正。
 输入读取为 O_RDONLY、不使用 EVIOCGRAB，不修改接收器固件或配对状态。
 默认不写 HID；显式配置可选 `rumble` 后，仅独立反馈线程写入震动报告。
 
 每条 binding 支持一个键或两个不同按键，operation 为 control/state/policy/preset/action/reference/planner/cancel/ack。
-control 切换控制权持有状态；其余操作复用现有 HMI 校验和控制链路。
+control 切换控制权持有状态；其余操作经 HMI 校验后执行。
 `reference` 启动当前策略的手动参考播放，与 TUI 的 G 和网页“开始参考”一致，不需要 value。
 `planner` 启动 value 指定的规划器，与 TUI 的 N 和网页规划器面板一致；配置校验要求该规划器
 列在绑定的 `policy` 的 `policy_adapter.planners` 中，未写 `policy` 时须至少被一个可选策略列出。
@@ -37,9 +37,9 @@ LB/RB 单键长按与 LB+RB 并存时，从第二键按下重新计时；组合�
 `preset` 的 value 支持 slow/fast/toggle；toggle 按服务当前档位切换，不使用客户端旧档位猜测。
 
 `ds4_generic` 的 LT/RT 使用其真实上报的数字按键 310/311，不把扳机轴当成摇杆。
-支持 L3/R3、GUIDE、TOUCHPAD；`xbox` 仍只接受该布局已定义的数字按键，未假定其扳机数字上报。
-机型可用 `button_codes: {CAPTURE: 317}` 为额外键命名；键码范围和重名会校验，
-但配置校验不能证明物理按键有事件。新增硬件键须用原始输入记录或 dry-run 对照。
+支持 L3/R3、GUIDE、TOUCHPAD；`xbox` 只接受该布局已定义的数字按键，不支持扳机。
+机型可用 `button_codes: {CAPTURE: 317}` 为额外键命名。配置校验只检查键码范围和重名，
+新增按键后请用 dry-run 确认按下时有事件。
 
 启动和重连不自动接管；接管前摇杆须居中，获得控制权、进入 RL、切换模式后，
 需回中才能重新输出移动速度。失去设备时清零速度、释放控制权，但不请求 POWER_OFF/DAMP。
@@ -60,8 +60,8 @@ preset 通过公开 `Client::SetTeleopPreset` 选择，按服务确认的档位�
 模型准备、手臂或舞蹈执行、故障时不发送摇杆非零速度。
 
 可选 `rumble` 配置：`enabled: true`、`backend: ds4_usb`、`device: HIDRAW_BY_ID`、
-`duration_ms: 120`、`strength: 90`（强度 1..255，时长 1..500 ms）。只支持已核验
-32 字节 0x05 输出的 USB DS4 兼容接口，不将 USB 报告发送给蓝牙接口。
+`duration_ms: 120`、`strength: 90`（强度 1..255，时长 1..500 ms）。只支持
+使用 32 字节 0x05 输出报告的 USB DS4 兼容接口，不支持蓝牙接口。
 打开时校验与 evdev 属于同一 HID、VID/PID、USB 总线类型和输出报告长度。
 包布局依据 Linux `hid-playstation.c` 中的 DualShock4 USB output report，只有 motor 标志有效，
 不写灯光、音频、配对或固件配置。设备权限由机型部署环境提供，不自动修改 udev。
@@ -92,4 +92,4 @@ USB 写入和定时停止都在独立普通线程，不睡眠阻塞摇杆循环�
 - `test_operator_network`：快慢档 API 的控制权约束、参数校验和状态回报。
 
 独立 dry-run 时不要同时运行会响应相同组合键的生产手柄客户端。
-设备权限由机型 service 的 input 附加组提供，不能以扩大所有 input 文件权限代替。
+设备权限由机型 service 的 input 附加组提供，不要放开所有 input 设备文件的权限。

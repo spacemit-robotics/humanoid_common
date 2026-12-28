@@ -9,7 +9,7 @@
             ↓ WebSocket JSON v1
        hmi_runtime
             ↓ operator_service
-       内部 SHM / UDP
+       内部 SHM / UDP / DDS
             ↓
        control_runtime
             ↓
@@ -22,12 +22,12 @@
 - `include/operator_types.h`：机型无关的请求结果、状态、策略和动作类型。
 - `src/operator_service/service/`：控制权、超时、确认逻辑和 HTTP/WebSocket 服务。
 - `src/operator_service/protocol/`：内部 JSON 编解码；不暴露 robot_base 类型。
-- `clients/terminal/`：独立终端程序 `hmi_tui`，`terminal_ui.cpp` 复用原 ANSI 四页界面。
+- `clients/terminal/`：独立终端程序 `hmi_tui`，四页 ANSI 界面在 `terminal_ui.cpp` 中。
 - `clients/web/`：服务端提供的静态网页，包含手机布局和扫码配对。
 - `clients/gamepad/`：evdev 输入、可配置按键和摇杆、可选震动。
 - `clients/android/` 负责 Android 热点连接和扫码配对，动作预览与遥控均使用网页操作台。
 
-Android App 不是第二套控制实现：页面仍通过 WebSocket 调用操作服务。
+Android App 内嵌同一套网页，也通过 WebSocket 调用操作服务。
 浏览器/Android 不直接读写 SHM，C++ 客户端也不链接 transport、RL 或电机库。
 
 机型可用 `operator_service.camera_preview: {policy: ..., port: ...}` 指定单策略预览和本地 WebRTC 网关；多策略使用 `camera_preview.sources`，各项以 `policy` 注册。服务按已接管的策略选择网关路径 `preview_<policy>`。
@@ -58,8 +58,9 @@ hmi_tui --connection "$HOME/.local/state/humanoid-operator/robot/connection.json
 实机默认只监听 `127.0.0.1`。手机接入时，显式开放机器人内网并配置固定入口：
 
 ```bash
-hmi_runtime /absolute/path/robot.yaml --real --listen 0.0.0.0 --public-url http://192.168.1.247:8765
-hmi_runtime /absolute/path/robot.yaml --real --export-pairing --public-url http://192.168.1.247:8765
+# ROBOT_LAN_IP 换成机器人在局域网中的地址
+hmi_runtime /absolute/path/robot.yaml --real --listen 0.0.0.0 --public-url http://ROBOT_LAN_IP:8765
+hmi_runtime /absolute/path/robot.yaml --real --export-pairing --public-url http://ROBOT_LAN_IP:8765
 ```
 
 手机先连接机器人 Wi-Fi，再扫描 `access.svg` 配对，不需要手填凭据。
@@ -76,7 +77,7 @@ hmi_runtime /absolute/path/robot.yaml --real --export-pairing --public-url http:
 实机网页可从同一服务下载 `/downloads/SpacemiT-Operator.apk`，支持 GET/HEAD，文件位于
 `operator_web/downloads/`。这是不含凭据的安装包，不要求操作权限；下载不授予控制权。
 APK 缺失时返回 404，网页隐藏下载按钮；`terminal-only` 不提供下载入口。
-从 Android 0.2.3 开始，客户端会在连接前读取网页头部的 `spacemit-operator-apk` 版本信息。
+Android 客户端（0.2.3 及以上）在连接前读取网页头部的 `spacemit-operator-apk` 版本信息，提示更新。
 发布时同时更新安装包和版本文件，见 [App 更新](../../clients/android/README.md#app-更新)。
 更新检查不使用配对凭据，不申请控制权。
 
@@ -86,7 +87,7 @@ YAML `operator_service.voice_chat_port` 大于 0 时，扫码首页默认语音�
 下加载面板；HTTP 入口提供语音链接，经该端口跳到 HTTPS 版（令牌在 `#` 片段里，不发给服务器），
 不用重新配对。语音动作由语音服务自己申请控制权；状态里的控制者 `voice#<会话号>` 显示为「语音」。
 动作尚未收回时管理员页面不允许退出管理；取消并收回后再退出。App 保留管理员控制，语音使用浏览器扫码。
-本版本 HTTP/WS 没有链路加密，只用于受信任局域网，不应暴露公网。网页按钮显示的是
+HTTP/WS 没有链路加密，只用于受信任局域网，不要暴露到公网。网页按钮显示的是
 control 实际回报的状态，不把“已受理”当作“已完成”。
 
 ### 专用热点直连
@@ -100,7 +101,7 @@ control 实际回报的状态，不把“已受理”当作“已完成”。
 核对名称是否唯一。HMI 仅在 `--real` 网络模式启动时按名称查找一次，要求连接类型为
 Wi-Fi、模式为 AP、密钥管理为 `wpa-psk` 或 `sae`。查询不读取密码。缺少 `nmcli` 或
 `timeout`、查询失败、重名或配置不符时仍可扫码。更改热点配置后需重启 HMI 重新识别。
-已有的本机配置 `operator_service.hotspot_profile_uuid` 优先于名称查找，仍由部署者核对该 UUID。
+如果配置了 `operator_service.hotspot_profile_uuid`，则优先按 UUID 查找，请自行核对该 UUID。
 
 将 `operator_service.public_url` 配置为该热点实际的 HTTP IPv4 网关地址及服务端口，
 例如 `http://GATEWAY_IP:8766`（将 `GATEWAY_IP` 替换为实际地址），并确保服务监听该地址。
@@ -118,7 +119,7 @@ Wi-Fi、模式为 AP、密钥管理为 `wpa-psk` 或 `sae`。查询不读取密�
 配置 `operator_service.admin_password_hash` 可限制公开扫码凭据只能查看状态、访问语音，
 管理员登录后才能申请控制权或发送命令。格式为 `pbkdf2-sha256:100000:<32位盐hex>:<64位摘要hex>`；
 使用随机盐生成，不能填写明文密码。密码验证在后台执行，每 30 秒最多尝试 5 次。
-手机浏览器使用语音 HTTPS 入口输入密码；App 也可扫描 HTTPS 二维码，旧 HTTP 入口仅可用于受信任内网。
+手机浏览器使用语音 HTTPS 入口输入密码；App 也可扫描 HTTPS 二维码，HTTP 入口仅可用于受信任内网。
 服务另存私有的 `credential.control`；本机 `connection.json.token` 供 TUI/MCP 使用，
 `public_token` 供语音网页和二维码使用。公开二维码不变，私有控制令牌不得进入网页或二维码。
 管理员授权只在当前连接有效，断线后重新登录；登录不自动获取控制权。
@@ -134,7 +135,7 @@ Wi-Fi、模式为 AP、密钥管理为 `wpa-psk` 或 `sae`。查询不读取密�
 - POWER_OFF/DAMP、离开 RL、控制反馈过期或故障会立即清零速度。control 的故障保护独立于客户端控制权。
 - 选择坐姿启动后，POWER_OFF 的 `seat_ready` 表示姿态允许进入阻尼。未就绪时网页保持阻尼按钮禁用，控制服务拒绝该上电请求。坐姿上电、复位、起身请求等待确认期间若条件失效，控制服务会取消请求。调整后需重新点击。上电后仍可优先请求阻尼或掉电。
 - 坐姿上电、复位或起身时，服务沿用允许本次操作的控制状态包序号。操作服务重启或换机后仍由控制端提供序号。心跳重发保持原编号，操作结束后在空闲心跳中通知控制器忽略已结束的请求。网页和其他操作端无需自行生成序号。
-- HOME/ZERO/RL 不跳过前置状态；RL 仍要求 ZERO 已到位，不改变原闭环阈值。
+- HOME/ZERO/RL 不跳过前置状态，进入 RL 前 ZERO 必须已到位。
 - 策略在 POWER_OFF/DAMP 可选；RL 中仅允许切换到同一非空 `switch_group` 的策略。
   control 等待零速度、动作结束和新策略准备完成后执行切换。策略与动作列表及速度范围均读取 YAML。
 - 策略、动作和规划器的目录按 control 回传的运行环境（仿真 / 实机）过滤，当前环境未启用的
@@ -158,15 +159,15 @@ Web/WebView 的连接恢复与运动输入分开：速度回执延迟或缺失�
 
 ### 语音、导航和人工交接
 
-设置 `operator_service.managed_motion: true` 后，Web 与 Android 的控制权栏会显示持有者、语音授权、收回进度及导航暂停状态。默认关闭。原有人工客户端仍通过 `acquire`、`renew` 和 `release` 操作，两个操作者之间不能强抢。
+设置 `operator_service.managed_motion: true` 后，Web 与 Android 的控制权栏会显示持有者、语音授权、收回进度及导航暂停状态。默认关闭。人工客户端通过 `acquire`、`renew` 和 `release` 操作，两个操作者之间不能强抢。
 
 自定义路径时，配对凭据、启用的角色凭据、二维码、连接文件和连接锁文件（`.lock`）须指向不同文件，也不能用作彼此的父目录。启动时先按已有目录和文件的设备号、inode 及剩余路径检查冲突，再创建目录。路径含有 `./`、`../` 或绑定挂载时也会检查。新建的各级目录仅允许当前用户访问。服务不会修改已有目录的权限。
 
-管理端可在 WebSocket `hello.args` 里传 `voice_monitor: true`。服务端在每次发送状态时检查管理权限和当前语音会话。只有通过检查且已订阅的连接会收到 `status.automation.voice_activity`。这与公开的手机麦克风页面、语音运动授权及控制租约相互独立。旧客户端无需订阅。
+管理端可在 WebSocket `hello.args` 里传 `voice_monitor: true`。服务端在每次发送状态时检查管理权限和当前语音会话。只有通过检查且已订阅的连接会收到 `status.automation.voice_activity`。订阅不影响语音运动授权和控制租约。
 
-已注册的语音连接可在原有 `status.args.voice_events` 附带诊断事件。每次最多 8 条，每条只含 `kind` 和 `text`。文本限制为 480 个 UTF-8 字节，类型为收音阶段 `stage`、唤醒词处理前的原文 `raw`、整句识别 `heard`、意图 `intent`、动作进度 `action` 或应答 `reply`。`clear` 清空记录。服务只在内存保留最近 30 秒的 12 条事件，按时间顺序推送，语音会话断开或超时即清空。无效事件不影响原有心跳和控制。面板信息来自语音端，实际运动状态仍以控制器反馈为准。
+已注册的语音连接可在 `status.args.voice_events` 附带诊断事件。每次最多 8 条，每条只含 `kind` 和 `text`。文本限制为 480 个 UTF-8 字节，类型为收音阶段 `stage`、唤醒词处理前的原文 `raw`、整句识别 `heard`、意图 `intent`、动作进度 `action` 或应答 `reply`。`clear` 清空记录。服务只在内存保留最近 30 秒的 12 条事件，按时间顺序推送，语音会话断开或超时即清空。无效事件会被忽略，不影响心跳和控制。面板信息来自语音端，实际运动状态以控制器反馈为准。
 
-启用后，本机私有连接文件增加 `voice_token` 和 `navigation_token`。二维码和网页配对不分发这两个字段。不要把整份连接文件复制到导航板。首次升级时须同步升级 `voice` 和 `g1_ros_cmd_vel` 客户端，并重新分发语音凭据。语音重连后仍需人工重新授权动作。纯终端模式每次启动都生成临时凭据。
+启用后，本机私有连接文件增加 `voice_token` 和 `navigation_token`。二维码和网页配对不分发这两个字段。不要把整份连接文件复制到导航板。语音程序在另一块板上时，只向它分发 `voice_token`。升级 `humanoid_common` 时须同步升级 `voice` 和 `g1_ros_cmd_vel` 客户端。语音重连后仍需人工重新授权动作。纯终端模式每次启动都生成临时凭据。
 
 **配对模式下，服务正常退出时只删除连接文件（`connection_file`），保留主凭据和角色凭据。** 重启会复用已有凭据。恢复备份时，各启用角色的凭据内容必须互不相同。重复时服务会拒绝启动并提示需要轮换的文件后缀。
 
@@ -183,7 +184,7 @@ Web/WebView 的连接恢复与运动输入分开：速度回执延迟或缺失�
 - 策略用 `voice_action_policies` 按优先顺序列举语音可切换目标，用 `voice_actions` 指定本策略可接受的语音动作键。未配置时分别拒绝切换和点播，人工菜单与取消操作不受影响。持权的语音连接仅可在站稳时请求同组且已注册的指定目标，并在同一租约内切回出发策略。仅目标和请求序号匹配的切换保留授权。加载中撤回请求会放弃迟到的切换结果。
 - 目标配置了 `prerequisite` 时，控制器在 `PREPARING` 期间可以先运行指定的前置策略。服务核对目标、请求序号和实际策略后，仅向持权的语音会话返回 `status.automation.voice_prerequisite`（前置策略名）。该阶段允许续租，禁止点播。实际策略到达目标并收到对应的 `READY` 后才完成切换。
 - 导航连接仅能控制速度。语音仅对话时允许导航，语音已授权时禁止导航。导航持权时拒绝语音授权。强制接管导航、持权断线或超时会暂停速度桥，人工交权后须显式恢复。先在 Nav2 取消旧目标，速度桥无权取消上游任务。
-- 人工接管立即更换持有者并撤销语音授权。播放中的交互动作走原控制器的取消路径，速度走原策略或服务的减速路径。等待交接时允许续租、释放、阻尼和掉电，其他运动请求被拒绝且不排队。RL 中要求交互空闲、目标与指令及运控回报速度持续归零至少 200 ms，关节与 IMU 反馈有效且持续更新。导航交接允许步态在零速时原地踏步。语音授权和语音动作交接还要求每个关节的绝对速度和 IMU 角速度模长分别不超过 0.5 和 0.2 rad/s，持续至少 200 ms。授权和接管不改变底层保护参数。
+- 人工接管立即更换持有者并撤销语音授权。播放中的交互动作由控制器取消并收回，行走速度由策略或服务减到零。等待交接时允许续租、释放、阻尼和掉电，其他运动请求被拒绝且不排队。RL 中要求交互空闲、目标与指令及运控回报速度持续归零至少 200 ms，关节与 IMU 反馈有效且持续更新。导航交接允许步态在零速时原地踏步。语音授权和语音动作交接还要求每个关节的绝对速度和 IMU 角速度模长分别不超过 0.5 和 0.2 rad/s，持续至少 200 ms。授权和接管不改变底层保护参数。
 - 收稳窗口要求驱动首次收到样本的时间和服务本地收到反馈的时间都覆盖至少 200 ms。只统计本次交接和最近一次恢复静止之后的新样本。任何一帧非零速度、忙碌动作或待处理的动作命令都会中断计时。重复转发不延长窗口，驱动时间回退或反馈过期后须重新计时。
 
 启用后 `status.automation` 提供 `source`（`none/manual/voice/navigation`）、`voice`（`offline/chat/armed`）、`revision`、`returning`（交接中）、`braking`（导航减速中）、`navigation_paused`、`can_grant` 和 `can_resume`。语音用 `registered` 识别自身会话，用 `grant` 识别本次授权，零表示未授权。以下请求使用同一 WebSocket v1 协议。
@@ -229,9 +230,9 @@ operator_service:
 切换策略时，网页按新策略的档位重新填写速度，不沿用上一策略的较低数值。
 
 客户端发送方向/推幅，服务端按当前策略和档位换算目标，在自己的时钟上按斜坡加减速，反向先降到零再加速。
-客户端不再计算时间平滑，也不等待上一条速度回执。目标速度、发给 control 的速度与 control 实际采用速度分别回报。
-策略配置 `command.smoothing: false` 时直接传递目标，由策略处理缓变；兼容原 `command.client_smoothing` 配置名。
-默认启用服务端平滑。目录中的 `service_smoothing` 表示此配置，旧 `client_smoothing` 始终为 false，避免旧网页重复平滑。
+客户端不做时间平滑，也不等待上一条速度回执。目标速度、发给 control 的速度与 control 实际采用速度分别回报。
+策略配置 `command.smoothing: false` 时直接传递目标，由策略处理缓变，配置名也可以写作 `command.client_smoothing`。
+默认启用服务端平滑。目录中的 `service_smoothing` 表示此配置，`client_smoothing` 固定为 false。
 
 当前策略登记了规划器时，网页在 RL 中显示规划器面板：选择规划器后点“启动”，离线
 规划器另有一个任务描述输入框。加载、预热和生成期间显示进度条，control 没有进度估计
@@ -274,8 +275,8 @@ HMI 通过 GET/HEAD 提供以下静态资源，无需配对凭据。目录中只
 准备进度、单次规划耗时和每秒规划次数；速度页的范围随运行中的规划器切换。
 终端不提供离线规划器的任务描述输入。
 
-服务在现有 HMI 日志会话的 `events.log` 记录接管、释放、状态/策略/动作请求及确认结果。
-不记录 token、二维码内容或每次速度心跳。完整控制与硬件轨迹仍由原 control/driver 日志负责。
+服务在 HMI 日志会话的 `events.log` 记录接管、释放、状态/策略/动作请求及确认结果。
+不记录 token、二维码内容或每次速度心跳。完整控制与硬件轨迹见 control/driver 日志。
 在线状态要求 control 状态新鲜且已收到 HMI 心跳，不把单向状态接收当成完整控制链路。
 
 ### 离线音频
@@ -312,7 +313,7 @@ operator_audio robot.yaml --once service.ready --dry-run
 使用语音控制时，音频进程从同一帧读取 `automation.voice` 与 `automation.source`。
 语音已授权或正在持权期间，由语音前端负责应答。本地播放器终止正在播放的普通提示，
 丢弃队列，并持续跟踪状态，避免回切后补播接管、策略名或动作名。故障、掉电与安全
-状态提示保留。人工接管时立即恢复原有提示。没有 `automation` 的机型沿用原有行为。
+状态提示保留。人工接管时立即恢复普通提示。
 
 ## 外部协议
 
@@ -360,16 +361,16 @@ driver 在当前场景持续检查条件。HMI 确认该预设已被 control 接
 已接受启动，规划器随后经加载、预热进入 `RUNNING`，以 `planner.phase` 为准。
 没有规划器在准备或运行时，`planner_stop` 直接返回成功，不向 control 发送请求。
 目录中每个策略带有 `planners`（`name/display_name/category/type` 及与策略相同的速度范围字段）
-和 `auto_planner`；目录的 `environment` 与状态一致。旧客户端忽略这些字段。
+和 `auto_planner`；目录的 `environment` 与状态一致。
 `target_velocity` 是限幅后的目标，`command_velocity` 是服务端平滑输出，`velocity` 是 control 的实际回报。
 `velocity` 操作使用 m/s、rad/s，不套用遥控档位；`teleop` 操作使用归一化输入，两者共用服务端平滑。
 感知超时回退后，`motion_rearm_required` 为 true。此时非零速度请求返回 `neutral_required`，不执行或排队。
 持有控制权的客户端显式发送三轴全零，再等此状态解除后才能发送新的移动指令。网页用“恢复移动”或空格确认，TUI 按空格，手柄回中。
 网页状态额外包含 `admin/admin_login_pending/admin_login_error`；`admin_login` 返回 `pending` 后
-通过这些字段确认验证结果。C++ 客户端结构和接口保持不变。
+通过这些字段确认验证结果。
 `request.phase` 区分 `accepted/completed/rejected/expired/cancelled`。`completed` 表示
 control 确认状态或接受动作请求，不代表整个动作播放结束；播放状态见 `interaction`。
-`reference_start` 现有内部协议无独立开始确认，返回 `sent`，不伪造完成回执。
+`reference_start` 没有独立的开始确认，返回 `sent`。
 一次只能有一个待确认的状态、策略或动作请求。持有者仍可发送速度、续租或优先请求 POWER_OFF、DAMP。
 
 ### 只读机器人反馈
@@ -407,29 +408,32 @@ auto poll_feedback = [&] {
 跨机使用时须同步 driver、HMI 和客户端的系统时钟。只用 `available` 和 `fresh` 均为真的
 样本更新 TF；基座世界位置和 `map/odom` 由定位模块提供。
 
-## 验证与兼容
+## 部署与测试
 
-CTest 包含纯服务规则和真实 WebSocket/C++ SDK 往返测试，网络测试使用独立 UDP 的
+`hmi_runtime` 只提供服务，不带终端界面。需要终端操作时另开 `hmi_tui`。
+`ros2_humanoid` 的速度桥通过 `operator_client` 接入，可与终端、网页和 App 同时连接，
+按控制权规则交接。自行开发的节点也应使用客户端接口，不要直接写内部 HMI 通道。
+
+更新或重启核心服务时，先停止 driver、control、HMI 三个进程，再依次启动。不要只重启其中一个，
+SHM 写端退出会删除通道，其他进程不一定能重新连上。外部网页、App 和 TUI 客户端可独立退出、重连，
+无需重启核心进程。重启不改变固定二维码。
+
+CTest 包含服务规则和 WebSocket/C++ SDK 往返测试，网络测试使用独立 UDP 的
 模拟控制端，不驱动机器人。PC 完整仿真按 [测试说明](../../example/operator_service/README.md) 运行。
-
-旧 `hmi_runtime` 不再自带终端界面。其他机型若仍用旧 `run_hmi_*.sh` 调用它，会启动服务
-而非 TUI，需要另开 `hmi_tui`。灵龙脚本已拆为服务启动和终端启动两项。
-直接使用内部 transport 的 ROS 2 HMI 节点不能与本服务同时担任 HMI 写端，
-需迁移到客户端接口后才能同时接入。
-
-现有 SHM 写端退出会删除通道，单独重启核心进程不保证旧读端自动重新映射。更新或重启
-核心服务时应停止三个核心进程后按 driver、control、HMI 顺序启动；外部网页、App 和
-TUI 客户端可独立退出、重连，无需重启核心进程。完整重启不改变固定二维码。
 
 网页离线回归：`node example/operator_service/test_web.js`。
 浏览器触屏回归使用 `node example/operator_service/test_web_browser.js`，需要 Playwright 和支持 libx264 的 FFmpeg，
 只连接回环测试页面和模拟状态。`OPERATOR_BROWSER` 指定浏览器，
 `OPERATOR_WEB_TEST_OUTPUT` 指定截图目录。
 
-## 可选展台能力
+## 分步讲解与音频（可选）
 
-STATIC 机型用 `operator_service.booth_profile` 指向相对机型 YAML 的步骤文件（title、steps）；每步为 id、label、action、aliases 和可选 text。场景动作必须已注册。公开 catalog.booth 只发布可用步骤及明确口令；实际讲解词留在 HMI。管理员接管后沿用 interaction 请求并携带 booth_step。控制器确认同一序号后，转播进程才可通过回环端点一次性兑换讲解。booth_voice_ticket 只重签该已完成步骤的讲解，不发运动请求。失权撤销票据。
+固定底座机型可用 `operator_service.booth_profile` 指定步骤文件，路径相对机型 YAML。文件包含 title 和 steps，每步有 id、label、action、aliases 和可选的 text，action 必须是已注册的动作。
 
-FULL 的 `operator_service.full_audio: true` 启用 audio_ticket（device 或 tts）；设备修改和云朗读由独立的可选音频适配器执行，控制线程不访问网络或声卡。论坛沿用已有策略动作目录、interaction 和 cancel，音频观察者仅使用公开会话。
+- 公开的 `catalog.booth` 只列出可用步骤和口令，讲解词留在 HMI。
+- 管理员接管后，用 `interaction` 请求并携带 `booth_step` 播放某一步。控制器确认后，转播进程可通过本机回环接口领取一次讲解。
+- `booth_voice_ticket` 只重新领取已完成步骤的讲解，不发送运动请求。失去控制权后凭据作废。
+
+全身机型设置 `operator_service.full_audio: true` 后可使用 `audio_ticket`（device 或 tts）。声卡设置和云端朗读由独立的可选音频适配器执行，控制线程不访问网络或声卡。动作通过策略动作目录的 `interaction` 和 `cancel` 请求。
 
 配置 `operator_service.pairing_profile` 可以把同机不同模式的持久凭据放在各自子目录。connection.json 仍只描述当前实例；切换模式不能继承管理员权限和控制租约。

@@ -23,13 +23,13 @@
 浮动基座 RL 机型可通过 `behavior_manager.seat.profile`（相对 robot_dir）和显式 `enabled_in` 配置备用 HOME/ZERO。启动时加载并校验轨迹、关节映射和限位。实机在 POWER_OFF 选择启动方式，控制器交换未运行的状态对象。仿真由本地启动器重载初始场景。两者使用相同的姿态和控制逻辑。
 
 - 坐姿配置中的左右髋、膝必须对应四个不同的关节。`hold` 和 `sit` 末帧的两侧髋角须小于 −0.8 rad、膝角须大于 1 rad。`rise` 末帧的两侧髋角、膝角绝对值须分别小于 0.8 rad、1 rad。目标不符合要求时加载失败。
-- 坐姿配置可用 `damp_max_rear_pitch`（正值，最大 1.0 rad）单独指定从 POWER_OFF 进入 DAMP 手动调整时的后倾保护。此时上电前及调整中都检查阻尼保护范围，横滚和前倾仍用常规限值。未配置时上电前还要求满足标准坐姿倾角。超限时保持掉电，调整后重新点击。从其他已上电状态切入阻尼仍使用常规保护。驱动故障、无效反馈和故障锁存按原流程处理。
-- DAMP 请求坐姿复位时，检查屈腿、静止、IMU 和常规运控就绪。初始横滚、俯仰绝对值须小于 `recovery_tilt_limits`（默认 [0.35, 0.65] rad）。每侧髋角的后倾补偿取实际后倾量与 `recovery_hip_margin` 的较小值（默认 0，最大 0.2 rad）。HOME 从实测位置平滑复位，满足原坐姿标准并稳定 0.3 秒后才可起身。放宽的初始条件不参与起身、返座或轨迹校验。
+- 坐姿配置可用 `damp_max_rear_pitch`（正值，最大 1.0 rad）单独指定从 POWER_OFF 进入 DAMP 手动调整时的后倾保护。此时上电前及调整中都检查阻尼保护范围，横滚和前倾仍用常规限值。未配置时上电前还要求满足标准坐姿倾角。超限时保持掉电，调整后重新点击。从其他已上电状态切入阻尼时使用常规保护。
+- DAMP 请求坐姿复位时，检查屈腿、静止、IMU 和常规运控就绪。初始横滚、俯仰绝对值须小于 `recovery_tilt_limits`（默认 [0.35, 0.65] rad）。每侧髋角的后倾补偿取实际后倾量与 `recovery_hip_margin` 的较小值（默认 0，最大 0.2 rad）。HOME 从实测位置平滑复位，达到标准坐姿并稳定 0.3 秒后才可起身。上述初始条件只用于复位，起身、返座和轨迹校验使用标准坐姿条件。
 - 上电前检查机型关节数、反馈有效性、阻尼姿态和故障。坐姿就绪要求设备时间戳在 `behavior_manager.safety.driver_state_timeout_s` 内有进展，重复同一帧不会刷新时效。
 - 控制器拒绝坐姿上电、复位、起身请求后，须先收到在线 HMI 的零键，再重新请求。其他非零键、仅更新传感器、HMI 超时清零都不能解除阻塞。带序号的请求只处理一次，松键后迟到的旧包也会被忽略。直接调用 SDK 且序号为零时须按顺序传入按键及松键，不能识别乱序的旧包。`rl_entry_duration` 只覆盖本次起身后的入场过渡。
 - 松键通知同时结束该编号及更早的请求，即使旧请求首次到达时已经晚于取消通知。控制循环在合并同批输入前调用 `ObserveSeatRelease`。序号按 32 位回绕比较，重复或更旧的通知不推进记录。
 - ZERO 站稳可直接请求坐下。RL 下需常规运控空闲、速度指令回零、关节和 IMU 稳定 0.4 秒。实机启用后也可从悬挂启动的 RL 请求返座。点「坐回凳子」表示操作员确认座位。网页通过 `state` 下发 `{"state":"HOME","sit_down":true}`，普通 HOME 快捷键无法触发下坐。控制器不读取世界坐标，姿态稳定不等于凳面承重。掉电或阻尼可中断动作。
-- 悬挂启动后从 RL 返座，坐稳前若切到阻尼、掉电或保护状态，会恢复原悬挂流程。完成坐姿保持后保留坐姿流程，允许再次起身。手动选择的坐姿启动不受这个回退规则影响。
+- 悬挂启动后从 RL 返座，坐稳前若切到阻尼、掉电或保护状态，会恢复悬挂流程。完成坐姿保持后保留坐姿流程，允许再次起身。手动选择的坐姿启动不受这个回退规则影响。
 - `seated_startup` 表示当前使用坐姿流程。`seat_ready` 分别表示 POWER_OFF 可上阻尼、DAMP 可复位、HOME 可起身、ZERO 或 RL 可返座。HOME 的 `interaction.progress` 到达 1 只表示坐姿已稳定，起身还要等待常规运控就绪。
 
 #### `robot_base::RobotData` — 传感器输入
@@ -54,7 +54,7 @@
 
 | 成员 | 类型 | 说明 |
 |------|------|------|
-| `actuation_mode` | `robot_base::ActuationMode` | 执行器命令语义，当前 FSM 默认使用 `HYBRID` |
+| `actuation_mode` | `robot_base::ActuationMode` | 执行器命令语义，FSM 默认使用 `HYBRID` |
 | `target_pos` | `vector<double>` | 目标关节位置 (rad) |
 | `target_vel` | `vector<double>` | 目标关节速度 (rad/s) |
 | `target_torque` | `vector<double>` | `HYBRID` 下为前馈力矩，`TORQUE` 下为直接目标力矩 (Nm) |
@@ -112,7 +112,7 @@ mm
 ```bash
 cd ~/spacemit_robot
 ./output/staging/bin/test_behavior application/native/humanoid_unitree_g1/config/g1.yaml
-./output/staging/bin/test_behavior application/native/humanoid_qinglong/config/qinglong.yaml
+./output/staging/bin/test_behavior application/native/humanoid_linglong/config/linglong.yaml
 ```
 
 ### 使用示例
@@ -144,19 +144,19 @@ cd ~/spacemit_robot
 - `rl_policy.onnx_infer.policies.<name>.policy_adapter.reference_action`（MJLab 可选）：指定采用参考动作与残差合成的关节
 - `rl_policy.onnx_infer.policies.<name>.policy_adapter.catalog`（SONIC / SuperMimic 可选）：为同一全身策略注册多个参考动作；选择动作只切换参考输入，保留模型实例、观测历史和上一帧 action。默认动作作为待命参考。
 - SuperMimic 动作目录的 `actions.<动作>.cancel_transition_duration` 可单独设置取消及模式交接时返回待命的时长；省略时使用目录的 `transition_duration`，不改变该动作的入场时长。播放中的取消保留原参考的推进，逐渐减小其权重并回到待命，关节速度包含原参考速度与过渡曲线导数。播放参考时，目标窗口从下一拍开始取未来 10 拍；静态待命不推进参考。
-- `rl_policy.onnx_infer.policies.<name>.policy_adapter.encoder`（SONIC 可选）：配置独立 encoder 的 `model_path`、`runtime`、`latent_dim` 和 `observation_term`。每拍先编码参考，再将 latent 写入 decoder 的同名自定义观测项；decoder 的第一段放当前 latent，第二段放本体历史，不将 latent 混入历史。encoder 的接口为 `obs_dict` → `encoded_tokens`，decoder 仍由普通 `PolicyExecutor` 执行。未配置 encoder 时兼容合并模型。
+- `rl_policy.onnx_infer.policies.<name>.policy_adapter.encoder`（SONIC 可选）：配置独立 encoder 的 `model_path`、`runtime`、`latent_dim` 和 `observation_term`。每拍先编码参考，再将 latent 写入 decoder 的同名自定义观测项；decoder 的第一段放当前 latent，第二段放本体历史，不将 latent 混入历史。encoder 的接口为 `obs_dict` → `encoded_tokens`，decoder 仍由普通 `PolicyExecutor` 执行。未配置 encoder 时，`model_path` 须是 encoder 与 decoder 合并的单个模型。
 - `policy_adapter.encoder.layout`（SONIC 可选）：encoder 输入的排布，对应上游发布的两种 encoder。`release`（默认）依次为模式、多帧关节位置和速度、根部高度（置零）、当前帧朝向（置零）、多帧朝向，朝向相对机身；`v1_1` 不含根部高度，多帧朝向在前、当前帧朝向取其第 0 帧，朝向相对机器人航向。两种排布的其余字段置零，`release` 的输入维度比 `v1_1` 多 `future_frames + 1`。
 - `policy_adapter.encoder.latent_space`（SONIC 可选）：隐变量空间的标识。配置后该策略接受规划器发布的隐变量段，且只接受 `space` 相同的发布；未配置时拒绝。跟随隐变量段期间不运行 encoder，见 [`motion_planner/README.md`](motion_planner/README.md#隐变量段)。
 - 附属关节目标：策略适配器的 `AuxiliaryTargets()` 给出目标时，`StateRL` 把它写入 `ControlOutput.aux_target_pos`，随控制指令下发；离开 RL 后该字段为空。SONIC 在仿真中准备需要附属关节的规划器时先发送默认目标，收到反馈后启动。支持换装的仿真场景在目标撤销且工具脱离接触后卸下工具。
 - SONIC encoder 和 `sonic_planner` 规划器的 `runtime` 与策略执行器共用推理配置。CPU ONNX 可用 `worker_sched`、`worker_priority` 显式指定模型工作线程的调度，`affinity` 指定工作线程核心；调用线程仍由 `robot_base.threads` 配置。后台加载模型时，工作线程不会自动继承后来启动的 RL 调用线程的优先级。
-- `rl_policy.onnx_infer.policies.<name>.policy_adapter.planners`（SONIC / SuperMimic / BFM-Zero 可选，需同时配置 `catalog`）：该策略可用的参考动作规划器，名字对应 YAML 根节点 `motion_planners` 下的登记。进入 RL 后由操作端启动、停止；`policy_adapter.auto_planner` 可指定进入 RL 后自动启动的实时规划器。未启动规划器时策略按 `catalog` 的待命参考和目录动作运行。规划器的类别、登记字段、运行阶段和新增规划器类型的方法见 [`motion_planner/README.md`](motion_planner/README.md)。旧的 `policy_adapter.planner` 写法加载时报错并提示迁移方式。
+- `rl_policy.onnx_infer.policies.<name>.policy_adapter.planners`（SONIC / SuperMimic / BFM-Zero 可选，需同时配置 `catalog`）：该策略可用的参考动作规划器，名字对应 YAML 根节点 `motion_planners` 下的登记。进入 RL 后由操作端启动、停止；`policy_adapter.auto_planner` 可指定进入 RL 后自动启动的实时规划器。未启动规划器时策略按 `catalog` 的待命参考和目录动作运行。规划器的类别、登记字段、运行阶段和新增规划器类型的方法见 [`motion_planner/README.md`](motion_planner/README.md)。
 - `motion_planners.<name>`（`type: sonic_planner`）：SONIC kinematic planner，把速度指令转换为 tracker 参考。`model_path`、`runtime`、规划周期 `replan_interval`、提前量 `lookahead` 和输出帧率 `output_fps` 均由 YAML 配置。按 `check_interval`（默认 0.1 s）检查是否需要规划，期间的指令变化合并为最新值；推理超时跳过错过的检查拍，不补跑积压请求。`lookahead` 默认 0.04 s；指令不变时，行走按 `replan_interval`（默认 1 s）重规划，跑步按 `running_replan_interval`（0.1 s），爬行按 `crawling_replan_interval`（0.2 s），静止不定时重规划。这些间隔包含推理耗时，不是单次推理耗时。`allowed_pred_num_tokens` 默认开放 9–11 个 token。新轨迹从其起点（请求时刻加 `lookahead`）和发布时刻中较晚的一个开始，与正在跟踪的参考做 8 帧过渡；剩余时长不足时延长末帧以完成过渡。已过期的结果不发布，沿用旧参考并重新规划，停止时也等待有效的停步参考完成过渡。每次规划完成在 `control_sonic_planner.csv` 记录请求/完成时间、推理耗时、迟到量、参考停滞量和实际过渡帧数，`expired=1` 表示结果已丢弃；迟到或运动参考已播完（静止规划停在末帧属正常，不计入）时，每 10 秒最多在 `events.log` 警告一次。
 - `robot_base.threads.motion_planner`（可选）：规划器后台线程的 `cpu_id/cpu_affinity`、`sched`、`priority`、`lock_memory` 配置，在加载规划器前应用；CPU 推理线程池随之继承调度与核心范围，`sonic_planner` 的 `runtime.affinity` 可另把推理 worker 固定到指定 CPU。`motion_planners.<name>.thread` 可改用 `robot_base.threads` 下的其他配置名。规划模型默认在操作端首次启动规划器时于后台加载，并用站立、行走输入各预热一次，期间 tracker 保持待命参考；加载失败时规划器进入 FAILED，RL 继续运行。`preload: true` 改为在策略准备阶段加载，此时加载失败使该策略准备失败、不能切入。`events.log` 的 `SONIC planner model ready` 记录加载、预热耗时及 worker 实际落核。tracker 通过尝试加锁读取快照；锁忙时沿用上次快照并跳过状态更新，下一拍重试，不等待 planner 释放锁。planner 可配置为 `sched: idle` 等低于 tracker worker 的调度。未配置时使用普通后台调度和进程启动时的核心范围，不继承 control 的实时优先级或单核绑定。规划轨迹在锁外生成、拼接，以只读快照发布；tracker 只在快照更新时重新整理参考帧。
 - `rl_policy.onnx_infer.policies.<name>.command.limits`（可选）：应用层声明该策略接受的 `min_vx/max_vx/min_vy/max_vy/min_wz/max_wz`；未配置 `min_*` 时默认为对应的 `-max_*`，整个 limits 未配置时 HMI 和 Control 均拒绝速度命令
 - `behavior_manager.damp_kd`：阻尼状态 kd（≈ policy kd / 5）
 - `behavior_manager.home.gain_ramp_duration / move_duration`：HOME 建立增益和移动时长，`move_duration` 默认 3 秒
 - `behavior_manager.home.kp/kd`（可选）：HOME 增益；未配置时使用 `robot_base.kp/kd`
-- `behavior_manager.home.target_position_lower / target_position_upper`（可选）：HOME 目标位置范围，按关节顺序、单位 rad，须成对配置。初始反馈越界时，增益渐入阶段从最近的有效目标开始，再平滑移向默认姿态；反馈不修改。默认姿态本身越界则拒绝配置。未配置时保持原行为。
+- `behavior_manager.home.target_position_lower / target_position_upper`（可选）：HOME 目标位置范围，按关节顺序、单位 rad，须成对配置。初始反馈越界时，增益渐入阶段从最近的有效目标开始，再平滑移向默认姿态；默认姿态本身越界则拒绝配置。未配置时不限制。
 - `behavior_manager.zero_pos`：未配置 RL 策略时的 ZERO 目标位置；配置策略后使用 `rl_policy.onnx_infer.policies.<name>.zero_target_pos` 或 `rl_default_pos`
 - `behavior_manager.zero.move_duration / kp / kd`：ZERO 移动时长和独立安全增益，`move_duration` 默认 3 秒；kp/kd 必须同时配置
 - `behavior_manager.zero.position_tolerance / velocity_tolerance / settle_duration`：ZERO 到位条件，默认分别为 0.15 rad、0.10 rad/s、0.20 秒
@@ -199,8 +199,7 @@ rl_policy:
 模型加载失败继续当前控制，动作回报 REJECTED；同一请求序号不会重复执行。
 
 `CurrentPolicyName()` 返回实际执行策略，`CurrentPolicySelectionName()` 返回用户选择的入口。
-HMI 用入口名保持模式选择，并通过 interaction 显示动作；模型参数和推理日志仍对应实际执行策略。
-已有单模型动作目录和未配置 `policy_actions` 的策略保持原行为。
+HMI 用入口名保持模式选择，并通过 interaction 显示动作；模型参数和推理日志对应实际执行策略。
 
 ### 状态机流程
 
@@ -237,7 +236,7 @@ HMI 的 `x` 才能清除锁存。重复收到同一条已确认的恢复状态�
 - **安全保护：** driver 故障、状态超时、无效数据、姿态超限和 RL 推理/action 超时统一触发安全状态并跨进程锁存
 - **状态回传：** `CurrentState()`、`IsZeroReady()`、当前策略和 RL 频率由 control_runtime 组装为 `ControlStatus` 发给 HMI
 - **交互取消：** `history_actor` 在待命时确认取消并保持 IDLE；重复取消不重置动作退出进度，尚未执行的动作也可取消。
-- **交互状态校验：** 交互元数据无效时保留同一策略最近一次有效交互信息，继续发送当前 FSM、故障和控制状态；切换策略时清除缓存。其他状态字段仍按原规则校验。
+- **交互状态校验：** 交互元数据无效时保留同一策略最近一次有效交互信息，继续发送当前 FSM、故障和控制状态；切换策略时清除缓存。
 - **参数隔离：** damp_kd ≈ policy kd / 5（不同阶段刚度需求不同）
 
 ### 机型接入动态策略
@@ -290,8 +289,8 @@ MJLab 参考使用世界坐标时，可设置 `policy_adapter.anchor_xy_align: t
 ## Fixed-Base Trajectory Behavior
 
 `behavior_manager.trajectory.enabled: true` registers `TRAJECTORY` after ZERO.
-It requires `robot_base.fixed_base: true` and no `rl_policy`. HOME and ZERO keep
-their existing feedback gates and configured gains. TRAJECTORY holds
+It requires `robot_base.fixed_base: true` and no `rl_policy`. HOME and ZERO use
+the same feedback gates and configured gains as other profiles. TRAJECTORY holds
 `behavior_manager.zero_pos` until an interaction request, plays joint-space NPZ
 clips, and returns to that pose on completion or cancellation. It runs on the
 control loop without policy inference. The RL joint-trajectory adapter shares
@@ -308,7 +307,7 @@ Motion files resolve against the catalog configuration's `robot_base.robot_dir`.
 POWER_OFF -> HOME -> ZERO -> TRAJECTORY preparation after feedback arrives.
 It keeps the HOME timing and ZERO readiness gate, then waits without playing an
 action. A fault or explicit state request cancels automatic preparation;
-acknowledgement does not re-enable it. The default is false; full-body RL is unchanged.
+acknowledgement does not re-enable it. The default is false.
 
 `trajectory.return_max_velocity` (rad/s, default 0) limits the nominal return
 trajectory to the fixed ready pose. A positive value uses quintic interpolation

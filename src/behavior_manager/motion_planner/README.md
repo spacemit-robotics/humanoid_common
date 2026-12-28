@@ -3,10 +3,10 @@
 跟踪类策略（SONIC、SuperMimic 等）按参考动作输出全身控制。规划器负责产生参考：
 根据遥控指令实时规划，或按任务描述一次生成一段动作。本目录提供规划器接口、类型
 注册表、运行宿主以及与跟踪策略的衔接。使用哪些规划器由机型 YAML 登记，进入 RL 后
-由操作端启动和停止，也可配置为随策略自动启动。未启动规划器时，跟踪策略的待命参考
-和目录动作与未配置规划器时相同。
+由操作端启动和停止，也可配置为随策略自动启动。未启动规划器时，跟踪策略保持待命参考，
+可以播放目录动作。
 
-实时规划器可在 `command.presets` 列出操作端可选的 `key`、`display_name` 和可选的 `heights_cm`（首项为默认高度）。网页和手柄复用同一个目录；更新运行中规划器的参数不重载模型。参数为 `key`，带高度时为 `key:厘米数`。未配置预设时沿用原有的参数接口。
+实时规划器可在 `command.presets` 列出操作端可选的 `key`、`display_name` 和可选的 `heights_cm`（首项为默认高度）。网页和手柄复用同一个目录；更新运行中规划器的参数不重载模型。参数为 `key`，带高度时为 `key:厘米数`。未配置预设时，参数作为文本直接传给规划器。
 
 ## 组成
 
@@ -40,7 +40,7 @@ PlannerStatus → ControlStatus.planner → 操作服务 status.planner → 终�
 实时规划器从启动运行到停止，运行期间速度指令交给它。离线规划器每次请求生成一段
 动作，播放结束后跟踪策略回到待命参考。`Kind` 只写入日志，不影响调度。
 
-`PlannerOutput` 的三种入口互斥。`trajectory` 和 `action` 保留本地显式轨迹和目录动作，
+`PlannerOutput` 的三种入口互斥。`trajectory` 和 `action` 用于本地显式轨迹和目录动作，
 `reference` 可携带任意已注册的实时参考。只有实时规划器可以发布 `reference`。
 [隐变量段](#隐变量段) 是内置的一种格式。
 
@@ -91,10 +91,10 @@ SONIC 的 `exposed_outputs` 可声明模型的附加输出，供诊断读取，�
 | `prepare_time` | `0` | 加载并完成首次启动的预计耗时 (s)，只用于估计准备进度；`0` 表示未知 |
 | `thread` | `motion_planner` | `robot_base.threads` 下的线程配置名，加载规划器前应用到后台线程，规划器在加载时创建的线程继承其核心范围和调度 |
 
-规划器名不超过 63 字节。当前 `sonic`、`supermimic` 和 `bfm_zero` 跟踪 adapter 支持
+规划器名不超过 63 字节。`sonic`、`supermimic` 和 `bfm_zero` 跟踪 adapter 支持
 `policy_adapter.planners`，且必须配置 `catalog`；这里的限制针对负责目录动作播放的
 跟踪策略，不限制规划器类型是否依赖模型。`auto_planner` 须是 `planners` 中列出的实时
-规划器。旧的 `policy_adapter.planner` 写法不再支持，加载时报错并提示迁移方式。
+规划器。字段名是 `planners`，值为列表，写成 `policy_adapter.planner` 时加载报错。
 
 `bfm_zero` 接受带根位姿和关节位置的实时连续轨迹。第 0 帧供速度差分，
 随后至少需要 `encoder.frames` 帧，帧率与 `motion_fps` 一致。每次发布在后台
@@ -107,7 +107,7 @@ Common 内置 `code_driven_action_planner` 是 `realtime` / `behavior_tree` 规�
 限幅后的 `PlannerInput.command` 选择机型动作目录 ID，并通过 `PlannerOutput.action`
 请求跟踪 adapter 播放。Common 不加载 CSV、不包含某机型的关节顺序或动作 ID，也不运行
 ONNX；动作资源、动作目录 `catalog` 和下列 YAML 配置属于机型包。它可以与任何实现了
-目录动作 `ReferenceSink` 的跟踪策略配合；当前 `sonic` 和 `supermimic` adapter 提供此能力。
+目录动作 `ReferenceSink` 的跟踪策略配合，例如 `sonic` 和 `supermimic` adapter。
 
 ```yaml
 motion_planners:
@@ -138,7 +138,7 @@ motion_planners:
         backward: walk_backward
         left: walk_left
         right: walk_right
-        turn_left: ""       # 空字符串表示当前机型未提供该动作
+        turn_left: ""       # 空字符串表示机型没有该动作
         turn_right: ""
     once_actions: [dance_full]
 
@@ -171,8 +171,8 @@ rl_policy:
 
 参数 `mode:<id>`、`mode:next`、`mode:previous` 切换后续动作套；`action:<id>` 请求白名单
 中的一次性动作，`action:<id>#<数字>` 可区分相同文本的重复请求。Common 只保留最新参数
-值，不是可靠的事件队列；快速连续请求仍可能被覆盖。原生规划器 STOP 仍按有限队列收尾，
-不提供立即清队列或紧急制动保证。游戏手柄协议未扩展为传递这些参数。
+值，不是可靠的事件队列，快速连续请求可能被覆盖。停止规划器时会先播完已排队的动作，
+不能用作紧急制动。手柄不能传递这些参数。
 
 配置 `gait_library` 时，`code_driven_action_planner` 使用连续步态分支。宿主把类型登记为 `BEHAVIOR_TREE`，这里的条件分支直接用 C++ 实现。配置 `mode_ids` 的具名动作选择器有独立的执行路径。
 
@@ -195,7 +195,7 @@ flowchart TD
     J --> K[SONIC 或 SuperMimic 跟踪]
 ```
 
-宿主在策略每个推理步调用规划器。连续步态分支在运动时约每 100 ms 发布未来 60 个 50 Hz 采样点，首末点相隔 1.18 s。关节过渡只在更换参考时计时，常规关节 0.24 s、配置的手臂关节 0.78 s。松杆经过遥控端减速，周期动作继续寻找接下来 0.28 s 内两脚最接近等高的参考帧，腿和根速度用 0.48 s 收住。这里使用的是参考动作的落脚时机；当前规划器没有实际触地检测、失步补步或跌倒恢复分支。模型跟踪与整机故障状态分别由策略和宿主处理。
+宿主在策略每个推理步调用规划器。连续步态分支在运动时约每 100 ms 发布未来 60 个 50 Hz 采样点，首末点相隔 1.18 s。关节过渡只在更换参考时计时，常规关节 0.24 s、配置的手臂关节 0.78 s。松杆经过遥控端减速，周期动作继续寻找接下来 0.28 s 内两脚最接近等高的参考帧，腿和根速度用 0.48 s 收住。这里使用的是参考动作的落脚时机，规划器不检测实际触地，也不处理失步或跌倒。模型跟踪与整机故障状态分别由策略和宿主处理。
 
 普通动作 NPZ 每项为至少 60 帧的 50 Hz 动作，二维 C 连续 float32 数组，列依次为机身坐标的前进、侧移、转向速度，世界根位置 xyz、根四元数 wxyz 和 SDK 顺序的关节角。可选的 `cycle_library` 对每帧追加左右踝的高度差绝对值（米），每项保存完整周期及后续 60 帧，跨周期延续根位置和航向。`arm_joints` 使用机型的 SDK 关节索引。
 
@@ -204,7 +204,7 @@ flowchart TD
 `brain` 是实时规划器。它向大脑进程发布机器人状态和任务指令，接收运动参考。
 两个方向各用一条发布/订阅通道，对端未启动或中途重启时规划器不阻塞。
 构建由 `HUMANOID_ENABLE_BRAIN` 控制，默认沿用 `HUMANOID_ENABLE_PERCEPTION` 的开关值。
-旧机型的 `latent_stream` 仍可用，未指定 `reference_type` 时沿用 `latent/v1`。
+类型名也可以写作 `latent_stream`。未指定 `reference_type` 时使用 `latent/v1`。
 
 跟踪器注册时默认支持规划器。无需私有配置的实现只需提供工厂，禁用规划器可将
 `AdapterType::supports_planners` 设为 `false`。构造 `PlannerBinding` 时会核对跟踪器绑定的参考类型。
@@ -237,7 +237,7 @@ motion_planners:
     # instruction: "..."       # 可选：没有预设且启动请求不带参数时使用的任务指令
 ```
 
-- 指令模式使用现有操作端的 `planner` 请求。`argument` 为空时进入或返回等待指令状态，
+- 指令模式使用操作端的 `planner` 请求。`argument` 为空时进入或返回等待指令状态，
   此时规划器处于 `RUNNING`，本体保持待命，`plan_count` 为零，首段计时尚未开始。
   非空参数必须是当前规划器的预设 `key`，由 control 发送相应的 `instruction`。未知键在操作端拒绝。
   参数改变时撤回旧参考，按新指令重新计时和统计，丢弃前一条指令的动作段。操作端用
@@ -442,7 +442,7 @@ SONIC 与 SuperMimic adapter 均按此方式接入。SuperMimic 的目标输入�
 SONIC adapter 在配置了独立 encoder 且声明 `encoder.latent_space` 时接受隐变量段，单段
 最多 1024 行。跟随期间它跳过 encoder 推理，把当前行写入 decoder 的隐变量观测项；
 带附属关节目标时按 `robot_base.auxiliary_joints` 的上下限截幅后经
-`PolicyAdapter::AuxiliaryTargets()` 交给 `StateRL` 下发。SuperMimic adapter 目前不接受
+`PolicyAdapter::AuxiliaryTargets()` 交给 `StateRL` 下发。SuperMimic adapter 不接受
 隐变量段。
 
 ## 测试
@@ -457,5 +457,5 @@ ctest -R 'motion_planner|policy_adapter|supermimic|policy_switch' --output-on-fa
   SONIC 另覆盖隐变量段的取行、附属关节目标和交还，以及 `v1_1` 的 encoder 输入排布。
 - `test_policy_switch`：未配置规划器的策略对启停请求的处理。
 - `test_reference_extension` 覆盖独立参考类型和跟踪器注册，验证目标替换、超时与退出。
-- `test_brain_planner`（`ctest -R latent_stream`）用旧版配置验证 `brain` 规划器对脚本化对端的
+- `test_brain_planner`（`ctest -R latent_stream`）用模拟的大脑进程检查 `brain` 规划器的
   状态发布、收段规则、换指令、超时和重启。

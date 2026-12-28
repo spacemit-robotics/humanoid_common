@@ -38,14 +38,13 @@ and an action present in both the current catalog and the configured allow-list
 also rejected while a motion planner holds the tracker's reference; the planner
 is stopped from the terminal, web or gamepad client, as no tool starts or stops
 planners. The catalog lists only actions enabled in the current runtime
-environment. Existing start timeouts, maximum-action cancellation and exit
-cleanup are unchanged.
+environment.
 The MCP client does not bypass operator-service or control-layer safety checks.
 
 Supported methods are `initialize`, `ping`, `tools/list` and `tools/call`.
 Incoming notifications are ignored; catalog changes can emit
-`notifications/tools/list_changed` after processing an input message. Protocol
-versions remain `2024-11-05`, `2025-03-26` and `2025-06-18`.
+`notifications/tools/list_changed` after processing an input message. Supported
+protocol versions are `2024-11-05`, `2025-03-26` and `2025-06-18`.
 
 ## Tests
 

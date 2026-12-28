@@ -29,9 +29,9 @@ python3 <PREFIX>/share/humanoid_common/operator_web/voice/ptt_server.py \
 ```
 
 手机录音需要浏览器信任的 HTTPS 证书，以及能解析到机器人地址的域名。
-控制页面和 WebSocket 原样转发到 HMI，不再生成或替换旧版控制页面。
+控制页面和 WebSocket 原样转发到 HMI。
 `/api/v1/local-session`、`/pairing.svg` 仅供本机使用，代理始终拦截这两个入口。
-`/voice/api/*` 校验连接文件的 `public_token`；旧格式没有该字段时兼容 `token`。
+`/voice/api/*` 校验连接文件的 `public_token`，没有该字段时使用 `token`。
 管理员控制授权仍由 HMI 检查，不因使用 HTTPS 或语音而绕过。
 
 一次只有一个客户端录音；最近 30 轮对话共享显示，录音只保留最近 20 段。
@@ -47,7 +47,7 @@ python3 example/operator_service/test_voice_web.py
 测试使用假的控制服务和语音引擎，覆盖 HTTPS/WebSocket 转发、配对隔离、录音互斥、
 流式回复、子进程恢复及资源回收；不加载模型、不访问机器人。
 
-## 展台和论坛
+## 讲解与节目音频
 
 `--console-only --console 127.0.0.1:PORT` 仅转发网页和 WSS，无需 ptt_chat；不带附加选项时不录音、不出声。指定 `--pairing-digest FILE` 后，HTTPS 同源 POST 的固定扫码别名只能换取当前 HMI 的公开令牌。设备私钥、二维码和签票端点不会通过代理发布。
 
@@ -57,4 +57,4 @@ python3 example/operator_service/test_voice_web.py
 - `--booth-narration`：需要支持 speak 的 ptt_chat。通用 relay 从 HMI 一次性兑换已确认的配置文案，不接受浏览器传入的替代文案。
 - `--forum-program FILE`：额外依赖 websocket-client、pw-play。只读观察者按当前公开请求和动作开始播放经摘要校验的音轨。网页使用动作结束和播放器正常退出两项结果决定是否继续。
 - `--full-audio`：PipeWire / WirePlumber 输出设备和音量，操作前重新确认设备身份。仅 FULL 管理员可申请设备票。
-- `--cloud-tts`：启用 K3 使用的云端供应商；单个请求最多 4000 字符。FULL 手动朗读或 STATIC 已确认的配置讲解可用；不会自动触发动作。凭据只从服务环境读取。测试替换云端服务和播放器，不产生费用。
+- `--cloud-tts`：使用云端语音合成，单个请求最多 4000 字符。可用于全身机型的手动朗读和固定底座机型的步骤讲解，不会触发动作。凭据只从服务的环境变量读取。

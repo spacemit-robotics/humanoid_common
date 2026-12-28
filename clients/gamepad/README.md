@@ -37,7 +37,8 @@ LB/RB 单键长按与 LB+RB 并存时，从第二键按下重新计时；组合�
 `preset` 的 value 支持 slow/fast/toggle；toggle 按服务当前档位切换，不使用客户端旧档位猜测。
 
 `ds4_generic` 的 LT/RT 使用其真实上报的数字按键 310/311，不把扳机轴当成摇杆。
-支持 L3/R3、GUIDE、TOUCHPAD；`xbox` 只接受该布局已定义的数字按键，不支持扳机。
+支持 L3/R3、GUIDE、TOUCHPAD。`xbox` 布局默认没有定义 LT/RT，也不读取扳机轴；
+如果手柄把扳机上报为数字按键，可用 `button_codes` 为对应键码命名后再绑定。
 机型可用 `button_codes: {CAPTURE: 317}` 为额外键命名。配置校验只检查键码范围和重名，
 新增按键后请用 dry-run 确认按下时有事件。
 

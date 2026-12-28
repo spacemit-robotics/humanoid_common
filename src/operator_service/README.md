@@ -101,7 +101,8 @@ control 实际回报的状态，不把“已受理”当作“已完成”。
 核对名称是否唯一。HMI 仅在 `--real` 网络模式启动时按名称查找一次，要求连接类型为
 Wi-Fi、模式为 AP、密钥管理为 `wpa-psk` 或 `sae`。查询不读取密码。缺少 `nmcli` 或
 `timeout`、查询失败、重名或配置不符时仍可扫码。更改热点配置后需重启 HMI 重新识别。
-如果配置了 `operator_service.hotspot_profile_uuid`，则优先按 UUID 查找，请自行核对该 UUID。
+配置 `operator_service.hotspot_profile_uuid` 后，HMI 只使用该 UUID，不再按名称查找，请自行核对。
+重建热点配置会改变 UUID，需要同步更新该项。要改用名称查找，请删除该项并重启 HMI。
 
 将 `operator_service.public_url` 配置为该热点实际的 HTTP IPv4 网关地址及服务端口，
 例如 `http://GATEWAY_IP:8766`（将 `GATEWAY_IP` 替换为实际地址），并确保服务监听该地址。

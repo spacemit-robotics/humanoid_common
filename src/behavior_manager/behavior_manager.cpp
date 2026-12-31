@@ -36,6 +36,7 @@
 #include "behavior_fsm.h"      // 内部实现，位于 src/
 #include "planner_catalog.h"
 #include "policy_adapter/policy_adapter.h"
+#include "driver_task.h"
 #include "policy_availability.h"
 #include "runtime_logger.h"
 #include "runtime_timing.h"
@@ -253,9 +254,16 @@ public:
     std::unordered_map<std::string, runtime_config::ActionEnvironmentMap> action_environments;
     uint64_t blocked_action_sequence = 0;  // 最近一次因环境不可用而未下发的动作请求
     std::string blocked_action;
+    // 由 driver 执行的动作，以策略名为键列出可用的动作名
+    std::unordered_map<std::string, std::unordered_set<std::string>> driver_task_actions;
+    DriverTask driver_task;
+    uint64_t previous_interaction_sequence = 0;  // 最近一次见到的动作请求，非 RL 状态也记录
+    uint64_t task_request_sequence = 0;          // 最近一次由 driver 任务应答的请求
+    std::string reported_task_detail;
     // 规划器请求由 RL 状态内的跟踪策略处理；无法送达的请求在这里拒绝
     std::unordered_set<std::string> planner_policies;  // 配置了 policy_adapter.planners 的策略
     uint64_t previous_planner_sequence = 0;
+    uint64_t withheld_planner_sequence = 0;  // 因 driver 任务运行而未下发的规划器请求
     uint64_t blocked_planner_sequence = 0;
     std::string blocked_planner;
     std::string blocked_planner_detail;
@@ -391,13 +399,20 @@ public:
     // CurrentPlannerStatus() reports the rejection of a request that no
     // tracker policy can answer in the current state.
     void BlockUnhandledPlannerRequest() {
-        const auto &request = command.planner;
-        if (request.sequence == 0 || request.sequence == previous_planner_sequence ||
-            request.operation == robot_base::PlannerRequest::Operation::NONE) return;
+        const auto request = command.planner;
+        if (request.sequence == 0 || request.operation == robot_base::PlannerRequest::Operation::NONE) return;
+        // Control repeats the last command, so a withheld request is withheld every time.
+        if (request.sequence == withheld_planner_sequence) command.planner = {};
+        if (request.sequence == previous_planner_sequence) return;
         previous_planner_sequence = request.sequence;
         std::string detail;
         if (fsm.CurrentState() != StateName::RL) {
             detail = "planner requests are handled in the RL state";
+        } else if (driver_task.Running() &&
+            request.operation == robot_base::PlannerRequest::Operation::START) {
+            detail = "action " + driver_task.Action() + " is running";
+            withheld_planner_sequence = request.sequence;
+            command.planner = {};
         } else if (!planner_policies.count(active_policy)) {
             detail = "policy " + active_policy + " has no motion planner";
         }
@@ -419,7 +434,103 @@ public:
         return status;
     }
 
+    // Why the driver task cannot start now. Empty when it can.
+    std::string DriverTaskBlockReason(const std::string &action) const {
+        if (fsm.CurrentState() != StateName::RL) return "the robot is not in the RL state";
+        if (fault.latched) return "a fault is latched";
+        if (command.key != 0) return "a state change is requested";
+        if (!ActionEnabled(active_policy, action)) return EnvironmentDetail(action);
+        if (hot_switch_requested || waiting_prerequisite || !RequestedPolicyReady())
+            return "a policy switch is in progress";
+        if (DriverTask::Busy(PolicyInteractionStatus().phase)) return "another action is running";
+        using Phase = robot_base::PlannerStatus::Phase;
+        const auto planner = fsm.CurrentPlannerStatus().phase;
+        if (planner != Phase::IDLE && planner != Phase::READY && planner != Phase::FAILED)
+            return "a motion planner holds the reference";
+        return {};
+    }
+
+    // Takes the requests that belong to a driver task out of the command, so that no
+    // adapter answers the same sequence. Control repeats the last command every cycle.
+    void HandleDriverTaskRequest() {
+        using Operation = robot_base::InteractionRequest::Operation;
+        if (driver_task.Running()) {
+            command.vx = command.vy = command.wz = 0.0;
+            if (command.key == robot_base::kCommandStartReference) command.key = 0;
+        }
+        const auto request = command.interaction;
+        if (request.sequence == 0 || request.operation == Operation::NONE) return;
+        if (request.sequence == previous_interaction_sequence) {
+            if (request.sequence == task_request_sequence) command.interaction = {};
+            return;
+        }
+        previous_interaction_sequence = request.sequence;
+        const auto actions = driver_task_actions.find(active_policy);
+        const bool starts_task = request.operation == Operation::START &&
+            actions != driver_task_actions.end() && actions->second.count(request.action);
+        if (!driver_task.Running() && !starts_task) return;
+        task_request_sequence = request.sequence;
+        command.interaction = {};
+        if (driver_task.Running() && request.operation == Operation::CANCEL) {
+            driver_task.Cancel(request.sequence);
+            runtime_logging::Log(runtime_logging::Level::kInfo,
+                "action " + driver_task.Action() + " cancel requested", false);
+            return;
+        }
+        const std::string reason = driver_task.Running() ?
+            "action " + driver_task.Action() + " is running" : DriverTaskBlockReason(request.action);
+        if (!reason.empty()) {
+            driver_task.Reject(request);
+            runtime_logging::Log(runtime_logging::Level::kWarning,
+                "action request rejected: " + request.action + ": " + reason, false);
+            return;
+        }
+        driver_task.Start(request, active_policy);
+        reported_task_detail.clear();
+        command.vx = command.vy = command.wz = 0.0;
+        runtime_logging::Log(runtime_logging::Level::kInfo,
+            "action " + request.action + " requested from the driver", false);
+    }
+
+    // Runs after the state machine, so that no command carries a request out of RL.
+    void UpdateDriverTask(double dt) {
+        const bool was_running = driver_task.Running();
+        const std::string action = driver_task.Action();
+        if (fsm.CurrentState() != StateName::RL) {
+            if (was_running || !driver_task.GetStatus().action.empty()) driver_task.Abandon();
+        } else {
+            // The driver was verified with this policy only.
+            if (was_running && active_policy != driver_task.Policy()) driver_task.Withdraw();
+            driver_task.Update(sensor.task, sensor.task_detail, dt);
+        }
+        output.task = driver_task.Outgoing();
+        if (!was_running) return;
+        const auto &detail = driver_task.Detail();
+        const bool finished = driver_task.GetStatus().phase == DriverTask::Phase::FINISHED;
+        if (!driver_task.Running()) {
+            runtime_logging::Log(finished ? runtime_logging::Level::kInfo : runtime_logging::Level::kWarning,
+                "action " + action + (finished ? " finished" : " failed") +
+                    (detail.empty() ? "" : ": " + detail), false);
+        } else if (detail != reported_task_detail && !detail.empty()) {
+            runtime_logging::Log(runtime_logging::Level::kWarning,
+                "action " + action + " reports: " + detail, false);
+        }
+        reported_task_detail = detail;
+    }
+
     robot_base::InteractionStatus MergedInteractionStatus() const {
+        const auto policy = PolicyInteractionStatus();
+        const auto &task = driver_task.GetStatus();
+        if (driver_task.Running() && task.sequence != 0 && DriverTask::Busy(task.phase)) return task;
+        if (task.sequence <= policy.sequence) return policy;
+        if (!DriverTask::Busy(policy.phase)) return task;
+        auto status = policy;
+        status.sequence = task.sequence;
+        status.request_accepted = task.request_accepted;
+        return status;
+    }
+
+    robot_base::InteractionStatus PolicyInteractionStatus() const {
         auto status = action_owner.empty() ? fsm.CurrentInteractionStatus() : policy_action_status;
         if (blocked_action_sequence <= status.sequence) return status;
         using Phase = robot_base::InteractionStatus::Phase;
@@ -463,7 +574,7 @@ public:
         action_returning = false;
     }
 
-    void HandlePolicyAction(const robot_base::InteractionRequest &request) {
+    void HandlePolicyAction(const robot_base::InteractionRequest request) {
         if (action_owner.empty()) return;
         // The catalog owns these requests. Child adapters must not consume the
         // same sequence as an unrelated internal action request.
@@ -1172,6 +1283,10 @@ public:
                 }
                 action_environments[pname] = runtime_config::LoadActionEnvironments(
                     yaml_file, runtime_config::PolicyActionCatalog(yaml_file, pname));
+                for (const auto &task : runtime_config::LoadDriverTaskActions(yaml_file, pname)) {
+                    action_environments[pname][task.name] = task.environments;
+                    driver_task_actions[pname].insert(task.name);
+                }
                 return_policies[pname] = yaml_file.Read<std::string>(
                     "rl_policy.onnx_infer.policies." + pname + ".return_policy").value_or("");
                 const std::string base = "rl_policy.onnx_infer.policies." + pname + ".prerequisite";
@@ -1477,6 +1592,7 @@ void BehaviorManagerClass::Step(float control_dt, float rl_dt) {
     if (impl_->SeatEnabled()) {
         const bool still = current == StateName::RL && impl_->active_policy == "stand" &&
             impl_->RequestedPolicyReady() && !impl_->hot_switch_requested && !impl_->fault.latched &&
+            !impl_->driver_task.Running() &&
             impl_->command.vx == 0 && impl_->command.vy == 0 && impl_->command.wz == 0 &&
             impl_->MergedInteractionStatus().phase == robot_base::InteractionStatus::Phase::IDLE &&
             impl_->seat->Standing(impl_->sensor) && SeatPosture::Still(impl_->sensor);
@@ -1628,6 +1744,7 @@ void BehaviorManagerClass::Step(float control_dt, float rl_dt) {
         impl_->waiting_prerequisite = false;
         impl_->prerequisite_timer = 0.0;
     }
+    impl_->UpdateDriverTask(control_dt);
     impl_->prev_fsm_state = cur;
 }
 
@@ -1659,9 +1776,10 @@ void BehaviorManagerClass::SetCommand(const robot_base::Command &cmd, bool hmi_c
         cmd.key == 0 && cmd.switch_policy.empty() && cmd.vx == 0 && cmd.vy == 0 && cmd.wz == 0 &&
         impl_->fsm.CurrentState() == StateName::RL && !impl_->fault.latched)
         impl_->motion_rearm_sequence = 0;
+    impl_->HandleDriverTaskRequest();
     impl_->BlockUnavailableAction();
     impl_->BlockUnhandledPlannerRequest();
-    impl_->HandlePolicyAction(cmd.interaction);
+    impl_->HandlePolicyAction(impl_->command.interaction);
     // switch_policy 边沿检测：control_runtime 每帧把缓存 cmd 重复喂入，必须只在变化时响应
     const bool edge = cmd.switch_policy != impl_->prev_switch_policy ||
         cmd.policy_request_sequence != impl_->prev_policy_request_sequence;
@@ -1682,6 +1800,11 @@ void BehaviorManagerClass::SetCommand(const robot_base::Command &cmd, bool hmi_c
         impl_->policy_switch_status.phase = Phase::REJECTED;
         impl_->policy_switch_status.detail =
             "policy not selectable here; running switches require a common switch_group";
+        return;
+    }
+    if (impl_->driver_task.Running()) {
+        impl_->policy_switch_status.phase = Phase::REJECTED;
+        impl_->policy_switch_status.detail = "action " + impl_->driver_task.Action() + " is running; cancel it first";
         return;
     }
     if (!impl_->PolicyEnabled(cmd.switch_policy)) {

@@ -1128,6 +1128,18 @@ void TestEnvironment() {
         "      wave_model: {}\n"
         "walk_actions:\n  action_names: [stand, flip]\n  actions:\n"
         "    stand: {display_name: Stand}\n    flip: {display_name: Flip, enabled_in: [sim]}\n";
+    {
+        // Driver tasks follow the policy's own actions, on the listed policies only.
+        const auto with_task = root / "task.yaml";
+        std::filesystem::copy_file(path, with_task);
+        std::ofstream(with_task, std::ios::app) << "behavior_manager:\n  driver_tasks:\n    action_names: [pick]\n"
+            "    actions:\n      pick: {display_name: Pick, enabled_in: [sim], policies: [walk]}\n";
+        const auto loaded = LoadConfig(with_task.string());
+        assert(loaded.policies[0].actions.size() == 3 && loaded.policies[1].actions.size() == 1);
+        assert(loaded.policies[0].actions[2].key == "pick" && loaded.policies[0].actions[2].display_name == "Pick");
+        const auto environments = loaded.action_environments.at("walk").at("pick");
+        assert(environments.simulation && !environments.real);
+    }
     auto config = LoadConfig(path.string());
     std::filesystem::remove_all(root);
     assert(config.policies.size() == 2 && config.policies[0].actions.size() == 2);

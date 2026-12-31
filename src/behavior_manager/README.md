@@ -147,6 +147,8 @@ cd ~/spacemit_robot
 - `rl_policy.onnx_infer.policies.<name>.policy_adapter.encoder`（SONIC 可选）：配置独立 encoder 的 `model_path`、`runtime`、`latent_dim` 和 `observation_term`。每拍先编码参考，再将 latent 写入 decoder 的同名自定义观测项；decoder 的第一段放当前 latent，第二段放本体历史，不将 latent 混入历史。encoder 的接口为 `obs_dict` → `encoded_tokens`，decoder 仍由普通 `PolicyExecutor` 执行。未配置 encoder 时，`model_path` 须是 encoder 与 decoder 合并的单个模型。
 - `policy_adapter.encoder.layout`（SONIC 可选）：encoder 输入的排布，对应上游发布的两种 encoder。`release`（默认）依次为模式、多帧关节位置和速度、根部高度（置零）、当前帧朝向（置零）、多帧朝向，朝向相对机身；`v1_1` 不含根部高度，多帧朝向在前、当前帧朝向取其第 0 帧，朝向相对机器人航向。两种排布的其余字段置零，`release` 的输入维度比 `v1_1` 多 `future_frames + 1`。
 - `policy_adapter.encoder.latent_space`（SONIC 可选）：隐变量空间的标识。配置后该策略接受规划器发布的隐变量段，且只接受 `space` 相同的发布；未配置时拒绝。跟随隐变量段期间不运行 encoder，见 [`motion_planner/README.md`](motion_planner/README.md#隐变量段)。
+- `policy_adapter.applied_reference`（SONIC 可选，仅仿真后端）：执行端接管上肢时，把 `allowed_joints` 中被接管关节的参考换成实际下发的目标，参考速度取零，接管和交还各用 0.25 s 过渡。`enabled` 默认 `false`，`allowed_joints` 只接受头部和双臂关节，`action_joint_index` 须包含全部关节。`action_scale` 为 0 的关节在观测中按默认位置、零速度给出，历史动作须改用观测项 `applied_action`，其中这些关节为 0。策略的动作不变。
+- `behavior_manager.driver_tasks`（可选）：登记由 driver 执行的动作，见[由 driver 执行的动作](#由-driver-执行的动作)。
 - 附属关节目标：策略适配器的 `AuxiliaryTargets()` 给出目标时，`StateRL` 把它写入 `ControlOutput.aux_target_pos`，随控制指令下发；离开 RL 后该字段为空。SONIC 在仿真中准备需要附属关节的规划器时先发送默认目标，收到反馈后启动。支持换装的仿真场景在目标撤销且工具脱离接触后卸下工具。
 - SONIC encoder 和 `sonic_planner` 规划器的 `runtime` 与策略执行器共用推理配置。CPU ONNX 可用 `worker_sched`、`worker_priority` 显式指定模型工作线程的调度，`affinity` 指定工作线程核心；调用线程仍由 `robot_base.threads` 配置。后台加载模型时，工作线程不会自动继承后来启动的 RL 调用线程的优先级。
 - `rl_policy.onnx_infer.policies.<name>.policy_adapter.planners`（SONIC / SuperMimic / BFM-Zero 可选，需同时配置 `catalog`）：该策略可用的参考动作规划器，名字对应 YAML 根节点 `motion_planners` 下的登记。进入 RL 后由操作端启动、停止；`policy_adapter.auto_planner` 可指定进入 RL 后自动启动的实时规划器。未启动规划器时策略按 `catalog` 的待命参考和目录动作运行。规划器的类别、登记字段、运行阶段和新增规划器类型的方法见 [`motion_planner/README.md`](motion_planner/README.md)。
@@ -200,6 +202,28 @@ rl_policy:
 
 `CurrentPolicyName()` 返回实际执行策略，`CurrentPolicySelectionName()` 返回用户选择的入口。
 HMI 用入口名保持模式选择，并通过 interaction 显示动作；模型参数和推理日志对应实际执行策略。
+
+### 由 driver 执行的动作
+
+抓放这类动作由 driver 规划和执行，策略只负责站立。BehaviorManager 负责触发、取消和状态上报，
+不依赖策略类型，没有 `policy_adapter` 的策略也能使用：
+
+```yaml
+behavior_manager:
+  driver_tasks:
+    action_names: [pick_place]
+    actions:
+      pick_place:
+        display_name: 双臂抓放
+        enabled_in: [sim]
+        policies: [sonic]
+```
+
+- `policies` 必填，只列已经验证能在手臂被接管时站稳的策略，目前只验证过 `sonic`。操作端只在这些策略下显示该动作。动作名不能与策略自己的动作重复。
+- 动作只在 RL 中启动，要求没有其他动作、策略切换或规划器在运行。请求经 `ControlCmd.task` 发给 driver，driver 用 `RobotData.task` 应答，1 秒内没有应答则拒绝。
+- 运行期间速度指令清零，拒绝其他动作、策略切换、规划器启动和坐下。被 driver 接管的关节由 `external_joint_mask` 标出，开始交还时即清除，目标随后平滑过渡到策略的目标。
+- 策略应当知道手臂实际在做什么。`sonic` 用 `applied_reference` 把参考换成 driver 下发的目标。其他策略只能从关节反馈看到变化。
+- 取消后怎样收尾由 driver 决定，收尾期间动作仍算运行中。退出 RL 立即结束动作。结果显示 5 秒后恢复为 IDLE。
 
 ### 状态机流程
 

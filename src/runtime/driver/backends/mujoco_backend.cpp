@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <thread>
 #include <type_traits>
@@ -36,6 +37,14 @@
 #include "mujoco_scene_task.h"
 #endif
 #include "mujoco_sim.h"
+#ifdef HAS_VISUAL_GRASP
+#include <time.h>
+
+#include <chrono>
+#include <sstream>
+
+#include "mujoco_visual_grasp.h"
+#endif
 
 #include <algorithm>
 #include "robot_base.h"
@@ -102,8 +111,8 @@ public:
         }
         for (const auto &[address, config] : bindings)
             depths_.push_back(std::make_unique<perception::MujocoDepthPublisher>(address, config));
-        for (auto &camera : perception::LoadSimCameras(yaml_file))
-            colors_.push_back(std::make_unique<perception::MujocoCameraPublisher>(std::move(camera)));
+        for (const auto &camera : perception::LoadSimCameras(yaml_file))
+            colors_[camera.name] = std::make_unique<perception::MujocoCameraPublisher>(camera);
         prepared_ = !HasCameras();
     }
     bool HasCameras() const { return !depths_.empty() || !colors_.empty(); }
@@ -112,7 +121,7 @@ public:
     void Prepare(const void *model) {
         if (prepared_) return;
         for (const auto &depth : depths_) depth->Prepare(model);
-        for (const auto &color : colors_) color->Prepare(model);
+        for (const auto &[name, color] : colors_) color->Prepare(model);
         prepared_ = true;
     }
     bool Prepared() const { return prepared_; }
@@ -120,13 +129,18 @@ public:
     void Observe(const mujoco_sim::SimState &state, const mujoco_sim::ObserveFrame &frame) {
         Prepare(frame.model);
         for (const auto &depth : depths_) depth->Observe(state.time, frame.data, frame.geom_alpha);
-        for (const auto &color : colors_) color->Observe(state.time, frame.model, frame.data, frame.geom_alpha);
+        for (const auto &[name, color] : colors_) color->Observe(state.time, frame.model, frame.data, frame.geom_alpha);
         task_.Observe(state.time, frame.model, frame.data);
+    }
+    // The newest frame of a camera with depth, see MujocoCameraPublisher::Latest.
+    bool Latest(const std::string &camera, std::uint64_t after, perception::RgbdFrame *frame) const {
+        const auto found = colors_.find(camera);
+        return found != colors_.end() && found->second->Latest(after, frame);
     }
 private:
     std::vector<std::unique_ptr<perception::MujocoDepthPublisher>> depths_;
     bool prepared_ = false;
-    std::vector<std::unique_ptr<perception::MujocoCameraPublisher>> colors_;
+    std::map<std::string, std::unique_ptr<perception::MujocoCameraPublisher>> colors_;  // By stream name.
     perception::MujocoSceneTask task_;  // Idle unless the scene model declares a task.
 };
 
@@ -155,6 +169,11 @@ public:
         active_->Observe(state, frame);
         goals_ = active_->Goals();
         preparing_ = false;
+    }
+    // Physics thread only. There are no frames while the cameras move to another scene.
+    bool Latest(const std::string &camera, std::uint64_t after, perception::RgbdFrame *frame) {
+        std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+        return lock && active_generation_ == generation_ && active_ && active_->Latest(camera, after, frame);
     }
 private:
     void Work() {
@@ -203,6 +222,235 @@ private:
     std::thread worker_;
 };
 
+#endif
+
+
+#ifdef HAS_VISUAL_GRASP
+// Runs the pick-and-place task on the physics thread when the controller asks for it. The task
+// replaces the arm, neck and gripper targets of the active RL policy, whichever one that is, and
+// reads one of the scene cameras.
+class GraspTask {
+public:
+    GraspTask(const robot_base::YamlFile &yaml, SceneInputs &inputs)
+        : config_(LoadConfig(yaml)), inputs_(inputs), camera_(LoadName(yaml, "camera", "ego_view")),
+            requests_(LoadName(yaml, "action", "pick_place")) {
+        visual_grasp::ValidateConfig(config_);
+        // The task and its planners keep the model that is loaded at the start.
+        if (yaml.Contains("simulation.mujoco.scene_files[0]"))
+            throw std::runtime_error("visual_grasp cannot switch scenes, remove simulation.mujoco.scene_files");
+        const auto cameras = perception::LoadSimCameras(yaml);
+        if (std::none_of(cameras.begin(), cameras.end(),
+                [this](const auto &camera) { return camera.name == camera_ && camera.depth; }))
+            throw std::runtime_error("visual_grasp needs a camera named " + camera_ +
+                " with depth: true in simulation.mujoco.cameras");
+    }
+    // The first draw uploads the scene, so the state stream starts after it.
+    bool Ready() const { return ready_; }
+    void Observe(const mujoco_sim::ObserveFrame &frame) {
+        if (!task_) {
+            task_ = std::make_unique<visual_grasp::MujocoVisualGrasp>(config_, static_cast<const mjModel *>(frame.model),
+                [this](std::uint64_t after, perception::RgbdFrame *out) { return inputs_.Latest(camera_, after, out); });
+        }
+        data_ = static_cast<const mjData *>(frame.data);
+        if (!ready_) {
+            perception::RgbdFrame first;
+            ready_ = inputs_.Latest(camera_, 0, &first);
+        }
+    }
+    // Reports the targets of the previous step, which the simulator has applied.
+    void UpdateState(robot_base::RobotData *state) const {
+        state->external_joint_mask = mask_;
+        if (mask_) state->applied_target_pos = applied_;
+        state->task = requests_.GetAnswer();
+        state->task_detail = requests_.GetDetail();
+    }
+    // The controller latches a fault when states stop for longer than its timeout. The thread
+    // CPU time tells a slow computation from a thread that was waiting for a core.
+    void StatePublished(double time) {
+        const auto now = std::chrono::steady_clock::now();
+        timespec used{};
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &used);
+        const double cpu_ms = used.tv_sec * 1e3 + used.tv_nsec * 1e-6;
+        const double gap_ms = std::chrono::duration<double, std::milli>(now - published_at_).count();
+        if (published_ && gap_ms > 30.0) {
+            runtime_logging::Log(runtime_logging::Level::kWarning,
+                "state publication gap: sim_time_s=" + std::to_string(time) + " wall_ms=" + std::to_string(gap_ms) +
+                " thread_cpu_ms=" + std::to_string(cpu_ms - published_cpu_ms_) +
+                " grasp_update_ms=" + std::to_string(update_ms_));
+        }
+        published_ = true;
+        published_at_ = now;
+        published_cpu_ms_ = cpu_ms;
+        update_ms_ = 0.0;
+    }
+    robot_base::ControlCmd Apply(double time, const robot_base::ControlCmd &command) {
+        const bool rl = command.mode == robot_base::ControlMode::RL;
+        if (command.mode != mode_) {
+            task_->Reset();
+            requests_.Reset();
+            mode_ = command.mode;
+        }
+        auto effective = command;
+        if (rl) {
+            requests_.Handle(time, command.task, task_.get());
+            const auto begin = std::chrono::steady_clock::now();
+            task_->Update(time, command, data_, &effective);
+            update_ms_ += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - begin).count();
+            if (!task_->GetAuxiliaryTargetPos().empty()) effective.aux_target_pos = task_->GetAuxiliaryTargetPos();
+            Record(time);
+            requests_.Report(*task_);
+        }
+        mask_ = task_->TakeoverMask();
+        // The pose that the arms hold. The offset below only balances their weight and the payload.
+        applied_ = effective.target_pos;
+        // The simulator only takes PD targets. An offset of torque / kp adds the same torque.
+        for (std::size_t i = 0; i < effective.target_torque.size(); ++i) {
+            if (effective.target_torque[i] == 0.0) continue;
+            if (!(effective.kp.at(i) > 0.0)) throw std::runtime_error("visual_grasp needs a positive kp on held joints");
+            effective.target_pos.at(i) += effective.target_torque[i] / effective.kp[i];
+            effective.target_torque[i] = 0.0;
+        }
+        return effective;
+    }
+
+private:
+    static std::string LoadName(const robot_base::YamlFile &yaml, const std::string &name, const char *fallback) {
+        const std::string key = "simulation.mujoco.visual_grasp." + name;
+        const auto value = yaml.Read<std::string>(key);
+        if (value ? value->empty() : yaml.Contains(key)) throw std::runtime_error("invalid value of " + key);
+        return value.value_or(fallback);
+    }
+    static visual_grasp::Config LoadConfig(const robot_base::YamlFile &yaml) {
+        visual_grasp::Config config;
+        const std::string root = "simulation.mujoco.visual_grasp.";
+        const auto read = [&](const char *key, auto *value) {
+            using Value = std::decay_t<decltype(*value)>;
+            const auto loaded = yaml.Read<Value>(root + key);
+            if (loaded) *value = *loaded;
+            else if (yaml.Contains(root + key)) throw std::runtime_error("invalid value of " + root + key);
+        };
+        read("min_depth_m", &config.min_depth_m);
+        read("table_top_z", &config.table_top_z);
+        read("placement_surface_z", &config.placement_surface_z);
+        read("object_height_m", &config.object_height_m);
+        read("payload_mass_kg", &config.payload_mass_kg);
+        read("approach_height_m", &config.approach_height_m);
+        read("grasp_height_m", &config.grasp_height_m);
+        read("lift_height_m", &config.lift_height_m);
+        read("lift_success_height_m", &config.lift_success_height_m);
+        read("minimum_clearance_m", &config.minimum_clearance_m);
+        read("grasp_clearance_m", &config.grasp_clearance_m);
+        read("close_target", &config.close_target);
+        read("open_target", &config.open_target);
+        read("target_age_limit_s", &config.target_age_limit_s);
+        read("head_target_age_limit_s", &config.head_target_age_limit_s);
+        read("align_target_age_limit_s", &config.align_target_age_limit_s);
+        read("image_center_tolerance_px", &config.image_center_tolerance_px);
+        read("head_align_gain", &config.head_align_gain);
+        read("arm_kp", &config.arm_kp);
+        read("arm_kd", &config.arm_kd);
+        read("joint_speed_rad_s", &config.joint_speed_rad_s);
+        read("clear_table_speed_rad_s", &config.clear_table_speed_rad_s);
+        read("cruise_accel_rad_s2", &config.cruise_accel_rad_s2);
+        read("approach_step_m", &config.approach_step_m);
+        read("lower_step_m", &config.lower_step_m);
+        read("readiness_tolerance_m", &config.readiness_tolerance_m);
+        read("release_tcp_speed_limit_m_s", &config.release_tcp_speed_limit_m_s);
+        read("release_motion_wait_s", &config.release_motion_wait_s);
+        read("control_period_s", &config.control_period_s);
+        read("phase_timeout_s", &config.phase_timeout_s);
+        read("planner_timeout_s", &config.planner_timeout_s);
+        read("route_planner_timeout_s", &config.route_planner_timeout_s);
+        return config;
+    }
+    void Record(double time) {
+        const auto &s = task_->GetStatus();
+        if (s.release_motion_waived && !waived_) {
+            runtime_logging::Log(runtime_logging::Level::kWarning,
+                "visual_grasp released without a slow moment: tcp_speed_m_s=" +
+                std::to_string(s.release_tcp_speed_m_s));
+        }
+        waived_ = s.release_motion_waived;
+        if (s.phase != phase_) {
+            phase_ = s.phase;
+            runtime_logging::Log(s.phase == visual_grasp::Phase::ABORT ?
+                runtime_logging::Level::kWarning : runtime_logging::Level::kInfo,
+                std::string("visual_grasp phase=") + visual_grasp::PhaseName(s.phase) +
+                " time_s=" + std::to_string(time) + " arm=" + s.active_arm + " object=" + s.task_object +
+                " completed=" + std::to_string(s.completed) +
+                " already_placed=" + std::to_string(s.already_placed) +
+                (s.cancelled ? " cancelled" : "") + (s.reason.empty() ? "" : " reason=" + s.reason));
+        }
+        if (time - logged_at_ < 0.033) return;
+        logged_at_ = time;
+        const char *phase = visual_grasp::PhaseName(s.phase);
+        std::ostringstream camera;
+        camera << time << ',' << phase << ',' << s.frame_sequence << ',' << s.target_valid << ',' << s.target_age_s
+            << ',' << s.target_error_px << ',' << s.target_depth_pixels << ',' << s.target_fit_error_px
+            << ',' << s.target_partial;
+        runtime_logging::RecordCsv("head_rgbd",
+            "sim_time_s,phase,sequence,valid,age_s,alignment_error_px,depth_pixels,fit_error_px,"
+            "partial_prior_corroboration", camera.str());
+        const auto point = [](const std::array<double, 3> &p) {
+            std::ostringstream out;
+            out << p[0] << ',' << p[1] << ',' << p[2];
+            return out.str();
+        };
+        std::ostringstream row;
+        row << time << ',' << phase << ',' << s.reason << ',' << s.active_arm << ',' << s.task_object
+            << ',' << s.task_slot << ',' << s.completed << ',' << s.frame_sequence << ',' << s.target_valid
+            << ',' << s.target_age_s << ',' << s.target_locked << ',' << s.alignment_frames
+            << ',' << point(s.target_world) << ',' << point(s.observed_object)
+            << ',' << s.source_object_ready << ',' << point(s.source_object) << ',' << point(s.held_object_in_tcp)
+            << ',' << s.head_error_u_px << ',' << s.head_error_v_px << ',' << s.head_yaw_rad << ',' << s.head_pitch_rad
+            << ',' << s.gripper_close << ',' << s.contact << ',' << s.bilateral_contact << ',' << s.tcp_z
+            << ',' << s.gripper_lowest_z << ',' << s.clearance_m << ',' << s.arm_speed_rad_s
+            << ',' << s.endpoint_settled_s << ',' << s.endpoint_residual_s << ',' << s.payload_ff_max_nm
+            << ',' << s.path_reached << ',' << s.path_waypoints << ',' << s.path_index << ',' << s.close_block_reason
+            << ',' << s.place_locked << ',' << s.place_visible << ',' << point(s.place_world) << ',' << s.place_error_m
+            << ',' << s.placement_yaw_rad << ',' << s.release_tcp_z << ',' << s.release_tcp_speed_m_s
+            << ',' << s.release_motion_waived << ',' << s.release_block_reason << ',' << s.planning
+            << ',' << s.planning_ms << ',' << s.ik_residual_m << ',' << s.route_ik_residual_m
+            << ',' << s.route_angle_residual_rad << ',' << s.grasp_candidate << ',' << s.plans_submitted
+            << ',' << s.endpoint_replans << ',' << s.compute_ms;
+        runtime_logging::RecordCsv("visual_grasp",
+            "sim_time_s,phase,reason,active_arm,task_object,"
+            "task_slot,sorting_completed,frame_sequence,visible,"
+            "camera_age_s,target_locked,alignment_frames,"
+            "target_x,target_y,target_z,observed_object_x,observed_object_y,observed_object_z,"
+            "source_object_ready,source_object_x,source_object_y,source_object_z,"
+            "held_local_x,held_local_y,held_local_z,"
+            "head_error_u_px,head_error_v_px,head_yaw_rad,head_pitch_rad,"
+            "gripper_close,contact,bilateral_contact,tcp_z,"
+            "gripper_lowest_z,clearance_m,arm_speed_rad_s,"
+            "endpoint_settled_s,endpoint_residual_s,payload_ff_max_nm,"
+            "path_reached,path_waypoints,path_index,close_block_reason,"
+            "place_locked,place_visible,place_x,place_y,place_z,place_error_m,"
+            "placement_yaw_rad,release_tcp_z,release_tcp_speed_m_s,"
+            "release_motion_waived,release_block_reason,planning,"
+            "planning_ms,ik_residual_m,route_ik_residual_m,"
+            "route_angle_residual_rad,grasp_candidate,plans_submitted,"
+            "endpoint_replans,compute_ms", row.str());
+    }
+
+    visual_grasp::Config config_;
+    SceneInputs &inputs_;
+    std::string camera_;
+    bool ready_ = false;
+    visual_grasp::GraspRequests requests_;
+    std::unique_ptr<visual_grasp::MujocoVisualGrasp> task_;
+    const mjData *data_ = nullptr;
+    robot_base::ControlMode mode_ = robot_base::ControlMode::POWER_OFF;
+    std::uint64_t mask_ = 0;
+    std::vector<double> applied_;
+    visual_grasp::Phase phase_ = visual_grasp::Phase::IDLE;
+    bool waived_ = false;
+    double logged_at_ = -1.0;
+    bool published_ = false;
+    std::chrono::steady_clock::time_point published_at_;
+    double published_cpu_ms_ = 0.0, update_ms_ = 0.0;
+};
 #endif
 
 // Older simulator builds can still run ordinary scenes. Never start a seated
@@ -284,9 +532,25 @@ public:
             simulator_->SetOverlayCallback([this](void *view) { terrain_->Draw(view); });
         }
 #endif
+        const bool grasp = yaml_file.Read<bool>("simulation.mujoco.visual_grasp.enabled").value_or(false);
+#ifdef HAS_VISUAL_GRASP
+        if (grasp) {
+            const std::vector<std::string> grippers = {"left_gripper_actuator", "right_gripper_actuator"};
+            if (auxiliary.names != grippers) {
+                throw std::runtime_error(
+                    "visual_grasp needs robot_base.auxiliary_joints left_gripper_actuator, right_gripper_actuator");
+            }
+            grasp_ = std::make_unique<GraspTask>(yaml_file, *inputs_);
+        }
+#else
+        if (grasp) throw std::runtime_error("visual_grasp needs a build with HUMANOID_ENABLE_VISUAL_GRASP");
+#endif
 #if defined(HAS_SIM_DEPTH) || defined(HAS_SIM_TERRAIN)
         // The simulator has one observer. Terrain follows the live model while cameras rebind asynchronously.
         simulator_->SetObserveCallback([this](const auto &state, auto frame) {
+#ifdef HAS_VISUAL_GRASP
+            if (grasp_) grasp_->Observe(frame);
+#endif
             // The view layout stays constant across tool exchanges. Sensor publishers
             // cache body/geometry IDs and own private copies of this model.
             if (frame.visual_model) {
@@ -315,6 +579,9 @@ public:
                 // the live model; finish camera allocation before starting the state stream.
                 if (inputs_->Preparing()) return std::nullopt;
 #endif
+#ifdef HAS_VISUAL_GRASP
+                if (grasp_ && !grasp_->Ready()) return std::nullopt;
+#endif
                 robot_base::RobotData state;
                 state.num_dof = sim_state.num_dof;
                 state.joint_pos = sim_state.joint_pos;
@@ -336,10 +603,16 @@ public:
                 state.sim_goals = inputs_->Goals();
 #endif
                 state.environment = robot_base::RuntimeEnvironment::SIMULATION;
+#ifdef HAS_VISUAL_GRASP
+                if (grasp_) grasp_->UpdateState(&state);
+#endif
                 if (!publish_state(state, {})) {
                     throw std::runtime_error("failed to publish MuJoCo state");
                 }
-                const auto command = receive_command();
+#ifdef HAS_VISUAL_GRASP
+                if (grasp_) grasp_->StatePublished(state.time);
+#endif
+                auto command = receive_command();
                 if (!command) return std::nullopt;
 
                 if (command->actuation_mode != robot_base::ActuationMode::HYBRID &&
@@ -373,6 +646,9 @@ public:
                     last_mode = command->mode;
                 }
 
+#ifdef HAS_VISUAL_GRASP
+                if (grasp_) command = grasp_->Apply(sim_state.time, *command);
+#endif
                 mujoco_sim::SimControl control;
                 control.enable = command->enable;
                 control.target_pos = command->target_pos;
@@ -392,6 +668,10 @@ public:
             should_continue);
         return 0;
     }
+#ifdef HAS_VISUAL_GRASP
+    // The planner threads read the simulator's model, which is destroyed first.
+    ~MujocoBackend() override { grasp_.reset(); }
+#endif
 
 private:
 #ifdef HAS_SIM_TERRAIN
@@ -399,6 +679,9 @@ private:
 #endif
 #ifdef HAS_SIM_DEPTH
     std::unique_ptr<SceneInputs> inputs_;
+#endif
+#ifdef HAS_VISUAL_GRASP
+    std::unique_ptr<GraspTask> grasp_;
 #endif
     // Destroy the simulator and its render callbacks before their publishers.
     void (*release_support_)(mujoco_sim::Simulator &) = nullptr;

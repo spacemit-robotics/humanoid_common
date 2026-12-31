@@ -51,6 +51,7 @@ target_link_libraries(humanoid_motion_reference PUBLIC nlohmann_json::nlohmann_j
 install(TARGETS humanoid_motion_reference LIBRARY DESTINATION lib)
 
 option(HUMANOID_ENABLE_PERCEPTION "Build ZMQ perceptive locomotion" ON)
+option(HUMANOID_ENABLE_VISUAL_GRASP "Build the MuJoCo head RGB-D pick and place task (x86 only)" OFF)
 option(HUMANOID_ENABLE_BRAIN "Build brain sessions and motion planner" ${HUMANOID_ENABLE_PERCEPTION})
 if(HUMANOID_ENABLE_BRAIN OR HUMANOID_ENABLE_PERCEPTION)
     find_package(PkgConfig REQUIRED)
@@ -474,6 +475,12 @@ install(FILES clients/android/app/build/outputs/operator/SpacemiT-Operator.meta
     DESTINATION share/humanoid_common/operator_web/downloads OPTIONAL)
 install(SCRIPT clients/android/tools/attach_update.cmake)
 
+# 放在后端判断之外，没有找到任何后端时也要报错
+if(HUMANOID_ENABLE_VISUAL_GRASP AND NOT (HUMANOID_ENABLE_PERCEPTION AND BUILD_MUJOCO_BACKEND AND _x86))
+    message(FATAL_ERROR
+        "HUMANOID_ENABLE_VISUAL_GRASP needs HUMANOID_ENABLE_PERCEPTION, the MuJoCo backend and an x86 host")
+endif()
+
 # driver_runtime（按 YAML 选择已编译的 MuJoCo / whole_body backend）
 if(BUILD_MUJOCO_BACKEND OR BUILD_WHOLE_BODY_BACKEND)
     set(DRIVER_RUNTIME_SOURCES
@@ -524,6 +531,36 @@ if(BUILD_MUJOCO_BACKEND OR BUILD_WHOLE_BODY_BACKEND)
             src/perception/rgb/mujoco_camera_publisher.cpp src/perception/mujoco_scene_task.cpp)
         target_link_libraries(driver_runtime PRIVATE PkgConfig::EGL)
         target_compile_definitions(driver_runtime PRIVATE HAS_SIM_DEPTH)
+    endif()
+    if(HUMANOID_ENABLE_VISUAL_GRASP)
+        pkg_check_modules(OMPL REQUIRED IMPORTED_TARGET ompl)
+        # ompl.pc may export an older -std flag than this project uses.
+        get_target_property(_ompl_options PkgConfig::OMPL INTERFACE_COMPILE_OPTIONS)
+        if(_ompl_options)
+            list(FILTER _ompl_options EXCLUDE REGEX "^-std=")
+            set_property(TARGET PkgConfig::OMPL PROPERTY INTERFACE_COMPILE_OPTIONS "${_ompl_options}")
+        endif()
+        find_path(GRASP_PROXSUITE_INCLUDE_DIR proxsuite/proxqp/dense/dense.hpp)
+        if(NOT GRASP_PROXSUITE_INCLUDE_DIR)
+            message(FATAL_ERROR "ProxSuite headers not found, set GRASP_PROXSUITE_INCLUDE_DIR")
+        endif()
+        add_library(visual_grasp STATIC
+            src/runtime/driver/grasp/arm_tracking_qp.cpp
+            src/runtime/driver/grasp/grasp_policy.cpp
+            src/runtime/driver/grasp/head_rgbd.cpp
+            src/runtime/driver/grasp/mujoco_grasp_kinematics.cpp
+            src/runtime/driver/grasp/mujoco_visual_grasp.cpp
+            src/runtime/driver/grasp/ompl_arm_planner.cpp
+            src/runtime/driver/grasp/ompl_grasp_worker.cpp
+            src/runtime/driver/grasp/sorting_task.cpp
+            src/runtime/driver/grasp/visual_grasp_core.cpp)
+        target_include_directories(visual_grasp PUBLIC
+            src/runtime/driver/grasp src/perception/rgb ${MUJOCO_SIM_INCLUDE_DIR} ${MUJOCO_INCLUDE_DIR})
+        target_include_directories(visual_grasp SYSTEM PRIVATE ${GRASP_PROXSUITE_INCLUDE_DIR})
+        target_link_libraries(visual_grasp PUBLIC robot_base Eigen3::Eigen PkgConfig::OMPL Threads::Threads
+            ${MUJOCO_SIM_LIB} ${MUJOCO_LIB})
+        target_link_libraries(driver_runtime PRIVATE visual_grasp)
+        target_compile_definitions(driver_runtime PRIVATE HAS_VISUAL_GRASP)
     endif()
 
     target_include_directories(driver_runtime PRIVATE
@@ -890,6 +927,22 @@ if(BUILD_TESTS)
             ${CMAKE_CURRENT_SOURCE_DIR}/example/behavior_manager/config_example.yaml)
         set_tests_properties(hardware_recovery PROPERTIES TIMEOUT 15)
     endif()
+    if(TARGET visual_grasp)
+        foreach(_grasp_test visual_grasp_core sorting_task head_rgbd grasp_policy arm_path)
+            add_executable(test_${_grasp_test} example/driver_runtime/test_${_grasp_test}.cpp)
+            target_link_libraries(test_${_grasp_test} PRIVATE visual_grasp)
+            add_test(NAME ${_grasp_test} COMMAND test_${_grasp_test})
+            set_tests_properties(${_grasp_test} PROPERTIES TIMEOUT 30)
+        endforeach()
+        # These load the robot scene and are skipped when humanoid_linglong is absent.
+        foreach(_grasp_test arm_tracking_qp grasp_planner visual_grasp)
+            add_executable(test_${_grasp_test} example/driver_runtime/test_${_grasp_test}.cpp)
+            target_link_libraries(test_${_grasp_test} PRIVATE visual_grasp ${CMAKE_DL_LIBS})
+            add_test(NAME ${_grasp_test} COMMAND test_${_grasp_test}
+                ${CMAKE_CURRENT_SOURCE_DIR}/../humanoid_linglong)
+            set_tests_properties(${_grasp_test} PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
+        endforeach()
+    endif()
     if(TARGET driver_runtime)
         add_test(NAME driver_cli_help COMMAND driver_runtime --help)
         add_test(NAME driver_cli_missing_backend
@@ -929,6 +982,12 @@ if(BUILD_RL)
 
     if(BUILD_TESTS)
         add_test(NAME policy_adapter COMMAND test_policy_adapter)
+        add_executable(test_sonic_takeover example/behavior_manager/test_sonic_takeover.cpp)
+        target_include_directories(test_sonic_takeover PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/behavior_manager)
+        target_link_libraries(test_sonic_takeover PRIVATE behavior_manager robot_base)
+        add_test(NAME sonic_takeover COMMAND test_sonic_takeover)
         add_executable(test_motion_planner example/behavior_manager/test_motion_planner.cpp)
         target_include_directories(test_motion_planner PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -992,7 +1051,8 @@ if(BUILD_RL)
 
         add_executable(test_policy_switch
             example/behavior_manager/test_policy_switch.cpp)
-        target_include_directories(test_policy_switch PRIVATE src/transport/transport_executor)
+        target_include_directories(test_policy_switch PRIVATE
+            src/transport/transport_executor src/behavior_manager)
         target_link_libraries(test_policy_switch PRIVATE behavior_manager robot_base)
         add_test(NAME policy_switch COMMAND test_policy_switch)
         set_tests_properties(policy_switch PROPERTIES TIMEOUT 30)

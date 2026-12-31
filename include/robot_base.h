@@ -194,6 +194,42 @@ struct AuxiliaryJoints {
 };
 
 /**
+ * @brief RL 或 TRAJECTORY 状态的交互动作请求
+ */
+struct InteractionRequest {
+    enum class Operation : uint8_t {
+        NONE = 0,
+        START = 1,
+        CANCEL = 2,
+    };
+
+    uint64_t sequence = 0;  ///< 请求序号；Control 对相同序号只处理一次
+    Operation operation = Operation::NONE;
+    std::string action;     ///< START 对应的 YAML 动作名
+};
+
+/**
+ * @brief RL 或 TRAJECTORY 状态的交互动作执行状态
+ */
+struct InteractionStatus {
+    enum class Phase : uint8_t {
+        IDLE = 0,
+        BLEND_IN = 1,
+        PLAYING = 2,
+        HOLDING = 3,
+        BLEND_OUT = 4,
+        FINISHED = 5,
+        REJECTED = 6,
+    };
+
+    uint64_t sequence = 0;  ///< 最近一次已处理请求的序号
+    bool request_accepted = false;  ///< 最近一次请求是否被执行器接受
+    Phase phase = Phase::IDLE;
+    float progress = 0.0f;  ///< 播放进度 [0, 1]
+    std::string action;
+};
+
+/**
  * @brief 机器人基础状态
  *
  * 统一的数据结构，用于在各模块间传递机器人状态。
@@ -228,6 +264,19 @@ struct RobotData {
     // 顺序同 robot_base.auxiliary_joints.names；当前后端不提供附属关节时为空。
     std::vector<double> aux_joint_pos;      // 附属关节位置 (rad)
     std::vector<double> aux_joint_vel;      // 附属关节速度 (rad/s)
+
+    // ==================== 外部关节接管 ====================
+    // 执行端临时接管部分关节时按位置位，策略据此得知目标不再由自己下发。0 表示没有接管或已开始交还。
+    // 交还时先清零，再把目标平滑过渡到策略的目标：过渡中的目标含有策略自己的输出，不能再作为它的参考。
+    uint64_t external_joint_mask = 0;
+    // 执行端下发的关节目标 (rad)，不是关节测量值；掩码非零时大小 = num_dof，否则为空。
+    // 后端用位置偏移实现前馈力矩时，这里不含该偏移。偏移只抵消重力和负载，关节仍停在这里给出的目标处。
+    std::vector<double> applied_target_pos;
+
+    // ==================== 执行端任务 ====================
+    // 对 ControlCmd::task 的应答，序号与请求一致；没有任务或后端不支持任务时为默认值。
+    InteractionStatus task;
+    std::string task_detail;  // 任务中止或拒绝的原因，仅用于日志
 
     // ==================== 时间戳 ====================
     double time = 0.0;  // 时间戳 (s)
@@ -310,21 +359,6 @@ void RpyToQuat(const std::array<double, 3> &rpy, std::array<double, 4> &quat);
  */
 void NormalizeQuat(std::array<double, 4> &quat);
 
-/**
- * @brief RL 或 TRAJECTORY 状态的交互动作请求
- */
-struct InteractionRequest {
-    enum class Operation : uint8_t {
-        NONE = 0,
-        START = 1,
-        CANCEL = 2,
-    };
-
-    uint64_t sequence = 0;  ///< 请求序号；Control 对相同序号只处理一次
-    Operation operation = Operation::NONE;
-    std::string action;     ///< START 对应的 YAML 动作名
-};
-
 /** @brief PlannerRequest::argument 的最大字节数（不含结尾符） */
 constexpr std::size_t kPlannerArgumentMaxLength = 255;
 
@@ -379,27 +413,6 @@ struct Command {
     PlannerRequest planner;
     uint64_t motion_rearm_sequence = 0;  ///< Confirms neutral input for the reported velocity interlock.
     uint32_t seat_request_sequence = 0;  ///< 发起坐姿请求时的控制状态包序号；零键带回已结束请求的序号
-};
-
-/**
- * @brief RL 或 TRAJECTORY 状态的交互动作执行状态
- */
-struct InteractionStatus {
-    enum class Phase : uint8_t {
-        IDLE = 0,
-        BLEND_IN = 1,
-        PLAYING = 2,
-        HOLDING = 3,
-        BLEND_OUT = 4,
-        FINISHED = 5,
-        REJECTED = 6,
-    };
-
-    uint64_t sequence = 0;  ///< 最近一次已处理请求的序号
-    bool request_accepted = false;  ///< 最近一次请求是否被执行器接受
-    Phase phase = Phase::IDLE;
-    float progress = 0.0f;  ///< 播放进度 [0, 1]
-    std::string action;
 };
 
 /**
@@ -554,6 +567,9 @@ struct ControlCmd {
     /// 附属关节目标位置 (rad)，顺序同 robot_base.auxiliary_joints.names；为空表示本条命令不带
     /// 附属关节目标，执行端保持上一次目标。
     std::vector<double> aux_target_pos;
+    /// 由执行端完成的动作（如抓放）的请求，每条命令重复携带，执行端按序号只处理一次。
+    /// 任务执行中收到不带请求的命令时，执行端按取消处理。
+    InteractionRequest task;
 };
 
 // ==================== 线程管理 ====================

@@ -12,7 +12,9 @@
 #ifndef POLICY_AVAILABILITY_H
 #define POLICY_AVAILABILITY_H
 
+#include <algorithm>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -71,6 +73,48 @@ inline ActionEnvironmentMap LoadActionEnvironments(
             .value_or(std::vector<std::string>{})) {
         result[name] = robot_base::EnvironmentSet::FromYaml(
             yaml, catalog + ".actions." + name + ".enabled_in");
+    }
+    return result;
+}
+
+/** @brief An action carried out by the driver backend while the policy keeps the robot standing. */
+struct DriverTaskAction {
+    std::string name;
+    std::string display_name;
+    robot_base::EnvironmentSet environments;
+};
+
+/**
+ * @brief Driver tasks that may run on top of a policy
+ *
+ * behavior_manager.driver_tasks has the layout of an action catalog. Every action
+ * also lists the policies that were verified to stay upright while it runs.
+ * @throws std::runtime_error when an entry names an unknown policy, or an action
+ *         that the policy already has
+ */
+inline std::vector<DriverTaskAction> LoadDriverTaskActions(
+        const robot_base::YamlFile &yaml, const std::string &policy) {
+    using Names = std::vector<std::string>;
+    const std::string catalog = "behavior_manager.driver_tasks";
+    const auto fail = [&](const std::string &name, const std::string &reason) {
+        throw std::runtime_error(catalog + ".actions." + name + ": " + reason);
+    };
+    const auto own = LoadActionEnvironments(yaml, PolicyActionCatalog(yaml, policy));
+    std::vector<DriverTaskAction> result;
+    Names seen;
+    for (const auto &name : yaml.Read<Names>(catalog + ".action_names").value_or(Names{})) {
+        const std::string base = catalog + ".actions." + name;
+        if (name.empty() || std::count(seen.begin(), seen.end(), name)) fail(name, "empty or duplicate name");
+        seen.push_back(name);
+        const auto policies = yaml.Read<Names>(base + ".policies").value_or(Names{});
+        if (policies.empty()) fail(name, "policies must list the verified standing policies");
+        for (const auto &entry : policies) {
+            if (!yaml.Contains(PolicyBase(entry))) fail(name, "unknown policy " + entry);
+        }
+        if (!std::count(policies.begin(), policies.end(), policy)) continue;
+        if (own.count(name)) fail(name, "policy " + policy + " already has an action with this name");
+        result.push_back({name, yaml.Read<std::string>(base + ".display_name").value_or(name),
+            robot_base::EnvironmentSet::FromYaml(yaml, base + ".enabled_in")});
     }
     return result;
 }

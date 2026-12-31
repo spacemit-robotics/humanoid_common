@@ -429,6 +429,10 @@ Config LoadConfig(const std::string &path) {
         if (catalog == base + ".policy_actions") p.manual_reference = false;
         c.policy_environments[name] = runtime_config::LoadPolicyEnvironments(yaml, name);
         c.action_environments[name] = runtime_config::LoadActionEnvironments(yaml, catalog);
+        for (const auto &task : runtime_config::LoadDriverTaskActions(yaml, name)) {
+            p.actions.push_back({task.name, task.display_name});
+            c.action_environments[name][task.name] = task.environments;
+        }
         for (const auto &entry : runtime_config::LoadPolicyPlanners(yaml, name)) {
             Planner planner;
             planner.name = entry.name;

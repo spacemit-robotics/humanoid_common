@@ -49,6 +49,8 @@ bool TransportPacketImpl::SendStateV2(const robot_base::RobotData &state,
     EncodeFault(fault, &p.fault);
     p.environment = static_cast<uint8_t>(state.environment);
     EncodeAuxiliaryState(state, &p);
+    EncodeTakeoverState(state, &p);
+    EncodeTaskStatus(state, &p);
 
     if (!ValidRobotStatePacket(p)) return false;
     if (!SendPacket(Channel::STATE, &p, sizeof(p))) return false;
@@ -90,6 +92,9 @@ bool TransportPacketImpl::RecvStateV2(robot_base::RobotData &state,
         state.joint_error[i] = p.joint_error[i];
     }
     DecodeAuxiliaryState(p, &state);
+    DecodeTakeoverState(p, &state);
+    state.task = DecodeTaskStatus(p);
+    state.task_detail = DecodeText(p.task_detail);
 
     if (!DecodeFault(p.fault, &fault)) return false;
 
@@ -121,6 +126,7 @@ bool TransportPacketImpl::SendControlV2(const robot_base::ControlCmd &cmd) {
         p.kd[i] = cmd.kd[i];
     }
     EncodeAuxiliaryTargets(cmd, &p);
+    EncodeTaskRequest(cmd, &p);
 
     if (!ValidControlCmdPacket(p)) return false;
     if (!SendPacket(Channel::CONTROL, &p, sizeof(p))) return false;
@@ -152,6 +158,7 @@ bool TransportPacketImpl::RecvControl(robot_base::ControlCmd& cmd) {
         cmd.kd[i] = p.kd[i];
     }
     DecodeAuxiliaryTargets(p, &cmd);
+    cmd.task = DecodeTaskRequest(p);
 
     return true;
 }

@@ -507,8 +507,8 @@ HMI 只接受匹配当前请求的结果，同名策略重试使用新序号。
 前置策略已准备时可以返回 READY，此时实际运行策略名仍由 `active_policy` 表示，
 不把“已选择目标动作”混同于“目标动作已开始”。
 
-固定布局协议版本为 v9，`Command / ControlStatus` 的 C++ 布局包含策略切换状态、
-运行环境以及规划器的请求和状态，`RobotData / ControlCmd` 的布局包含附属关节。启动方式使用命令 6（悬挂）、7（坐姿），命令 8 单独请求返座。
+固定布局协议版本为 v10，`Command / ControlStatus` 的 C++ 布局包含策略切换状态、
+运行环境以及规划器的请求和状态，`RobotData / ControlCmd` 的布局包含附属关节、外部关节接管和执行端任务。启动方式使用命令 6（悬挂）、7（坐姿），命令 8 单独请求返座。
 状态包的准备标志字节低三位依次表示 ZERO 就绪、坐姿流程、当前坐姿操作就绪。
 坐姿启动时，`seat_ready` 在掉电阶段表示可进入阻尼，在阻尼阶段表示可坐姿复位，坐稳后表示可起身。ZERO 或 RL 中该标志表示可请求返座。
 坐姿上电、复位、起身使用控制器发布的状态包序号区分新请求与迟到的重发。HMI 心跳复用请求序号，取消后发送带序号的松键通知。操作服务重启后沿用控制端序号。设备反馈未更新或有未处理的故障时，不报告坐姿就绪。
@@ -1069,6 +1069,27 @@ TUI、Web、Android 共用此目录，不需要为机型编写新界面。
 - **三进程 FSM 模式**：`control_runtime` 把 `bm.CurrentState()` 透传到 `ctrl.mode`
 - **sim2sim 模式**：`control_sim2sim_runtime` 始终发 `ControlMode::RL`
 - 常规 MuJoCo 启动在进入 `RL` 时取消悬挂，进入 `POWER_OFF` 或 `DAMP` 时启用悬挂。
+- MuJoCo 可配置 `simulation.mujoco.visual_grasp.enabled: true` 启用双臂抓放任务。进入 RL 后由操作端
+  选择动作触发，driver 先等双臂从站立摆动中静止下来，
+  再用头部相机找到红、蓝两个方块，左右臂依次抓取并放入各自一侧的托盘（红块对应绿色标记，蓝块对应青色标记），放完后双臂收回，
+  头部和双臂平滑交还给策略。触发、取消和适用策略的配置见 `src/behavior_manager/README.md` 的“由 driver 执行的动作”。
+  任务期间头部和双臂由 driver 控制，腿部仍由策略控制，`RobotData.external_joint_mask` 会标出被接管的关节。
+  开始交还时先清除标记，让策略回到自己的参考，目标再平滑过渡到策略的目标。
+  - 编译需要 `-DHUMANOID_ENABLE_VISUAL_GRASP=ON`（默认 OFF，仅 x86）、OMPL 和 ProxSuite。
+    ProxSuite 不在默认路径时，用 `-DGRASP_PROXSUITE_INCLUDE_DIR=<include 目录>` 指定。
+  - `camera` 指定 `simulation.mujoco.cameras` 中的相机流名，缺省为 `ego_view`，该项须设 `depth: true`。
+    同一路彩色图照常发布，`vla_runtime` 等进程可以同时订阅。
+  - 场景需要头部相机、`sort_*` 物体与托盘、`left_grasp_tcp` / `right_grasp_tcp` 和夹爪指垫，
+    名称或上半身执行器的顺序不符时启动报错。
+    任务只能使用启动时的场景，同时配置 `simulation.mujoco.scene_files` 会启动报错。
+    可用的场景和配置见 `humanoid_linglong` 的 `config/linglong_mujoco_picker.yaml`。
+  - `action` 指定响应的动作名，缺省为 `pick_place`，须与 `behavior_manager.driver_tasks` 中登记的名称一致。
+  - `arm_kp`、`arm_kd` 是任务期间单臂 7 个关节的增益，左右臂相同。接管后逐渐切换，交还时随目标一起回到策略的增益。
+    缺省为空，沿用策略的增益。
+  - 其他参数及缺省值见 `src/runtime/driver/grasp/grasp_policy.h` 的 `Config`，YAML 使用同名字段。
+  - 过程写入 `visual_grasp` 和 `head_rgbd` 遥测。手臂伸出前或收回后失败，头部和双臂直接交还给策略。
+    手臂伸出后失败，双臂保持最后的目标和夹持，操作端取消后，手中没有物体才收回双臂。
+  - 相机是无噪声的仿真 RGB-D，夹爪是平行夹爪代理模型，结果不能代表真机。
 - 坐姿仿真（`start_seated`）关闭悬挂。场景应提供名为 `startup_support` 的初始躯干约束，模拟操作员扶稳上身。首次坐姿复位 4 秒后或提前退出复位时释放。只有重置场景才重新启用。
 - **whole_body driver**：转换为整机控制模式，并由组件本地安全门控与 watchdog 约束
 

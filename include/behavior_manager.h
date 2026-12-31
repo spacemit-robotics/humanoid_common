@@ -51,6 +51,7 @@ struct ControlOutput {
     /// 附属关节目标位置 (rad)；为空表示当前状态不给附属关节下发目标
     std::vector<double> aux_target_pos;
     bool enable = false;             ///< 使能标志
+    robot_base::InteractionRequest task;  ///< 交给 driver 执行的动作请求，每个周期重复给出
 };
 
 // ==================== 对外接口 ====================

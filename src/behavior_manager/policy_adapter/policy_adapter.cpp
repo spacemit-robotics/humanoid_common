@@ -1669,6 +1669,7 @@ public:
         }
         LoadReferences();
         if (config_.planners.Enabled()) SetupPlanners(policy_config);
+        SetupExternalTakeover(policy_config);
     }
 
     const char *Type() const override { return "sonic"; }
@@ -1695,6 +1696,17 @@ public:
         return interactive_ ? !transition_active_ &&
             (!playback_active_ || status_.phase == robot_base::InteractionStatus::Phase::FINISHED)
             : handoff_.Ready();
+    }
+    void MaskObservation(std::vector<double> &position, std::vector<double> &velocity) const override {
+        for (const auto &[joint, value] : fixed_joints_) {
+            position[joint] = value;
+            velocity[joint] = 0.0;
+        }
+    }
+    void OnAction(std::vector<double> &action) override {
+        if (applied_action_.empty()) return;
+        for (std::size_t i = 0; i < applied_action_.size(); ++i) applied_action_[i] = static_cast<float>(action.at(i));
+        for (const std::size_t index : fixed_actions_) applied_action_[index] = 0.0F;
     }
     bool PlaybackFinished() const override {
         return interactive_ ? status_.phase == robot_base::InteractionStatus::Phase::FINISHED &&
@@ -1738,6 +1750,8 @@ public:
         aux_target_.clear();
         tool_attached_ = false;
         if (planner_) planner_->Reset();
+        if (applied_reference_) applied_reference_->Reset();
+        std::fill(applied_action_.begin(), applied_action_.end(), 0.0F);
         UpdateHeadingOffset();
     }
 
@@ -1748,6 +1762,8 @@ public:
             throw std::runtime_error(
                 "[policy_adapter] SONIC elapsed_s 非法");
         }
+        if (!applied_action_.empty())
+            policy.SetCustomArray("applied_action", applied_action_.data(), static_cast<int>(applied_action_.size()));
         last_robot_quat_ = RobotQuaternion(robot);
         if (planner_) {
             // Start of the crossfade when a latent or a human pose is handed back.
@@ -1818,6 +1834,7 @@ public:
                 std::to_string(values.size()) + ", 期望=" +
                 std::to_string(reference_obs_dim));
         }
+        if (applied_reference_) applied_reference_->Apply(robot, elapsed_s, &values);
         if (encoder_) {
             encoder_->Encode(values);
             const auto &z = encoder_->Latent();
@@ -1968,6 +1985,30 @@ private:
         }
         motion_planner::ReferenceSink &sink = *this;
         planner_ = std::make_unique<motion_planner::PlannerBinding>(config_.planners, sink);
+    }
+
+    void SetupExternalTakeover(const rl_policy::PolicyExecutorConfig &policy_config) {
+        const std::size_t robot_dof = policy_config.rl_default_pos.size();
+        if (config_.applied_reference.enabled) {
+            applied_reference_ = std::make_unique<SonicAppliedReference>(config_.applied_reference,
+                policy_config.action_joint_index, static_cast<int>(robot_dof), config_.future_frames);
+            // The driver also moves joints that the model holds fixed, such as the head.
+            const auto &scale = policy_config.action_scale;
+            for (std::size_t i = 0; scale.size() == robot_dof && i < robot_dof; ++i) {
+                if (scale[i] != 0.0) continue;
+                const auto &index = policy_config.action_joint_index;
+                const std::size_t joint = index.empty() ? i : static_cast<std::size_t>(index[i]);
+                fixed_joints_.emplace_back(joint, policy_config.rl_default_pos[joint]);
+                fixed_actions_.push_back(i);
+            }
+            if (fixed_actions_.empty()) return;
+            const auto term = policy_config.custom_array_dims.find("applied_action");
+            if (term == policy_config.custom_array_dims.end() || term->second != static_cast<int>(robot_dof)) {
+                throw std::invalid_argument("[sonic] applied_reference with fixed joints needs the "
+                    "observation term applied_action with one value per joint");
+            }
+            applied_action_.assign(robot_dof, 0.0F);
+        }
     }
 
     bool ActionBusy() const {
@@ -2660,6 +2701,10 @@ private:
     int model_dof_count_ = 0;
     bool heading_layout_ = false;  // Encoder input in the v1_1 layout.
     std::unique_ptr<ReferenceEncoder> encoder_;
+    std::unique_ptr<SonicAppliedReference> applied_reference_;
+    std::vector<std::pair<std::size_t, double>> fixed_joints_;  // Robot joint and its default position.
+    std::vector<std::size_t> fixed_actions_;
+    std::vector<float> applied_action_;  // The previous action, zero for the fixed joints.
     std::vector<SonicClip> clips_;
     std::unordered_map<std::string, std::size_t> clips_by_name_;
     std::size_t default_clip_index_ = 0;
@@ -2711,6 +2756,22 @@ std::string ReadReferenceField(const robot_base::YamlFile &yaml,
             "[policy_adapter] 缺少 " + base + ".reference_file");
     }
     return ResolvePath(robot_dir, *reference).string();
+}
+
+// Depends on a backend that reports takeover, which only the simulation does.
+void LoadExternalTakeover(const robot_base::YamlFile &yaml, const std::string &adapter_base, Config *config) {
+    const std::string reference = adapter_base + ".applied_reference";
+    config->applied_reference.enabled = yaml.Read<bool>(reference + ".enabled").value_or(false);
+    if (!config->applied_reference.enabled) return;
+    if (config->type != "sonic" || yaml.Read<std::string>("driver.backend").value_or("") != "mujoco") {
+        throw std::invalid_argument("[policy_adapter] " + adapter_base +
+            ": applied_reference requires sonic and the mujoco backend");
+    }
+    const auto names = [&yaml](const std::string &key) {
+        return yaml.Read<std::vector<std::string>>(key).value_or(std::vector<std::string>{});
+    };
+    config->applied_reference.joint_names = names("robot_base.joint_names");
+    config->applied_reference.allowed_joints = names(reference + ".allowed_joints");
 }
 
 }  // namespace
@@ -2900,6 +2961,7 @@ Config LoadConfig(const std::string &yaml_path,
             }
             return config;
         }
+        LoadExternalTakeover(yaml, adapter_base, &config);
         config.motion_fps =
             yaml.Read<double>(adapter_base + ".motion_fps").value_or(50.0);
         config.playback_speed = yaml.Read<double>(

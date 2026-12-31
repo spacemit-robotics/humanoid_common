@@ -28,6 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <iterator>
 #include <limits>
@@ -375,6 +376,52 @@ bool TestPacketValidation() {
     if (!transport::ValidRobotStatePacket(state)) return false;
     state.num_aux = 0;
     state.aux_joint_pos[1] = 0.0;
+    // External takeover: the mask only covers existing joints and its targets are finite.
+    state.external_joint_mask = 0x3;
+    if (!transport::ValidRobotStatePacket(state)) return false;
+    state.external_joint_mask = 0x4;
+    if (transport::ValidRobotStatePacket(state)) return false;
+    state.external_joint_mask = 0x2;
+    state.applied_target_pos[1] = std::numeric_limits<double>::quiet_NaN();
+    if (transport::ValidRobotStatePacket(state)) return false;
+    state.external_joint_mask = 0;
+    state.applied_target_pos[1] = 0.0;
+    state.num_dof = transport::kMaxDof;
+    state.external_joint_mask = ~uint64_t{0};
+    if (!transport::ValidRobotStatePacket(state)) return false;
+    state.num_dof = 2;
+    state.external_joint_mask = 0;
+    // Driver task status: known phase, terminated text and no action name while idle.
+    std::strcpy(state.task_action, "pick_place");
+    if (transport::ValidRobotStatePacket(state)) return false;
+    state.task_sequence = 7;
+    state.task_request_accepted = 1;
+    state.task_phase = static_cast<uint8_t>(robot_base::InteractionStatus::Phase::PLAYING);
+    state.task_progress = 0.5f;
+    if (!transport::ValidRobotStatePacket(state)) return false;
+    state.task_phase = 0xff;
+    if (transport::ValidRobotStatePacket(state)) return false;
+    state.task_phase = static_cast<uint8_t>(robot_base::InteractionStatus::Phase::PLAYING);
+    std::memset(state.task_detail, 'x', sizeof(state.task_detail));
+    if (transport::ValidRobotStatePacket(state)) return false;
+    std::memset(state.task_detail, 0, sizeof(state.task_detail));
+    if (!transport::ValidRobotStatePacket(state)) return false;
+    {
+        transport::ControlCmdPacket control{};
+        control.header.type = static_cast<uint16_t>(transport::MsgType::CONTROL_CMD);
+        control.num_dof = 2;
+        control.task_sequence = 7;
+        control.task_operation =
+            static_cast<uint8_t>(robot_base::InteractionRequest::Operation::START);
+        std::strcpy(control.task_action, "pick_place");
+        if (!transport::ValidControlCmdPacket(control)) return false;
+        control.task_operation = 0xff;
+        if (transport::ValidControlCmdPacket(control)) return false;
+        control.task_operation =
+            static_cast<uint8_t>(robot_base::InteractionRequest::Operation::START);
+        std::memset(control.task_action, 'x', sizeof(control.task_action));
+        if (transport::ValidControlCmdPacket(control)) return false;
+    }
     {
         transport::ControlCmdPacket control{};
         control.header.type = static_cast<uint16_t>(transport::MsgType::CONTROL_CMD);
@@ -544,6 +591,12 @@ int main(int argc, char *argv[]) {
     }
     state.aux_joint_pos = {0.1, -0.2, 0.3};
     state.aux_joint_vel = {1.0, 2.0, -3.0};
+    const int external_joint = std::min(state.num_dof, 64) - 1;
+    state.external_joint_mask = uint64_t{1} << external_joint;
+    state.applied_target_pos = state.joint_pos;
+    state.applied_target_pos[external_joint] += 0.125;
+    state.task = {9, true, robot_base::InteractionStatus::Phase::PLAYING, 0.5f, "pick_place"};
+    state.task_detail = std::string(transport::kTaskDetailLength + 10, 'd');
     robot_base::FaultStatus state_fault;
     state_fault.active = true;
     state_fault.latched = true;
@@ -574,6 +627,13 @@ int main(int argc, char *argv[]) {
                 (recv_state.joint_error == state.joint_error) &&
                 (recv_state.aux_joint_pos == state.aux_joint_pos) &&
                 (recv_state.aux_joint_vel == state.aux_joint_vel) &&
+                recv_state.external_joint_mask == state.external_joint_mask &&
+                recv_state.applied_target_pos == state.applied_target_pos &&
+                recv_state.task.sequence == 9 && recv_state.task.request_accepted &&
+                recv_state.task.phase == state.task.phase &&
+                recv_state.task.progress == state.task.progress &&
+                recv_state.task.action == state.task.action &&
+                recv_state.task_detail == std::string(transport::kTaskDetailLength - 1, 'd') &&
                 recv_state.environment == state.environment &&
                 recv_state_fault.source == state_fault.source &&
                 recv_state_fault.code == state_fault.code &&
@@ -612,6 +672,10 @@ int main(int argc, char *argv[]) {
     invalid_state.aux_joint_pos[0] = std::numeric_limits<double>::infinity();
     invalid_state_rejected = !driver->SendStateV2(invalid_state, state_fault) &&
         invalid_state_rejected;
+    invalid_state = state;
+    invalid_state.applied_target_pos.pop_back();
+    invalid_state_rejected = !driver->SendStateV2(invalid_state, state_fault) &&
+        invalid_state_rejected;
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
     robot_base::RobotData unexpected_state;
     robot_base::FaultStatus unexpected_state_fault;
@@ -636,15 +700,24 @@ int main(int argc, char *argv[]) {
     std::cout << "[test] 旧状态接口兼容: "
         << (legacy_state_ok ? "通过" : "失败") << "\n";
 
-    // A backend without auxiliary joints clears the receiver's previous values.
+    // A backend without auxiliary joints clears the receiver's previous values, and so does
+    // the end of an external takeover.
     state.aux_joint_pos.clear();
     state.aux_joint_vel.clear();
+    state.external_joint_mask = 0;
+    state.applied_target_pos.clear();
+    state.task = {};
+    state.task_detail.clear();
     state.time = 2.5;
     const bool sent_without_auxiliary = driver->SendStateV2(state, {});
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
     const bool no_auxiliary_ok = sent_without_auxiliary &&
         control->RecvStateV2(recv_state, recv_state_fault) && recv_state.time == state.time &&
-        recv_state.aux_joint_pos.empty() && recv_state.aux_joint_vel.empty();
+        recv_state.aux_joint_pos.empty() && recv_state.aux_joint_vel.empty() &&
+        recv_state.external_joint_mask == 0 && recv_state.applied_target_pos.empty() &&
+        recv_state.task.sequence == 0 && recv_state.task.action.empty() &&
+        recv_state.task.phase == robot_base::InteractionStatus::Phase::IDLE &&
+        recv_state.task_detail.empty();
     all_ok = no_auxiliary_ok && all_ok;
     std::cout << "[test] 无附属关节状态: " << (no_auxiliary_ok ? "通过" : "失败") << "\n";
 
@@ -667,6 +740,7 @@ int main(int argc, char *argv[]) {
         cmd.target_pos[i] = 0.5 * i;
     }
     cmd.aux_target_pos = {0.5, -0.5};
+    cmd.task = {9, robot_base::InteractionRequest::Operation::START, "pick_place"};
 
     if (!control->SendControlV2(cmd)) {
         std::cerr << "[test] 合法控制命令发送失败\n";
@@ -685,6 +759,9 @@ int main(int argc, char *argv[]) {
                 && (recv_cmd.target_vel.size() == cmd.target_vel.size())
                 && (recv_cmd.target_torque == cmd.target_torque)
                 && (recv_cmd.aux_target_pos == cmd.aux_target_pos)
+                && recv_cmd.task.sequence == cmd.task.sequence
+                && recv_cmd.task.operation == cmd.task.operation
+                && recv_cmd.task.action == cmd.task.action
                 && (recv_cmd.kp.size() == cmd.kp.size())
                 && (recv_cmd.kd.size() == cmd.kd.size());
         all_ok = all_ok && ok;
@@ -697,11 +774,14 @@ int main(int argc, char *argv[]) {
     // A command without auxiliary targets arrives with none, not with the previous ones.
     cmd.mode = robot_base::ControlMode::TRAJECTORY;
     cmd.aux_target_pos.clear();
+    cmd.task = {};
     if (!control->SendControlV2(cmd)) return 1;
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
     if (!driver->RecvControl(recv_cmd) || recv_cmd.mode != robot_base::ControlMode::TRAJECTORY ||
         recv_cmd.target_pos != cmd.target_pos || recv_cmd.actuation_mode != cmd.actuation_mode ||
-        !recv_cmd.aux_target_pos.empty()) return 1;
+        !recv_cmd.aux_target_pos.empty() || recv_cmd.task.sequence != 0 ||
+        recv_cmd.task.operation != robot_base::InteractionRequest::Operation::NONE ||
+        !recv_cmd.task.action.empty()) return 1;
 
     robot_base::ControlCmd invalid_cmd = cmd;
     invalid_cmd.target_vel.pop_back();

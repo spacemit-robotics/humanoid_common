@@ -1597,6 +1597,132 @@ void TestSonicPrepareInputs() {
     }
 }
 
+// 上肢被外部接管：参考换成实际下发的目标。
+void TestSonicExternalTakeover() {
+    constexpr int kJointCount = 29;
+    constexpr int kArm = 14;
+    const TempSonicReference reference(kJointCount);
+    const TempSonicOnnx probe;
+    std::string names;
+    for (int joint = 0; joint < kJointCount; ++joint) {
+        const std::string name = joint == kArm ? "left_shoulder_pitch_joint" : "joint_" + std::to_string(joint);
+        names += (joint > 0 ? ", " : "") + name;
+    }
+    const std::string yaml = "robot_base:\n  joint_names: [" + names + "]\n"
+        "rl_policy:\n  onnx_infer:\n    policies:\n      sonic:\n        policy_adapter:\n"
+        "          type: sonic\n          reference_file: " + reference.Path().string() + "\n"
+        "          future_frames: 10\n          future_step: 5\n"
+        "          applied_reference:\n            enabled: true\n"
+        "            allowed_joints: [left_shoulder_pitch_joint]\n";
+    const TempReference simulation("sonic_takeover", "driver:\n  backend: mujoco\n" + yaml);
+    const TempReference hardware("sonic_takeover_real", "driver:\n  backend: whole_body\n" + yaml);
+    bool rejected = false;
+    try {
+        static_cast<void>(LoadConfig(hardware.Path().string(), "sonic", "/"));
+    } catch (const std::invalid_argument &) {
+        rejected = true;
+    }
+    Require(rejected, "SONIC external takeover options accepted a hardware backend");
+
+    auto config = LoadConfig(simulation.Path().string(), "sonic", "/");
+    Require(config.applied_reference.enabled, "SONIC applied_reference was not loaded");
+    // A catalog holds the first frame of its standby action, so only the takeover changes the input.
+    config.reference_motion_catalog.default_action = "stand";
+    auto &stand = config.reference_motion_catalog.actions.emplace_back();
+    stand.name = "stand";
+    stand.file = reference.Path().string();
+    auto policy_config = MakeSonicProbePolicyConfig(kJointCount, probe.Path());
+    std::swap(policy_config.action_joint_index[kArm], policy_config.action_joint_index[28]);
+    policy_config.action_scale.assign(kJointCount, 0.5);
+    policy_config.action_scale[28] = 0.0;  // drives robot joint 14
+    policy_config.rl_default_pos[kArm] = 0.3;
+    rejected = false;
+    try {
+        static_cast<void>(Create(config, policy_config));
+    } catch (const std::invalid_argument &) {
+        rejected = true;
+    }
+    Require(rejected, "SONIC accepted fixed joints without the applied_action term");
+    policy_config.custom_array_dims["applied_action"] = kJointCount;
+    auto adapter = Create(config, policy_config);
+    std::vector<double> position(kJointCount, 0.9), velocity(kJointCount, 1.2);
+    adapter->MaskObservation(position, velocity);
+    for (int joint = 0; joint < kJointCount; ++joint) {
+        Require(position[joint] == (joint == kArm ? 0.3 : 0.9) && velocity[joint] == (joint == kArm ? 0.0 : 1.2),
+            "SONIC must hide exactly the joints that it holds fixed");
+    }
+
+    robot_base::RobotData robot;
+    robot.num_dof = kJointCount;
+    robot.base_quat = {1.0, 0.0, 0.0, 0.0};
+    robot.joint_pos.assign(kJointCount, 0.0);
+    robot.joint_vel.assign(kJointCount, 1.2);
+    adapter->Reset(robot);
+    rl_policy::PolicyExecutor policy;
+    policy.Init(policy_config);
+    const auto observe = [&](double elapsed_s) {
+        adapter->PrepareInputs(robot, elapsed_s, policy);
+        std::vector<double> action;
+        policy.Infer(Eigen::VectorXf::Zero(policy.ObsDim()), action);
+        return action;
+    };
+
+    // The probe model reports the last joint of the first frame as outputs 0 (position) and 2 (velocity).
+    const auto standby = observe(0.0);
+    robot.external_joint_mask = (uint64_t{1} << kArm) | 1;  // Joint 0 is not allowed.
+    robot.applied_target_pos.assign(kJointCount, 0.7);
+    static_cast<void>(observe(0.02));
+    const auto held = observe(0.32);
+    Require(std::abs(held[0] - 0.7) < 1.0e-6 && held[2] == 0.0,
+        "SONIC reference must follow the applied target in model joint order");
+    for (std::size_t index = 0; index < held.size(); ++index) {
+        Require(index == 0 || index == 2 || held[index] == standby[index],
+            "SONIC takeover changed another reference field");
+    }
+    std::vector<double> output(kJointCount, 0.23);
+    adapter->OnAction(output);
+    Require(output == std::vector<double>(kJointCount, 0.23), "SONIC takeover changed the policy action");
+
+    robot.external_joint_mask = 0;
+    robot.applied_target_pos.clear();
+    static_cast<void>(observe(0.34));
+    Require(observe(0.64) == standby, "SONIC reference did not return to standby after release");
+    robot.external_joint_mask = uint64_t{1} << kArm;
+    robot.applied_target_pos.assign(kJointCount, 0.7);
+    static_cast<void>(observe(0.66));
+    robot.external_joint_mask = 0;
+    adapter->Reset(robot);
+    Require(observe(0.0) == standby, "SONIC reset kept takeover state");
+
+    // The previous action reaches the observation without the fixed joint, and a reset clears it.
+    const TempSonicOnnx encoder(kSonicEncoderProbeOnnx);
+    const TempSonicOnnx decoder(kSonicDecoderProbeOnnx);  // Its observation has room for the action.
+    config.encoder.model_path = encoder.Path().string();
+    config.encoder.runtime.provider = "cpu";
+    policy_config.model_path = decoder.Path().string();
+    policy_config.custom_array_dims["sonic_latent"] = 64;
+    policy_config.obs_segments[0].terms = {"applied_action"};
+    policy_config.strict_obs_dim_check = false;
+    policy_config.model_io.inputs.erase(policy_config.model_io.inputs.begin());  // reference_obs
+    policy_config.model_io.inputs[0].name = "obs_dict";
+    rl_policy::PolicyExecutor observed;
+    observed.Init(policy_config);
+    adapter = Create(config, policy_config);
+    adapter->Reset(robot);
+    adapter->OnAction(output);
+    const auto require_action = [&](float expected, double elapsed_s) {
+        adapter->PrepareInputs(robot, elapsed_s, observed);
+        Eigen::VectorXf obs;
+        observed.AssembleObs({}, {}, 0.0, 0.0, 0.0, robot.joint_pos, robot.joint_vel, robot.base_quat, {}, 0.02F, obs);
+        Require(obs.size() >= kJointCount, "applied_action has the wrong size");
+        for (int index = 0; index < kJointCount; ++index)
+            Require(obs[index] == (index == 28 ? 0.0F : expected), "unexpected previous action in the observation");
+    };
+    require_action(0.23F, 0.34);
+    adapter->Reset(robot);
+    require_action(0.0F, 0.0);
+}
+
 // v1_1 排布：1751 维，朝向相对机器人航向，当前帧朝向块重复多帧块的第 0 帧。
 void TestSonicV11Layout() {
     constexpr int kG1JointCount = 29;
@@ -3211,6 +3337,7 @@ int main(int argc, char **argv) {
         TestSonicPlannerLateBlend();
         TestSonicPlannerTrackerDoesNotBlock();
         TestSonicPrepareInputs();
+        TestSonicExternalTakeover();
         TestSonicV11Layout();
         TestSonicSplitInference();
         TestSonicLatentPlanner();

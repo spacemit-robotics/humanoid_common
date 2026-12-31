@@ -33,6 +33,29 @@ namespace {
 constexpr EGLenum kSurfacelessPlatform = 0x31DD;  // EGL_PLATFORM_SURFACELESS_MESA
 constexpr std::chrono::milliseconds kIdlePoll{20};
 
+// Fills depth and calibration of a frame from the window depth of its rendering, bottom row first.
+void AddDepth(const mjModel *model, const mjData *data, int camera, const std::vector<float> &window,
+        RgbdFrame &frame) {
+    const double near = model->vis.map.znear * model->stat.extent;
+    const double far = model->vis.map.zfar * model->stat.extent;
+    frame.depth_m.resize(window.size());
+    for (int row = 0; row < frame.height; ++row) {
+        const float *source = window.data() + static_cast<std::size_t>(frame.height - 1 - row) * frame.width;
+        float *target = frame.depth_m.data() + static_cast<std::size_t>(row) * frame.width;
+        for (int column = 0; column < frame.width; ++column) {
+            // The cleared background is exactly 1.
+            const double depth = source[column];
+            target[column] = depth >= 0.0 && depth < 1.0
+                ? static_cast<float>(near * far / (far - depth * (far - near))) : 0.0f;
+        }
+    }
+    frame.fx = frame.fy = 0.5 * frame.height / std::tan(model->cam_fovy[camera] * mjPI / 360.0);
+    frame.cx = 0.5 * (frame.width - 1);
+    frame.cy = 0.5 * (frame.height - 1);
+    std::copy_n(data->cam_xpos + 3 * camera, 3, frame.position.begin());
+    std::copy_n(data->cam_xmat + 9 * camera, 9, frame.rotation.begin());
+}
+
 // Offscreen desktop-GL context owned by the rendering thread.
 class OffscreenContext {
 public:
@@ -120,6 +143,7 @@ std::vector<SimCameraConfig> LoadSimCameras(const robot_base::YamlFile &yaml_fil
         config.geom_groups = yaml_file.Read<std::vector<int>>(path + ".geom_groups")
             .value_or(std::vector<int>{});
         config.shadows = yaml_file.Read<bool>(path + ".shadows").value_or(config.shadows);
+        config.depth = yaml_file.Read<bool>(path + ".depth").value_or(config.depth);
         Validate(config, path);
         for (const auto &other : cameras) {
             if (other.name == config.name || other.endpoint == config.endpoint) {
@@ -169,6 +193,7 @@ public:
             // The simulation was reset: frames of the new time axis carry a new session.
             ++epoch_;
             next_due_ = time;
+            latest_.reset();
         }
         observed_time_ = time;
         if (!subscribed_ || pending_ || time + 1.0e-9 < next_due_) return;
@@ -197,6 +222,20 @@ public:
         wake_.notify_one();
     }
 
+    bool Latest(uint64_t after_sequence, RgbdFrame *frame) const {
+        if (failed_.load(std::memory_order_acquire)) {
+            throw std::runtime_error("[sim_camera] " + config_.name + " stopped after an error");
+        }
+        std::shared_ptr<const RgbdFrame> latest;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            latest = latest_;
+        }
+        if (!latest || latest->sequence <= after_sequence) return false;
+        *frame = *latest;
+        return true;
+    }
+
 private:
     void Loop() {
         mjvScene scene;
@@ -215,8 +254,9 @@ private:
             const int height = config_.height;
             const std::size_t row_bytes = static_cast<std::size_t>(width) * 3;
             std::vector<unsigned char> bottom_up(row_bytes * height);
+            std::vector<float> window_depth(config_.depth ? static_cast<std::size_t>(width) * height : 0);
             std::vector<unsigned char> packet;
-            CameraFrame frame;
+            RgbdFrame frame;
             frame.name = config_.name;
             frame.clock = "sim";
             frame.width = width;
@@ -235,10 +275,12 @@ private:
             while (true) {
                 double time = 0.0;
                 uint64_t epoch = 0;
+                bool remote = false;
                 {
                     std::unique_lock<std::mutex> lock(mutex_);
                     if (stop_) break;
-                    subscribed_ = publisher.HasSubscribers();
+                    remote = publisher.HasSubscribers();
+                    subscribed_ = remote || config_.depth;
                     if (!subscribed_) pending_ = false;
                     if (!pending_) {
                         wake_.wait_for(lock, kIdlePoll, [this] { return stop_ || pending_; });
@@ -258,6 +300,11 @@ private:
                     if (camera < 0) {
                         throw std::runtime_error("the scene has no camera named " + config_.camera);
                     }
+                    // The calibration of a frame is derived from fovy, which these cameras do not follow.
+                    if (config_.depth && (model_->cam_orthographic[camera] ||
+                            model_->cam_sensorsize[2 * camera] != 0.0f)) {
+                        throw std::runtime_error("depth needs a perspective camera defined by fovy");
+                    }
                     gl.Create(width, height);
                     mjv_makeScene(model_, &scene, std::max(2000, model_->ngeom + 1000));
                     mjr_makeContext(model_, &render, mjFONTSCALE_100);
@@ -268,6 +315,7 @@ private:
                     if (render.offWidth < width || render.offHeight < height) {
                         mjr_resizeOffscreen(width, height, &render);
                     }
+                    render.readDepthMap = mjDEPTH_ZERONEAR;
                     view.type = mjCAMERA_FIXED;
                     view.fixedcamid = camera;
                     ready = true;
@@ -284,9 +332,11 @@ private:
                 mj_tendon(model_, data_);
                 mjv_updateScene(model_, data_, &option, nullptr, &view, mjCAT_ALL, &scene);
                 scene.flags[mjRND_SHADOW] = config_.shadows ? 1 : 0;
+                if (config_.depth) scene.flags[mjRND_REFLECTION] = 0;
                 const mjrRect viewport{0, 0, width, height};
                 mjr_render(viewport, &scene, &render);
-                mjr_readPixels(bottom_up.data(), nullptr, viewport, &render);
+                mjr_readPixels(bottom_up.data(), config_.depth ? window_depth.data() : nullptr, viewport, &render);
+                std::shared_ptr<const RgbdFrame> latest;
                 if (!warming_up) {
                     // OpenGL rows run bottom-up; the stream delivers the top row first.
                     for (int row = 0; row < height; ++row) {
@@ -296,11 +346,18 @@ private:
                     frame.time = time;
                     frame.sequence = ++sequence;
                     frame.session = identity + "-" + std::to_string(epoch);
-                    EncodeCameraFrame(frame, packet);
-                    publisher.Send(packet);
+                    if (remote) {
+                        EncodeCameraFrame(frame, packet);
+                        publisher.Send(packet);
+                    }
+                    if (config_.depth) {
+                        AddDepth(model_, data_, view.fixedcamid, window_depth, frame);
+                        latest = std::make_shared<const RgbdFrame>(frame);
+                    }
                 }
                 std::lock_guard<std::mutex> lock(mutex_);
                 pending_ = false;
+                if (latest && epoch == epoch_) latest_ = std::move(latest);
                 // The first draw uploads meshes and textures and can take long; its pose is
                 // stale by then, so the stream starts with the next one.
                 if (warming_up) next_due_ = observed_time_;
@@ -316,7 +373,7 @@ private:
     }
 
     const SimCameraConfig config_;
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::condition_variable wake_;
     std::atomic<bool> failed_{false};
     bool stop_ = false;
@@ -327,6 +384,7 @@ private:
     double pending_time_ = 0.0;
     uint64_t epoch_ = 0;
     uint64_t pending_epoch_ = 0;
+    std::shared_ptr<const RgbdFrame> latest_;  // Only for config_.depth, of the current epoch_.
     mjModel *model_ = nullptr;
     mjData *data_ = nullptr;    // Written by the worker only, under mutex_ or while pending_.
     std::vector<mjtNum> qpos_;
@@ -347,6 +405,10 @@ void MujocoCameraPublisher::Prepare(const void *model) {
 void MujocoCameraPublisher::Observe(double time, const void *model, const void *data,
         const std::vector<std::pair<int, float>> *visibility) {
     impl_->Observe(time, static_cast<const mjModel *>(model), static_cast<const mjData *>(data), visibility);
+}
+
+bool MujocoCameraPublisher::Latest(uint64_t after_sequence, RgbdFrame *frame) const {
+    return impl_->Latest(after_sequence, frame);
 }
 
 }  // namespace perception

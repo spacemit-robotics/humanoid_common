@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * @file test_policy_switch.cpp
- * @brief Verify asynchronous policy results, rollback and FSM availability
+ * @brief Verify asynchronous policy results, rollback, FSM availability and driver tasks
  */
 
 #include <chrono>
@@ -15,8 +15,10 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <vector>
 
 #include "behavior_manager.h"
+#include "driver_task.h"
 #include "rl_test_model.h"
 #include "transport_packet.h"
 
@@ -32,8 +34,9 @@ void Require(bool condition, const std::string &message) {
 class Fixture {
 public:
     // restricted: "other" and the catalog action "motion" are enabled in simulation only.
+    // tasks: lines below behavior_manager.
     explicit Fixture(const std::string &initial = "good", bool restricted = false,
-            const std::string &extra = "") {
+            const std::string &extra = "", const std::string &tasks = "") {
         const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
         directory_ = fs::temp_directory_path() / ("policy_switch_" + std::to_string(nonce));
         Require(fs::create_directory(directory_), "cannot create test directory");
@@ -42,7 +45,9 @@ public:
         model.write(reinterpret_cast<const char *>(bytes), sizeof(bytes));
         Require(model.good(), "cannot write test model");
         std::ofstream yaml(Path());
-        yaml << "robot_base:\n"
+        yaml << "driver: {backend: mujoco}\n"
+            "robot_base:\n"
+            "  joint_names: [leg, arm, spare]\n"
             "  name: policy_switch_test\n"
             "  robot_dir: .\n"
             "  num_dof: 3\n"
@@ -54,6 +59,7 @@ public:
             "  damp_kd: [0.1, 0.1, 0.1]\n"
             "  home: {gain_ramp_duration: 0.01, move_duration: 0.01}\n"
             "  zero: {move_duration: 0.01, settle_duration: 0.01}\n"
+            << tasks <<
             "rl_policy:\n"
             "  type: onnx_infer\n"
             "  rl_dt: 0.02\n"
@@ -108,6 +114,9 @@ public:
     }
 
     std::string Path() const { return (directory_ / "config.yaml").string(); }
+    void Write(const std::string &name, const std::string &text) const {
+        std::ofstream(directory_ / name) << text;
+    }
 
 private:
     fs::path directory_;
@@ -570,6 +579,205 @@ void TestPlannerRequestsWithoutPlanner() {
         "rejected planner requests disturbed the running policy");
     probe.Key(-1, State::POWER_OFF);
 }
+
+using ActionPhase = robot_base::InteractionStatus::Phase;
+using ActionOperation = robot_base::InteractionRequest::Operation;
+
+const char kTasks[] =
+    "  driver_tasks:\n"
+    "    action_names: [pick]\n"
+    "    actions:\n"
+    "      pick: {policies: [good, chain, catalog]}\n";
+
+void TestDriverTaskTracking() {
+    using behavior_manager::DriverTask;
+    const robot_base::InteractionRequest start{4, ActionOperation::START, "pick"};
+    const auto expect = [](const DriverTask &task, uint64_t sequence, bool accepted, ActionPhase phase) {
+        const auto &status = task.GetStatus();
+        Require(status.sequence == sequence && status.request_accepted == accepted && status.phase == phase,
+            "unexpected driver task status");
+        Require(transport::CanEncodeInteractionStatus(status) &&
+            transport::CanEncodeInteractionRequest(task.Outgoing()), "driver task cannot be transmitted");
+    };
+    {
+        // No answer. The result of an earlier task must not count as one.
+        DriverTask task;
+        task.Start(start, "good");
+        task.Update({3, true, ActionPhase::FINISHED, 1.0F, "pick"}, {}, 0.9);
+        Require(task.Running() && task.GetStatus().sequence == 0, "a pending request was answered early");
+        task.Update({3, true, ActionPhase::FINISHED, 1.0F, "pick"}, {}, 0.2);
+        Require(!task.Running() && !task.Detail().empty(), "a silent driver kept the task");
+        expect(task, 4, false, ActionPhase::REJECTED);
+        task.Update({}, {}, DriverTask::kResultShownS);
+        expect(task, 4, false, ActionPhase::IDLE);
+    }
+    {
+        DriverTask task;
+        task.Start(start, "good");
+        task.Update({4, false, ActionPhase::REJECTED, 0.0F, "pick"}, "no such task", 0.01);
+        expect(task, 4, false, ActionPhase::REJECTED);
+        Require(task.Detail() == "no such task", "the driver's reason was lost");
+    }
+    {
+        // Cancelled before the driver saw the start, so it only reports the cancel.
+        DriverTask task;
+        task.Start(start, "good");
+        task.Cancel(5);
+        expect(task, 5, true, ActionPhase::BLEND_IN);
+        task.Update({5, true, ActionPhase::IDLE, 0.0F, ""}, {}, 0.01);
+        expect(task, 5, true, ActionPhase::FINISHED);
+        Require(task.Outgoing().operation == ActionOperation::NONE, "a finished task kept its request");
+    }
+    {
+        // An accepted task that fails later keeps the accepted request.
+        DriverTask task;
+        task.Start(start, "good");
+        task.Update({4, true, ActionPhase::PLAYING, 0.5F, "pick"}, {}, 0.01);
+        expect(task, 4, true, ActionPhase::PLAYING);
+        task.Update({4, true, ActionPhase::HOLDING, 0.5F, "pick"}, "stuck", 0.01);
+        Require(task.Running() && task.Detail() == "stuck", "a held failure ended the task");
+        task.Update({4, true, ActionPhase::REJECTED, 0.5F, "pick"}, "stuck", 0.01);
+        expect(task, 4, true, ActionPhase::REJECTED);
+    }
+    {
+        // The driver restarted.
+        DriverTask task;
+        task.Start(start, "good");
+        task.Update({4, true, ActionPhase::PLAYING, 0.5F, "pick"}, {}, 0.01);
+        task.Update({}, {}, 0.01);
+        Require(!task.Running(), "a task survived its driver");
+        expect(task, 4, true, ActionPhase::REJECTED);
+    }
+}
+
+void TestDriverTask() {
+    Fixture fixture("good", false, "", kTasks);
+    Probe probe(fixture.Path());
+    uint64_t sequence = 0;
+    const auto status = [&] { return probe.manager.CurrentInteractionStatus(); };
+    const auto sent = [&] { return probe.manager.GetOutput().task; };
+    const auto request = [&](ActionOperation operation, const std::string &action) {
+        probe.command = {};
+        probe.command.interaction = {++sequence, operation, action};
+        probe.Tick(3);
+    };
+    const auto reply = [&](ActionPhase phase, float progress) {
+        const bool idle = phase == ActionPhase::IDLE;
+        probe.sensor.task = {sent().sequence, true, phase, progress, idle ? "" : "pick"};
+        probe.Tick(3);
+    };
+    const auto begin = [&] {
+        request(ActionOperation::START, "pick");
+        Require(sent().sequence == sequence && sent().operation == ActionOperation::START &&
+            sent().action == "pick", "the request did not reach the driver");
+        reply(ActionPhase::PLAYING, 0.0F);
+        Require(status().sequence == sequence && status().request_accepted &&
+            status().phase == ActionPhase::PLAYING && status().action == "pick", "the task did not start");
+    };
+
+    // Outside RL nothing is sent, and the request does not run after entering RL.
+    request(ActionOperation::START, "pick");
+    Require(sent().operation == ActionOperation::NONE, "a task was requested outside RL");
+    const auto stale = probe.command.interaction;
+    probe.EnterRl();
+    probe.command.interaction = stale;
+    probe.Tick(30);
+    Require(sent().operation == ActionOperation::NONE, "a request made outside RL started the task");
+
+    // While the task runs the robot stands still and every competing request is refused.
+    begin();
+    const uint64_t first = sequence;
+    probe.command.vx = 0.3F;
+    probe.Tick(5);
+    Require(probe.manager.CurrentVelocity()[0] == 0.0, "the robot may walk during a driver task");
+    reply(ActionPhase::PLAYING, 0.5F);
+    Require(status().progress == 0.5F, "progress was not forwarded");
+    request(ActionOperation::START, "pick");
+    Require(status().sequence == sequence && !status().request_accepted &&
+        status().phase == ActionPhase::PLAYING && sent().sequence == first,
+        "a second action was not refused");
+    probe.Request("other", 50);
+    probe.Wait(Phase::REJECTED);
+    Require(probe.manager.CurrentPolicyName() == "good" &&
+        probe.manager.CurrentPolicySwitchStatus().detail.find("pick") != std::string::npos,
+        "a policy switch interrupted the task");
+    probe.command = {};
+    probe.command.planner = {1, robot_base::PlannerRequest::Operation::START, "walker", ""};
+    probe.Tick(3);
+    Require(!probe.manager.CurrentPlannerStatus().request_accepted &&
+        probe.manager.CurrentPlannerStatus().detail.find("pick") != std::string::npos,
+        "a planner was started during the task");
+
+    // The driver decides how a cancelled task ends, and the task stays visible until then.
+    request(ActionOperation::CANCEL, "");
+    Require(sent().sequence == sequence && sent().operation == ActionOperation::CANCEL &&
+        status().sequence == sequence && status().request_accepted, "the cancel was not forwarded");
+    reply(ActionPhase::BLEND_OUT, 0.5F);
+    Require(status().phase == ActionPhase::BLEND_OUT, "the retreat is not visible");
+    request(ActionOperation::CANCEL, "");
+    Require(status().request_accepted && sent().sequence == sequence, "a repeated cancel was refused");
+    reply(ActionPhase::FINISHED, 0.5F);
+    Require(status().phase == ActionPhase::FINISHED && sent().operation == ActionOperation::NONE,
+        "the cancelled task did not end");
+
+    // Afterwards the policy is under manual control again and the task can be repeated.
+    probe.command = {};
+    probe.command.vx = 0.3F;
+    probe.Tick(5);
+    Require(probe.manager.CurrentVelocity()[0] == probe.command.vx, "manual control was not given back");
+    begin();
+    reply(ActionPhase::FINISHED, 1.0F);
+    Require(status().phase == ActionPhase::FINISHED && status().progress == 1.0F, "the task did not finish");
+    probe.Tick(30);  // Control repeats the last command.
+    Require(sent().operation == ActionOperation::NONE, "a finished task was started again");
+
+    // Leaving RL ends the task.
+    begin();
+    probe.Key(-1, State::POWER_OFF);
+    Require(sent().operation == ActionOperation::NONE && status().phase == ActionPhase::IDLE,
+        "a task survived leaving RL");
+    probe.sensor.task = {};
+    probe.command = {};
+    probe.Tick(5);
+
+    // A policy that is not listed does not offer the task.
+    probe.Request("other", 51);
+    probe.Wait(Phase::READY);
+    probe.EnterRl();
+    request(ActionOperation::START, "pick");
+    probe.Tick(30);
+    Require(sent().operation == ActionOperation::NONE && status().phase != ActionPhase::PLAYING,
+        "the task ran on a policy that was not verified");
+    probe.Key(-1, State::POWER_OFF);
+}
+
+void TestDriverTaskConfig() {
+    const auto rejected = [](const std::string &from, const std::string &to, const std::string &reason) {
+        std::string tasks = kTasks;
+        tasks.replace(tasks.find(from), from.size(), to);
+        try {
+            Fixture fixture("good", false, "", tasks);
+            Probe probe(fixture.Path());
+        } catch (const std::exception &error) {
+            return std::string(error.what()).find(reason) != std::string::npos;
+        }
+        return false;
+    };
+    Require(rejected("[good, chain, catalog]", "[]", "policies"), "a task without policies was accepted");
+    Require(rejected("[good, chain, catalog]", "[ghost]", "ghost"), "an unknown policy was accepted");
+    Require(rejected("[pick]", "[pick, pick]", "duplicate"), "a duplicate task was accepted");
+    std::string tasks = kTasks;
+    for (std::size_t at; (at = tasks.find("pick")) != std::string::npos;) tasks.replace(at, 4, "motion");
+    bool failed = false;
+    try {
+        Fixture fixture("good", false, "", tasks);
+        Probe probe(fixture.Path());
+    } catch (const std::exception &error) {
+        failed = std::string(error.what()).find("motion") != std::string::npos;
+    }
+    Require(failed, "a task took the name of an action of its policy");
+}
+
 }  // namespace
 
 int main() {
@@ -582,6 +790,9 @@ int main() {
         TestSimAttitudeLimits();
         TestActionAttitudeLimits();
         TestPlannerRequestsWithoutPlanner();
+        TestDriverTaskTracking();
+        TestDriverTask();
+        TestDriverTaskConfig();
         std::cout << "policy switch regression: PASS\n";
         return 0;
     } catch (const std::exception &error) {

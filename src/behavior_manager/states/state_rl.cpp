@@ -168,7 +168,9 @@ public:
             infer_joint_vel_.resize(ndof);
             target_buffer_.resize(ndof);
             applied_target_buffer_.resize(ndof);
+            sample_applied_target_pos_.reserve(ndof);
             infer_snapshot_ = robot_base::RobotData::Create(static_cast<int>(ndof));
+            infer_snapshot_.applied_target_pos.reserve(ndof);
             // Auxiliary joints cross both threads by value; sized once.
             for (auto *values : {&sample_aux_joint_pos_, &sample_aux_joint_vel_,
                     &infer_snapshot_.aux_joint_pos, &infer_snapshot_.aux_joint_vel,
@@ -301,6 +303,8 @@ public:
                     sample_joint_vel_ = sensor_->joint_vel;
                     sample_aux_joint_pos_ = sensor_->aux_joint_pos;
                     sample_aux_joint_vel_ = sensor_->aux_joint_vel;
+                    sample_external_joint_mask_ = sensor_->external_joint_mask;
+                    sample_applied_target_pos_ = sensor_->applied_target_pos;
                     sample_base_pos_ = sensor_->base_pos;
                     sample_base_quat_ = sensor_->base_quat;
                     sample_base_vel_ = {
@@ -652,6 +656,8 @@ private:
             joint_vel = sample_joint_vel_;
             infer_snapshot_.aux_joint_pos = sample_aux_joint_pos_;
             infer_snapshot_.aux_joint_vel = sample_aux_joint_vel_;
+            infer_snapshot_.external_joint_mask = sample_external_joint_mask_;
+            infer_snapshot_.applied_target_pos = sample_applied_target_pos_;
             base_pos = sample_base_pos_;
             base_quat = sample_base_quat_;
             base_vel = sample_base_vel_;
@@ -712,6 +718,7 @@ private:
                 snapshot.joint_vel = joint_vel;
                 policy_adapter_->PrepareInputs(snapshot, elapsed, executor);
                 policy_adapter_->FilterObservationVelocity(device_time, rl_dt, joint_vel);
+                policy_adapter_->MaskObservation(joint_pos, joint_vel);
             }
             auto stage_finish = RLRuntimeClock::now();
             diagnostics.prepare_inputs_ms = DurationMilliseconds(stage_finish, stage_start);
@@ -891,6 +898,8 @@ private:
     std::vector<double> sample_joint_pos_;
     std::vector<double> sample_aux_joint_pos_, sample_aux_joint_vel_;
     std::vector<double> sample_joint_vel_;
+    std::uint64_t sample_external_joint_mask_ = 0;
+    std::vector<double> sample_applied_target_pos_;
     std::array<double, 3> sample_base_pos_ = {};
     std::array<double, 4> sample_base_quat_ = {};
     std::array<double, 3> sample_base_vel_ = {};

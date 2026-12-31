@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "motion_planner/planner_host.h"
+#include "policy_adapter/sonic_applied_reference.h"
 #include "rl_service.h"
 #include "robot_base.h"
 
@@ -134,6 +135,9 @@ struct Config {
 
         bool Enabled() const { return !model_path.empty(); }
     } encoder;
+
+    // 执行端接管上肢时使用，只用于 SONIC，且只接受仿真后端。
+    SonicAppliedReferenceConfig applied_reference;
 
     struct BfmZeroConfig {
         struct StraightTracking {
@@ -290,6 +294,9 @@ public:
 
     /** @brief Filter the inference copy once before current and history terms are assembled. */
     virtual void FilterObservationVelocity(double, double, std::vector<double> &) {}
+
+    /** @brief Hide the motion of joints that the policy does not drive from its observation. */
+    virtual void MaskObservation(std::vector<double> & /*position*/, std::vector<double> & /*velocity*/) const {}
 
     /**
      * @brief 推理后按策略协议处理 action 副本
